@@ -1,0 +1,431 @@
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::PathBuf,
+    process::{Child, Command, Output, Stdio},
+};
+use tempfile::TempDir;
+
+struct Home(TempDir);
+impl Home {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+    fn path(&self, p: &str) -> PathBuf {
+        self.0.path().join(p)
+    }
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bm"));
+        cmd.env_clear()
+            .env("HOME", self.0.path())
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("XDG_DATA_HOME", self.path("data"))
+            .env("XDG_CACHE_HOME", self.path("cache"))
+            .env("BM_HOST", "fixture")
+            .env("BM_HOOK_TIMEOUT_MS", "500")
+            .args(args);
+        cmd
+    }
+    fn run(&self, args: &[&str], input: &str) -> Value {
+        parse(execute(self.cmd(args), input))
+    }
+    fn tool(&self, name: &str, args: Value) -> Value {
+        self.run(&["tool", name], &args.to_string())
+    }
+    fn file(&self, path: &str, data: &str) -> PathBuf {
+        let p = self.path(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, data).unwrap();
+        p
+    }
+    fn server(&self) -> (Server, String) {
+        let mut child = self
+            .cmd(&["serve", "--bind", "127.0.0.1:0", "--token", "test"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let addr = line
+            .split("addr=")
+            .nth(1)
+            .expect(&line)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        (Server(child), format!("http://{addr}"))
+    }
+}
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn execute(mut c: Command, input: &str) -> Output {
+    let mut child = c
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+fn parse(out: Output) -> Value {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.stdout.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+fn event() -> Value {
+    json!({"session_id":"s","event_type":"user_message","content":"use release profiles","dedupe_key":"s:1"})
+}
+#[tokio::test]
+async fn remote_api_spool_recovery_and_offline_context() {
+    let h = Home::new();
+    let (server, url) = h.server();
+    let http = reqwest::Client::new();
+    assert!(http
+        .get(format!("{url}/health"))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert_eq!(
+        http.get(format!("{url}/v1/stats"))
+            .bearer_auth("other")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let post = |path: &str, data: Value| {
+        http.post(format!("{url}/v1/{path}"))
+            .bearer_auth("test")
+            .json(&data)
+            .send()
+    };
+    assert!(post(
+        "sessions/upsert",
+        json!({"session_id":"s","project":"demo","agent":"pi"})
+    )
+    .await
+    .unwrap()
+    .status()
+    .is_success());
+    let b = json!({"events":[event()]});
+    assert_eq!(
+        post("events/batch", b.clone())
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["inserted"],
+        1
+    );
+    let r=post("tools/cache_set",json!({"scope":"project:demo","key":"build","value":"release","refs":[{"session_id":"s","from_seq":1,"to_seq":1}]})).await.unwrap();
+    assert!(r.status().is_success());
+    let remote = |args: &[&str], input: &str| {
+        let mut cmd = h.cmd(args);
+        cmd.env("BM_SERVER_URL", &url).env("BM_TOKEN", "test");
+        execute(cmd, input)
+    };
+    assert_eq!(parse(remote(&["status"], ""))["events"], 1);
+    assert_eq!(parse(remote(&["consolidate"], ""))["configured"], false);
+    assert!(parse(remote(&["tool", "memory_describe"], "{}"))["schema"].is_array());
+    let hook = ["hook", "claude", "session-start"];
+    let input = r#"{"session_id":"s","project":"demo"}"#;
+    let live = parse(remote(&hook, input));
+    assert!(live["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("release [s:1-1]"));
+    drop(server);
+    assert_eq!(parse(remote(&hook, input)), live);
+    assert!(remote(
+        &["hook", "claude", "user-prompt"],
+        r#"{"session_id":"s","prompt":"offline"}"#
+    )
+    .status
+    .success());
+    assert!(!remote(&["flush"], "").status.success());
+    // Recreate a claimed batch whose HTTP reply was lost after commit.
+    let dir = h.path("data/bitter-memory/spool");
+    fs::write(
+        dir.join("000.sending"),
+        format!("{}\n", json!({"event":event()})),
+    )
+    .unwrap();
+    // Use the same canonical database through the local backend for recovery.
+    h.run(&["flush"], "");
+    assert_eq!(h.run(&["status"], "")["events"], 2);
+    assert_eq!(h.run(&["flush"], "")["flushed"], 0);
+}
+#[test]
+fn mcp_stream() {
+    let h = Home::new();
+    let requests=[r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,r#"broken"#,r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sessions_query","arguments":{"sql":"SELECT 42"}}}"#,r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cache_set","arguments":{}}}"#].join("\n");
+    let out = execute(h.cmd(&["mcp"]), &requests);
+    assert!(out.status.success());
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 5);
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(replies[1]["error"]["code"], -32700);
+    assert_eq!(replies[2]["result"]["tools"].as_array().unwrap().len(), 8);
+    let data: Value =
+        serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(data["rows"], json!([[42]]));
+    assert_eq!(replies[4]["result"]["isError"], true);
+}
+#[test]
+fn hooks_tail_complete_lines_once() {
+    let h = Home::new();
+    let path=h.file("transcript.jsonl","{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"verbatim\\nλ\"},{\"type\":\"tool_use\",\"name\":\"ls\",\"input\":{}}]}}\n{\"type\":\"user\"");
+    let args = json!({"session_id":"s","transcript_path":path,"event_id":"finish"}).to_string();
+    h.run(&["hook", "claude", "stop"], &args);
+    let mut f = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(f,",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"content\":\"result\"}}]}}}}").unwrap();
+    h.run(&["hook", "claude", "stop"], &args);
+    h.run(&["hook", "claude", "stop"], &args);
+    h.run(&["flush"], "");
+    assert_eq!(
+        h.run(
+            &[
+                "query",
+                "SELECT content FROM events WHERE event_type='assistant_message'"
+            ],
+            ""
+        )["rows"],
+        json!([["verbatim\nλ"]])
+    );
+    assert_eq!(
+        h.run(
+            &[
+                "query",
+                "SELECT event_type,count(*) FROM events GROUP BY event_type ORDER BY event_type"
+            ],
+            ""
+        )["rows"],
+        json!([
+            ["assistant_message", 1],
+            ["outcome", 1],
+            ["tool_call", 1],
+            ["tool_result", 1]
+        ])
+    );
+}
+#[test]
+fn backfill_sources_resume_and_replay() {
+    let h = Home::new();
+    for (path, data) in [
+        (
+            ".claude/projects/p/s.jsonl",
+            json!({"type":"user","sessionId":"claude","message":{"role":"user","content":"hello"}}),
+        ),
+        (
+            ".codex/sessions/day/c.jsonl",
+            json!({"type":"response_item","payload":{"type":"function_call_output","output":"exit 0"}}),
+        ),
+        (
+            ".pi/agent/sessions/p/pi.jsonl",
+            json!({"type":"message","message":{"role":"toolResult","content":[{"text":"pi result"}]}}),
+        ),
+        (
+            ".gemini/antigravity-cli/brain/ag/.system_generated/logs/transcript.jsonl",
+            json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ls"}]}),
+        ),
+    ] {
+        h.file(path, &format!("{data}\n"));
+    }
+    let path = h.file(".local/share/opencode/opencode.db", "");
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(r#"CREATE TABLE session(id,directory,title);CREATE TABLE message(id,session_id,time_created,time_updated,data);CREATE TABLE part(id,message_id,session_id,time_created,time_updated,data);INSERT INTO session VALUES('open','/dev/p','title');INSERT INTO message VALUES('m','open',1,1,'{"role":"user"}');INSERT INTO part VALUES('p','m','open',1,2,'{"type":"text","text":"open input"}');"#).unwrap();
+    drop(conn);
+    assert_eq!(h.run(&["backfill", "--dry-run"], "")["records"], 6);
+    assert!(!h.path("data/bitter-memory/backfill-state.json").exists());
+    assert_eq!(h.run(&["backfill", "--limit", "2"], "")["records"], 2);
+    assert_eq!(h.run(&["backfill"], "")["records"], 4);
+    assert_eq!(h.run(&["backfill"], "")["records"], 0);
+    fs::remove_file(h.path("data/bitter-memory/backfill-state.json")).unwrap();
+    h.run(&["backfill"], "");
+    assert_eq!(h.run(&["query","SELECT agent,event_type FROM events JOIN sessions USING(session_id) ORDER BY agent,seq"],"")["rows"],json!([["antigravity","tool_call"],["claude","user_message"],["codex","tool_result"],["opencode","system_note"],["opencode","user_message"],["pi","tool_result"]]));
+}
+#[test]
+fn concurrent_hook_writes() {
+    let h = Home::new();
+    h.run(&["status"], "");
+    std::thread::scope(|s| {
+        for n in 0..16 {
+            let h = &h;
+            s.spawn(move || {
+                h.run(
+                    &["hook", "codex", "user-prompt"],
+                    &json!({"session_id":"s","prompt":format!("prompt {n}")}).to_string(),
+                );
+            });
+        }
+    });
+    h.run(&["flush"], "");
+    assert_eq!(
+        h.run(
+            &[
+                "query",
+                "select count(distinct content), min(seq),max(seq) from events"
+            ],
+            ""
+        )["rows"],
+        json!([[16, 1, 16]])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consolidation_checks_evidence_and_retires_contradictions() {
+    use axum::{routing::post, Json, Router};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let h = Home::new();
+    let invalid = Arc::new(AtomicBool::new(true));
+    let mode = invalid.clone();
+    let mock=Router::new().route("/v1/chat/completions",post(move|Json(body):Json<Value>|{let mode=mode.clone();async move{
+ assert_eq!(body["model"],"fixture-model");let evidence:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+ let seq=evidence["events"][0]["seq"].as_i64().unwrap();let through=if mode.load(Ordering::Relaxed){seq+1}else{seq};
+ let mut result=json!({"session_summary":"cited build guidance","episode":{"topic":"build","summary":"use specified profile","from_seq":seq,"to_seq":through},"facts":[{"key":"build","scope":"global","value":evidence["events"][0]["content"],"refs":[{"session_id":"s","from_seq":seq,"to_seq":seq}]}]});
+ if let Some(f)=evidence["active_facts"].as_array().unwrap().first(){result["contradictions"]=json!([{"cache_id":f["id"],"seq":seq,"reason":"updated profile"}])}
+ Json(json!({"choices":[{"message":{"content":result.to_string()}}]}))}}));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let consolidate = || {
+        let mut cmd = h.cmd(&["consolidate", "--session", "s"]);
+        cmd.env("BM_LLM_URL", &url)
+            .env("BM_LLM_MODEL", "fixture-model");
+        execute(cmd, "")
+    };
+    let ingest = |text: &str| {
+        h.run(
+            &[
+                "ingest",
+                "--session",
+                "s",
+                "--agent",
+                "pi",
+                "--content",
+                text,
+            ],
+            "",
+        );
+        h.run(&["flush"], "");
+    };
+    ingest("debug");
+    assert!(!consolidate().status.success());
+    assert_eq!(h.run(&["status"], "")["episodes"], 0);
+    invalid.store(false, Ordering::Relaxed);
+    assert_eq!(parse(consolidate())["processed"], 1);
+    ingest("release");
+    assert_eq!(parse(consolidate())["processed"], 1);
+    assert_eq!(parse(consolidate())["processed"], 0);
+    assert_eq!(h.tool("cache_get", json!({}))[0]["value"], "release");
+    assert_eq!(
+        h.run(
+            &[
+                "query",
+                "SELECT value,invalidated_by_event_id FROM hot_cache ORDER BY id"
+            ],
+            ""
+        )["rows"],
+        json!([["debug", 2], ["release", null]])
+    );
+    assert_eq!(
+        h.tool(
+            "sessions_search",
+            json!({"layer":"episodes","query":"build"})
+        )
+        .as_array()
+        .unwrap()
+        .len(),
+        2
+    );
+    task.abort();
+}
+
+#[test]
+fn config_overrides_and_hook_adapters() {
+    let h = Home::new();
+    h.file(
+        "config/bitter-memory/config.toml",
+        "db_path='~/custom.sqlite'\nspool_dir='~/incoming'\nhost='from-config'\n",
+    );
+    for agent in ["claude", "codex", "antigravity", "grok", "cursor", "devin"] {
+        h.run(&["hook",agent,"post-tool"],&json!({"session_id":agent,"tool_name":"build","tool_input":{"fast":true},"tool_response":"OK"}).to_string());
+    }
+    h.run(&["flush"], "");
+    assert!(h.path("custom.sqlite").is_file());
+    assert!(h.path("incoming").is_dir());
+    assert_eq!(
+        h.run(&["query", "SELECT DISTINCT host FROM sessions"], "")["rows"],
+        json!([["fixture"]])
+    );
+    assert_eq!(h.run(&["query","SELECT count(*) FROM events WHERE tool_name='build' AND event_type='tool_result' AND content='OK'"],"")["rows"],json!([[6]]));
+    let path = h.path("override.sqlite");
+    let mut cmd = h.cmd(&["status"]);
+    cmd.env("BM_DB_PATH", &path);
+    assert_eq!(parse(execute(cmd, ""))["events"], 0);
+    assert!(path.is_file());
+}
+#[test]
+fn verbatim_unicode_paging() {
+    let h = Home::new();
+    let msg = "λ🍊\n🍋💚";
+    h.run(
+        &[
+            "ingest",
+            "--session",
+            "s",
+            "--agent",
+            "pi",
+            "--content",
+            msg,
+        ],
+        "",
+    );
+    h.run(&["flush"], "");
+    let mut args = json!({"session_id":"s","max_chars":2});
+    let mut output = String::new();
+    for _ in 0..3 {
+        let page = h.tool("sessions_read", args.clone());
+        let text = page["events"][0]["content"].as_str().unwrap();
+        assert!(text.chars().count() <= 2);
+        output.push_str(text);
+        if page["truncated"] == false {
+            break;
+        }
+        args["from_seq"] = page["next"]["from_seq"].clone();
+        args["content_offset"] = page["next"]["content_offset"].clone();
+    }
+    assert_eq!(output, msg);
+}
