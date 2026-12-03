@@ -29,7 +29,7 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
 - `bm ingest --session ID --agent AGENT ...` / `bm flush`
   - Explicit event ingestion and spool flushing.
 - `bm backfill [--source claude|codex|pi|opencode|antigravity|all] [--dry-run] [--limit N]`
-  - Resumable, idempotent backfill of existing local transcripts into the central server (via batch API).
+  - Resumable, idempotent backfill of existing local transcripts into the central server (via batch API). OpenCode's legacy and v2 SQLite tables are imported independently, including databases that contain both schemas. If a later source fails, already-spooled records are still flushed before reporting the failure.
 - `bm consolidate [--session ID] [--limit N]`
   - Manually trigger L1 episode summarization & L0 hot-cache consolidation.
 - `bm status` / `bm query <sql>` / `bm search <query>` / `bm l0 [--project NAME]`

@@ -328,13 +328,58 @@ pub fn tail(
     Ok(count)
 }
 fn opencode(c: &Config, path: &Path, progress: &Path, limit: usize, dry: bool) -> Result<usize> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let table_exists = |name: &str| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+            [name],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    let legacy = table_exists("part")?;
+    let modern = table_exists("session_message")?;
+    anyhow::ensure!(
+        legacy || modern,
+        "unrecognized OpenCode schema: {}",
+        path.display()
+    );
+    let mut count = 0;
+    for v2 in [false, true] {
+        if count < limit && (if v2 { modern } else { legacy }) {
+            count += opencode_rows(c, &conn, path, progress, limit - count, dry, v2)?;
+        }
+    }
+    Ok(count)
+}
+
+fn opencode_rows(
+    c: &Config,
+    conn: &Connection,
+    path: &Path,
+    progress: &Path,
+    limit: usize,
+    dry: bool,
+    v2: bool,
+) -> Result<usize> {
     let _guard = lock(&progress.with_extension("lock"), true)?;
     let mut state = state(progress)?;
-    let key = format!("opencode:{}", path.display());
+    let source = if v2 { "opencode-v2" } else { "opencode" };
+    let key = format!("{source}:{}", path.display());
     let mut pos = state.entry(key.clone()).or_default().db_pos.clone();
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut st = conn.prepare(
-        "SELECT t.ts,t.k,t.data,t.session_id,s.directory,s.title,t.created,t.role
+    let mut st = conn.prepare(if v2 {
+        "SELECT t.ts,t.k,t.data,t.session_id,s.directory,coalesce(s.title,''),t.created,t.role,t.kind
+         FROM (
+             SELECT m.time_updated ts, 'm:'||m.id k, m.data, m.session_id,
+                    m.time_created created, m.type role, 'message' kind
+             FROM session_message m
+             UNION ALL
+             SELECT p.time_updated, 'p:'||p.message_id||':'||p.ordinal, p.data, p.session_id,
+                    p.time_created, m.type, p.type
+             FROM session_part p JOIN session_message m ON m.id=p.message_id
+         ) t JOIN session_v2 s ON s.id=t.session_id
+         WHERE (t.ts,t.k)>(?1,?2) ORDER BY t.ts,t.k LIMIT ?3"
+    } else {
+        "SELECT t.ts,t.k,t.data,t.session_id,s.directory,s.title,t.created,t.role,NULL
          FROM (
              SELECT m.time_updated ts, 'm:'||m.id k, m.data, m.session_id,
                     m.time_created created, json_extract(m.data,'$.role') role
@@ -344,8 +389,8 @@ fn opencode(c: &Config, path: &Path, progress: &Path, limit: usize, dry: bool) -
                     p.time_created, json_extract(m.data,'$.role')
              FROM part p JOIN message m ON m.id=p.message_id
          ) t JOIN session s ON s.id=t.session_id
-         WHERE (t.ts,t.k)>(?1,?2) ORDER BY t.ts,t.k LIMIT ?3",
-    )?;
+         WHERE (t.ts,t.k)>(?1,?2) ORDER BY t.ts,t.k LIMIT ?3"
+    })?;
     let mut rows = st.query(params![pos.0, pos.1, limit.min(i64::MAX as usize) as i64])?;
     let mut count = 0;
     let mut b = Batch::default();
@@ -358,11 +403,13 @@ fn opencode(c: &Config, path: &Path, progress: &Path, limit: usize, dry: bool) -
         let cwd: String = r.get(4)?;
         let ts: i64 = r.get(6)?;
         let role: String = r.get::<_, Option<String>>(7)?.unwrap_or_default();
-        let ty = field(&v, &["type"]);
+        let row_kind: Option<String> = r.get(8)?;
+        let ty = row_kind.as_deref().unwrap_or_else(|| field(&v, &["type"]));
         let result = v.pointer("/state/output").or(v.pointer("/state/error"));
         let kind = match ty {
             "tool" => "tool_call",
             "text" => role_type(&role),
+            "message" if matches!(role.as_str(), "user" | "assistant") => role_type(&role),
             _ => "system_note",
         };
         b.sessions.push(SessionUpsert {
@@ -375,20 +422,26 @@ fn opencode(c: &Config, path: &Path, progress: &Path, limit: usize, dry: bool) -
             started_at: Some(ts),
             ..Default::default()
         });
-        let key = digest(format!("opencode:{}:{}:{}", pos.1, pos.0, digest(&raw)));
+        let event_key = digest(format!("{source}:{}:{}:{}", pos.1, pos.0, digest(&raw)));
         let event = EventInput {
             session_id: id,
             event_type: kind.into(),
             role,
-            tool_name: field(&v, &["tool"]).into(),
+            tool_name: if v2 && ty == "tool" {
+                field(&v, &["tool", "name"])
+            } else {
+                field(&v, &["tool"])
+            }
+            .into(),
             content: v
                 .get("text")
                 .or(v.pointer("/state/input"))
+                .or_else(|| (v2 && ty == "message").then(|| v.get("content")).flatten())
                 .map(content)
                 .unwrap_or_else(|| raw.clone()),
             metadata: v.clone(),
             seq: None,
-            dedupe_key: Some(key.clone()),
+            dedupe_key: Some(event_key.clone()),
             ts_ms: Some(ts),
         };
         if let Some(output) = result.filter(|_| ty == "tool") {
@@ -396,7 +449,7 @@ fn opencode(c: &Config, path: &Path, progress: &Path, limit: usize, dry: bool) -
                 event_type: "tool_result".into(),
                 role: "tool".into(),
                 content: content(output),
-                dedupe_key: Some(format!("{key}:result")),
+                dedupe_key: Some(format!("{event_key}:result")),
                 ..event.clone()
             };
             b.events.extend([event, result]);
@@ -424,8 +477,20 @@ fn opencode(c: &Config, path: &Path, progress: &Path, limit: usize, dry: bool) -
     Ok(count)
 }
 pub async fn run(client: &Client, src: &str, limit: usize, dry: bool) -> Result<Value> {
-    let c = &client.config;
     let home = dirs::home_dir().context("home unavailable")?;
+    let imported = collect(&client.config, &home, src, limit, dry);
+    // A later source can fail after earlier sources have already committed to the spool.
+    let flushed = if !dry {
+        client.spool_flush().await.map(|_| ())
+    } else {
+        Ok(())
+    };
+    let count = imported?;
+    flushed?;
+    Ok(json!({"records":count,"dry_run":dry}))
+}
+
+fn collect(c: &Config, home: &Path, src: &str, limit: usize, dry: bool) -> Result<usize> {
     let progress = c.state("backfill-state.json");
     let mut count = 0;
     for (source, rel) in [
@@ -466,15 +531,47 @@ pub async fn run(client: &Client, src: &str, limit: usize, dry: bool) -> Result<
             count += tail(c, source, &path, None, &progress, limit - count, dry)?;
         }
     }
-    if !dry {
-        client.spool_flush().await?;
-    }
-    Ok(json!({"records":count,"dry_run":dry}))
+    Ok(count)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_backfill_imports_both_schemas_and_checkpoints_full_batches() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("opencode.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(r#"
+            CREATE TABLE session (id, directory, title);
+            CREATE TABLE message (id, session_id, time_created, time_updated, data);
+            CREATE TABLE part (id, session_id, message_id, time_created, time_updated, data);
+            CREATE TABLE session_v2 (id, directory, title);
+            CREATE TABLE session_message (id, session_id, time_created, time_updated, data, type);
+            CREATE TABLE session_part (message_id, session_id, ordinal, time_created, time_updated, data, type);
+            INSERT INTO session VALUES ('legacy', '/work/demo', 'Legacy');
+            INSERT INTO session_v2 VALUES ('modern', '/work/demo', NULL);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<65)
+            INSERT INTO message SELECT i, 'legacy', i, i, '{"role":"user"}' FROM n;
+            INSERT INTO session_message VALUES ('m', 'modern', 1, 1, '{"text":"modern prompt"}', 'user');
+            INSERT INTO session_part VALUES ('m', 'modern', 0, 1, 1, '{"text":"modern part"}', 'text');
+        "#).unwrap();
+        let c = Config {
+            spool_dir: temp.path().join("spool"),
+            ..Default::default()
+        };
+        let progress = temp.path().join("progress.json");
+        assert_eq!(opencode(&c, &db, &progress, 100, true).unwrap(), 67);
+        assert_eq!(opencode(&c, &db, &progress, 100, false).unwrap(), 67);
+        assert_eq!(opencode(&c, &db, &progress, 100, false).unwrap(), 0);
+        let output: String = fs::read_dir(&c.spool_dir)
+            .unwrap()
+            .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        assert!(output.contains("modern prompt"));
+        assert!(output.contains("modern part"));
+    }
     #[test]
     fn codex_event_messages_keep_the_original_speaker_and_text() {
         let mut session = SessionUpsert {
