@@ -9,6 +9,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Reserve space for the fixed envelope, including a maximum-width cursor.
+const CACHE_PAYLOAD_BYTES: usize = CACHE_PAGE_BYTES - 256;
+
+fn cache_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<HotCacheEntry>> {
+    let refs: String = row.get(4)?;
+    let refs = match serde_json::from_str(&refs) {
+        Ok(refs) => refs,
+        Err(err) => return Ok(Err(err.into())),
+    };
+    Ok(Ok(HotCacheEntry {
+        id: row.get(0)?,
+        scope: row.get(1)?,
+        key: row.get(2)?,
+        value: row.get(3)?,
+        refs,
+        expires_at: row.get(5)?,
+        access_count: row.get(6)?,
+    }))
+}
+
 #[derive(Clone)]
 pub struct Db(pub PathBuf);
 impl Db {
@@ -185,7 +205,7 @@ impl Db {
             }
             "cache_get" => {
                 let p: Get = arg!();
-                Ok(json!(self.cache(&mut c, p)?))
+                Self::cache(&mut c, p)
             }
             "cache_set" => {
                 let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -203,27 +223,93 @@ impl Db {
     pub fn stats(c: &Connection) -> Result<Value> {
         Ok(objects(c,"SELECT (SELECT count(*) FROM events) events,(SELECT count(*) FROM sessions) sessions,(SELECT count(*) FROM episodes) episodes,(SELECT count(*) FROM sessions WHERE summary_through_seq>0) summarized_sessions,(SELECT count(*) FROM hot_cache WHERE invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?)) active_cache",[now()])?.remove(0))
     }
-    fn select_cache(c: &Connection, scope: &str, ts: i64) -> Result<Vec<HotCacheEntry>> {
-        let rows=objects(c,"SELECT id,scope,key,value,refs_json,expires_at,access_count FROM hot_cache WHERE scope IN ('global',?1) AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?2) ORDER BY scope DESC,access_count DESC,key",params![scope,ts])?;
-        let mut entries = vec![];
-        for mut r in rows {
-            r["refs"] = serde_json::from_str(r["refs_json"].as_str().context("invalid refs")?)?;
-            entries.push(serde_json::from_value(r)?)
-        }
-        Ok(entries)
-    }
-    fn cache(&self, c: &mut Connection, p: Get) -> Result<Vec<HotCacheEntry>> {
+    fn cache(c: &mut Connection, p: Get) -> Result<Value> {
         let scope = p.scope.unwrap_or_else(|| {
             p.project
                 .map(|v| format!("project:{v}"))
                 .unwrap_or_else(|| "global".into())
         });
+        let start = match p.cursor {
+            None => (2, 0),
+            Some(cursor) => {
+                let (priority, id) = cursor.split_once(':').context("invalid cache cursor")?;
+                let priority = match priority {
+                    "0" => 0,
+                    "1" => 1,
+                    _ => bail!("invalid cache cursor"),
+                };
+                let id: i64 = id.parse().context("invalid cache cursor")?;
+                ensure!(id > 0, "invalid cache cursor");
+                (priority, id)
+            }
+        };
+        let limit = p.limit.unwrap_or(10).clamp(1, 50);
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ts = now();
-        tx.execute("UPDATE hot_cache SET access_count=access_count+1,last_accessed_at=?1 WHERE scope IN ('global',?2) AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?1)",params![ts,scope])?;
-        let entries = Self::select_cache(&tx, &scope, ts)?;
+        let mut entries = Vec::new();
+        let mut skipped_oversized = 0;
+        let mut last = None;
+        let mut has_more = false;
+        {
+            let mut list = tx.prepare(
+                "SELECT source='agent' AS pinned, id,
+                        length(CAST(scope||key||value||refs_json AS BLOB))
+                 FROM hot_cache WHERE scope IN ('global',?1) AND invalidated_at IS NULL
+                   AND (expires_at IS NULL OR expires_at>?2)
+                   AND (?3 IS NULL OR key=?3) AND (?4 IS NULL OR instr(key,?4)=1)
+                   AND (source='agent',id)<(?5,?6)
+                 ORDER BY pinned DESC,id DESC LIMIT ?7",
+            )?;
+            let mut rows = list.query(params![
+                scope,
+                ts,
+                p.key,
+                p.prefix,
+                start.0,
+                start.1,
+                limit as i64 + 1
+            ])?;
+            let mut get = tx.prepare("SELECT id,scope,key,value,refs_json,expires_at,access_count FROM hot_cache WHERE id=?")?;
+            let mut touch =
+                tx.prepare("UPDATE hot_cache SET access_count=?1,last_accessed_at=?2 WHERE id=?3")?;
+            let mut bytes = 0;
+            let mut examined = 0;
+            while let Some(row) = rows.next()? {
+                if examined == limit {
+                    has_more = true;
+                    break;
+                }
+                let (priority, id, raw_bytes): (i64, i64, i64) =
+                    (row.get(0)?, row.get(1)?, row.get(2)?);
+                if raw_bytes > CACHE_PAYLOAD_BYTES as i64 {
+                    skipped_oversized += 1;
+                } else {
+                    let mut entry = get.query_row([id], cache_entry)??;
+                    entry.access_count = entry.access_count.saturating_add(1);
+                    let size = serde_json::to_vec(&entry)?.len() + 1;
+                    if size > CACHE_PAYLOAD_BYTES {
+                        skipped_oversized += 1;
+                    } else if bytes + size > CACHE_PAYLOAD_BYTES {
+                        has_more = true;
+                        break;
+                    } else {
+                        bytes += size;
+                        touch.execute(params![entry.access_count, ts, id])?;
+                        entries.push(entry);
+                    }
+                }
+                examined += 1;
+                last = Some((priority, id));
+            }
+        }
         tx.commit()?;
-        Ok(entries)
+        let next_cursor = last
+            .filter(|_| has_more)
+            .map(|(priority, id)| format!("{priority}:{id}"));
+        Ok(
+            json!({"entries":entries,"truncated":has_more || skipped_oversized > 0,
+                  "next_cursor":next_cursor,"skipped_oversized":skipped_oversized}),
+        )
     }
     pub fn render_l0_context(&self, project: &str, max_chars: usize) -> Result<String> {
         let scope = if project.is_empty() {
@@ -231,10 +317,23 @@ impl Db {
         } else {
             format!("project:{project}")
         };
-        let entries = Self::select_cache(&self.conn()?, &scope, now())?;
+        let c = self.conn()?;
+        let mut stmt = c.prepare(
+            "SELECT id,scope,key,value,refs_json,expires_at,access_count FROM hot_cache
+             WHERE scope IN ('global',?1) AND invalidated_at IS NULL
+               AND (expires_at IS NULL OR expires_at>?2)
+               AND length(CAST(scope||key||value||refs_json AS BLOB))<=?3
+             ORDER BY (source='agent') DESC,(scope=?1) DESC,id DESC LIMIT 256",
+        )?;
+        let mut entries = stmt.query_map(
+            params![scope, now(), CACHE_PAYLOAD_BYTES as i64],
+            cache_entry,
+        )?;
         let mut out = String::new();
         let mut left = max_chars;
-        for e in entries {
+        while left > 0 {
+            let Some(e) = entries.next() else { break };
+            let e = e??;
             let line = format!(
                 "{} / {}: {} [{}]\n",
                 e.scope,
@@ -544,6 +643,89 @@ mod tests {
         assert!(err.to_string().contains("interrupt"), "{err}");
     }
     #[test]
+    fn cache_pages_bound_a_flood_and_touch_only_returned_entries() {
+        let (_dir, db) = database();
+        db.ingest(batch(json!([event("a", 2)]))).unwrap();
+        let c = db.conn().unwrap();
+        c.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3992)
+            INSERT INTO hot_cache(scope,key,value,refs_json,last_accessed_at,created_at,updated_at,source,access_count)
+            SELECT 'global','noise.'||i,'Noise','[]',1,1,1,'consolidator',1000 FROM n").unwrap();
+        db.tool(
+            "cache_set",
+            json!({"scope":"global","key":"pin","value":"Pinned",
+            "refs":[{"session_id":"s","from_seq":1,"to_seq":1}]}),
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE hot_cache SET value=? WHERE key IN ('noise.3992','noise.3991','noise.3990')",
+            ["🧪".repeat(1200)],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE hot_cache SET value=? WHERE key='noise.3989'",
+            ["\u{1}".repeat(3000)],
+        )
+        .unwrap();
+
+        let first = db.tool("cache_get", json!({"project":"demo"})).unwrap();
+        assert_eq!(first["entries"][0]["key"], "pin");
+        assert_eq!(first["entries"][1]["key"], "noise.3992");
+        assert_eq!(first["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(first["truncated"], true);
+        assert!(serde_json::to_vec(&first).unwrap().len() <= CACHE_PAGE_BYTES);
+        assert_eq!(
+            db.render_l0_context("demo", 100)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+            "global / pin: Pinned [s:1-1]"
+        );
+        let touched: i64 = c.query_row("SELECT count(*) FROM hot_cache WHERE last_accessed_at > 1 AND source='consolidator'", [], |r|r.get(0)).unwrap();
+        assert_eq!(touched, 1);
+
+        let next = db
+            .tool(
+                "cache_get",
+                json!({"project":"demo","cursor":first["next_cursor"]}),
+            )
+            .unwrap();
+        assert_eq!(next["entries"][0]["key"], "noise.3991");
+        let skip = db.tool("cache_get", json!({"key":"noise.3989"})).unwrap();
+        assert_eq!(
+            skip,
+            json!({"entries":[],"truncated":true,"next_cursor":null,"skipped_oversized":1})
+        );
+        let skip_then_resume = db
+            .tool(
+                "cache_get",
+                json!({"prefix":"noise.","limit":1,"cursor":"0:3990"}),
+            )
+            .unwrap();
+        assert_eq!(skip_then_resume["next_cursor"], "0:3989");
+        let resumed = db
+            .tool(
+                "cache_get",
+                json!({"prefix":"noise.","cursor":skip_then_resume["next_cursor"]}),
+            )
+            .unwrap();
+        assert_eq!(resumed["entries"][0]["key"], "noise.3988");
+        assert_eq!(resumed["entries"].as_array().unwrap().len(), 10);
+        let max = db
+            .tool(
+                "cache_get",
+                json!({"prefix":"noise.","cursor":"0:3989","limit":100000}),
+            )
+            .unwrap();
+        assert_eq!(max["entries"].as_array().unwrap().len(), 50);
+        assert!(serde_json::to_vec(&max).unwrap().len() <= CACHE_PAGE_BYTES);
+        assert_eq!(
+            db.tool("cache_get", json!({"prefix":"noise%"})).unwrap()["entries"],
+            json!([])
+        );
+        assert!(db.tool("cache_get", json!({"cursor":"bogus"})).is_err());
+    }
+    #[test]
     fn cited_cache_history_and_ttl() {
         let (_dir, db) = database();
         db.ingest(batch(json!([event("a", 2)]))).unwrap();
@@ -557,7 +739,7 @@ mod tests {
         let active = db
             .tool("cache_get", json!({"scope":"project:demo"}))
             .unwrap();
-        assert!(active[0]["access_count"].as_i64().unwrap() > 1);
+        assert_eq!(active["entries"][0]["access_count"], 2);
         args["value"] = json!("cargo build");
         db.tool("cache_set", args.clone()).unwrap();
         assert_eq!(

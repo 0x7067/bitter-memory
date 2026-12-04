@@ -106,7 +106,23 @@ pub enum Layer {
 payload!(Search{query:String,layer:Option<Layer>,limit:Option<usize>});
 payload!(Read{session_id:String,from_seq:Option<i64>,to_seq:Option<i64>,max_chars:Option<usize>,content_offset:Option<usize>,include_metadata:Option<bool>,limit:Option<usize>});
 payload!(Query{sql:String,limit:Option<usize>});
-payload!(Get{scope:Option<String>,project:Option<String>});
+pub const CACHE_PAGE_BYTES: usize = 8192;
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Get {
+    /// global, or project:<name> (includes global).
+    pub scope: Option<String>,
+    /// Project name, shorthand for scope=project:<name>.
+    pub project: Option<String>,
+    /// Exact, case-sensitive key.
+    pub key: Option<String>,
+    /// Literal, case-sensitive key prefix.
+    pub prefix: Option<String>,
+    /// Page size, default 10, clamped to 1–50.
+    pub limit: Option<usize>,
+    /// next_cursor from the previous page, with the same filters.
+    pub cursor: Option<String>,
+}
 payload!(Set{scope:String,key:String,value:String,refs:Vec<L2Ref>,ttl_seconds:Option<i64>});
 payload!(Invalidate{scope:String,key:String,event_id:Option<i64>,reason:Option<String>});
 #[derive(Serialize)]
@@ -123,7 +139,7 @@ pub fn tools() -> Vec<Value> {
  tool!("sessions_search",Search,"Find BM25-ranked evidence. Choose events for verbatim L2 hits, or episodes/sessions for L1 pointers. Read neighboring sequence numbers before citing."),
  tool!("sessions_read",Read,"Read a bounded inclusive range of verbatim L2 events. Use session_id and seq as citations."),
  tool!("sessions_query",Query,"Run a bounded read-only SQLite SELECT, WITH or EXPLAIN to aggregate fleet evidence. Use memory_describe to inspect tables."),
- tool!("cache_get",Get,"Start at L0. Read active global facts and facts for a project, then verify their cited L2 ranges."),
+ tool!("cache_get",Get,"Look up active L0 facts by exact key or literal key prefix. Returns a bounded page (default 10, at most 8 KiB of JSON), pinned facts first. Project scope includes global facts. Follow next_cursor with the same filters only if needed; oversized entries are omitted. Verify relevant L2 citations."),
  tool!("cache_set",Set,"Pin or replace a concise durable fact in global or project:<name>. Supply supporting L2 ranges and optionally a TTL in seconds."),
  tool!("cache_invalidate",Invalidate,"Retire an obsolete L0 fact. Link the contradicting L2 event by global event_id and explain the reason.")]
 }

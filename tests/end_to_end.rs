@@ -152,6 +152,12 @@ async fn remote_api_spool_recovery_and_offline_context() {
     assert_eq!(parse(remote(&["status"], ""))["events"], 1);
     assert_eq!(parse(remote(&["consolidate"], ""))["configured"], false);
     assert!(parse(remote(&["tool", "memory_describe"], "{}"))["schema"].is_array());
+    let page = parse(remote(
+        &["tool", "cache_get"],
+        r#"{"project":"demo","key":"build"}"#,
+    ));
+    assert_eq!(page["entries"][0]["value"], "release");
+    assert_eq!(page["truncated"], false);
     let hook = ["hook", "claude", "session-start"];
     let input = r#"{"session_id":"s","project":"demo"}"#;
     let live = parse(remote(&hook, input));
@@ -314,8 +320,19 @@ async fn consolidation_checks_evidence_and_retires_contradictions() {
     let mock=Router::new().route("/v1/chat/completions",post(move|Json(body):Json<Value>|{let mode=mode.clone();async move{
  assert_eq!(body["model"],"fixture-model");let evidence:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
  let seq=evidence["events"][0]["seq"].as_i64().unwrap();let through=if mode.load(Ordering::Relaxed){seq+1}else{seq};
- let mut result=json!({"session_summary":"cited build guidance","episode":{"topic":"build","summary":"use specified profile","from_seq":seq,"to_seq":through},"facts":[{"key":"build","scope":"global","value":evidence["events"][0]["content"],"refs":[{"session_id":"s","from_seq":seq,"to_seq":seq}]}]});
- if let Some(f)=evidence["active_facts"].as_array().unwrap().first(){result["contradictions"]=json!([{"cache_id":f["id"],"seq":seq,"reason":"updated profile"}])}
+ let refs = json!([{"session_id":"s","from_seq":seq,"to_seq":seq}]);
+ let content = evidence["events"][0]["content"].clone();
+ let mut result=json!({"session_summary":"cited build guidance","episode":{"topic":"build","summary":"use specified profile","from_seq":seq,"to_seq":through},"facts":[
+     {"kind":"standing_rule","key":"global-leak","scope":"global","value":content,"refs":refs},
+     {"kind":"standing_rule","key":"wrong-project","scope":"project:other","value":content,"refs":refs},
+     {"kind":"standing_rule","key":"non-outcome","scope":"project:demo","value":"The user requested a change; no outcome was established.","refs":refs},
+     {"kind":"standing_rule","key":"uncited","scope":"project:demo","value":content,"refs":[{"session_id":"s","from_seq":seq+1,"to_seq":seq+1}]},
+     {"kind":"verified_state","key":"third-party-docs","scope":"project:demo","value":"A hosted service supports snapshots.","refs":refs},
+     {"kind":"standing_rule","key":"build","scope":"project:demo","value":content,"refs":refs},
+     {"kind":"standing_rule","key":"pin","scope":"project:demo","value":"Overwrite pin","refs":refs}
+ ]});
+ if seq == 1 { result["facts"].as_array_mut().unwrap().pop(); }
+ result["contradictions"]=json!(evidence["active_facts"].as_array().unwrap().iter().filter(|f|f["key"]=="build" || f["key"]=="pin").map(|f|json!({"kind":"standing_rule","cache_id":f["id"],"seq":seq,"reason":"updated profile"})).collect::<Vec<_>>());
  Json(json!({"choices":[{"message":{"content":result.to_string()}}]}))}}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -334,6 +351,10 @@ async fn consolidation_checks_evidence_and_retires_contradictions() {
                 "s",
                 "--agent",
                 "pi",
+                "--project",
+                "demo",
+                "--event-type",
+                "user_message",
                 "--content",
                 text,
             ],
@@ -341,15 +362,25 @@ async fn consolidation_checks_evidence_and_retires_contradictions() {
         );
         h.run(&["flush"], "");
     };
-    ingest("debug");
+    ingest("Always build debug.");
     assert!(!consolidate().status.success());
     assert_eq!(h.run(&["status"], "")["episodes"], 0);
     invalid.store(false, Ordering::Relaxed);
     assert_eq!(parse(consolidate())["processed"], 1);
-    ingest("release");
+    h.tool(
+        "cache_set",
+        json!({"scope":"project:demo","key":"pin","value":"Protected pin",
+        "refs":[{"session_id":"s","from_seq":1,"to_seq":1}]}),
+    );
+    ingest("Always build release.");
     assert_eq!(parse(consolidate())["processed"], 1);
     assert_eq!(parse(consolidate())["processed"], 0);
-    assert_eq!(h.tool("cache_get", json!({}))[0]["value"], "release");
+    assert_eq!(h.tool("cache_get", json!({}))["entries"], json!([]));
+    let page = h.tool("cache_get", json!({"project":"demo"}));
+    assert_eq!(page["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(page["entries"][0]["value"], "Protected pin");
+    assert_eq!(page["entries"][1]["value"], "Always build release.");
+    assert!(page["entries"][1]["expires_at"].is_i64());
     assert_eq!(
         h.run(
             &[
@@ -358,7 +389,11 @@ async fn consolidation_checks_evidence_and_retires_contradictions() {
             ],
             ""
         )["rows"],
-        json!([["debug", 2], ["release", null]])
+        json!([
+            ["Always build debug.", 2],
+            ["Protected pin", null],
+            ["Always build release.", null]
+        ])
     );
     assert_eq!(
         h.tool(
@@ -370,6 +405,17 @@ async fn consolidation_checks_evidence_and_retires_contradictions() {
         .len(),
         2
     );
+    // Seed excess legacy entries; a new pass must evict old derived rows, not the pin.
+    let db = rusqlite::Connection::open(h.path("data/bitter-memory/memory.db")).unwrap();
+    db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10)
+        INSERT INTO hot_cache(scope,key,value,refs_json,last_accessed_at,created_at,updated_at,source)
+        SELECT 'project:demo','legacy.'||i,'Old fact','[]',1,1,1,'consolidator' FROM n").unwrap();
+    ingest("Always build release.");
+    assert_eq!(parse(consolidate())["processed"], 1);
+    assert_eq!(db.query_row("SELECT count(*) FROM hot_cache WHERE scope='project:demo' AND source='consolidator' AND invalidated_at IS NULL", [], |r|r.get::<_,i64>(0)).unwrap(),8);
+    let page = h.tool("cache_get", json!({"project":"demo"}));
+    assert_eq!(page["entries"][0]["key"], "pin");
+    assert_eq!(page["entries"][1]["key"], "build");
     task.abort();
 }
 
@@ -492,8 +538,14 @@ async fn session_start_warm_cache_fast_and_worker_lanes_skip_l0() {
     for (payload, envs) in [
         (input, &[("CLAUDE_CODE_CHILD_SESSION", "1")][..]),
         (input, &[("BM_SKIP_L0", "1")][..]),
-        (r#"{"session_id":"s","project":"demo","agent_id":"sub-1"}"#, &[][..]),
-        (r#"{"session_id":"s","project":"demo","is_sidechain":true}"#, &[][..]),
+        (
+            r#"{"session_id":"s","project":"demo","agent_id":"sub-1"}"#,
+            &[][..],
+        ),
+        (
+            r#"{"session_id":"s","project":"demo","is_sidechain":true}"#,
+            &[][..],
+        ),
         (
             r#"{"session_id":"s","project":"demo","transcript_path":"/tmp/p/subagents/a.jsonl"}"#,
             &[][..],
@@ -501,7 +553,10 @@ async fn session_start_warm_cache_fast_and_worker_lanes_skip_l0() {
     ] {
         let out = remote(&hook, payload, envs);
         assert!(out.status.success());
-        assert!(out.stdout.is_empty(), "expected empty stdout for worker lane");
+        assert!(
+            out.stdout.is_empty(),
+            "expected empty stdout for worker lane"
+        );
     }
 
     // Drop the server: warm cache must return immediately without waiting for the 2000ms HTTP timeout.

@@ -109,9 +109,15 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
 3. `sessions_search`: FTS5 full-text search across L2 events (and optionally L1 episodes/sessions), returning BM25-ranked snippets with `session_id`, `seq`, `event_type`, `role`, `ts_ms`, `agent`, `project`, `host`.
 4. `sessions_read`: Read verbatim L2 events for `session_id` in `[from_seq, to_seq]` (with safe default window and max char cap).
 5. `sessions_query`: Execute read-only SQL (`SELECT`/`WITH`/`EXPLAIN`) against the fleet SQLite DB via a strictly read-only connection + SQLite authorizer + row/output caps + query timeout.
-6. `cache_get`: Retrieve active L0 hot cache entries for `scope` (global + project) and bump `access_count`.
+6. `cache_get`: Look up active L0 entries by exact `key` or literal `prefix`. Default scope is `global`; `project` or `scope: "project:<name>"` includes global entries. The result is `{entries, truncated, next_cursor, skipped_oversized}`, not a bare array. Pages default to 10 matches (limit clamped to 1–50) and are capped at 8 KiB of compact UTF-8 JSON. Follow `next_cursor` with the same filters; oversized legacy rows are omitted and counted. Pins come first, then newest IDs within each tier. Only delivered entries get an access-count bump. Pagination is live, not a snapshot.
 7. `cache_set`: Pin or update an L0 hot cache entry with mandatory L2 citations (`refs`) and optional `ttl_seconds`.
 8. `cache_invalidate`: Mark an active L0 hot cache entry as invalidated with optional `event_id` and `reason`.
+
+## L0 promotion and rollout
+
+The consolidator writes L1 summaries even when none of its proposed L0 facts qualify. Automatic L0 promotion is project-only: cite an explicit standing user rule, a local file read, or an observed outcome that establishes durable repo state. Transient work and generic documentation belong in L1/L2. Use explicit cache_set for fleet-wide facts. The consolidator cannot retire or replace a pin, adds at most two facts per window, retains at most eight active automatic facts per project (newest first), and expires each 90 days after its cited evidence. Session-start rendering fits whole cited lines into l0_max_chars, prioritizing pins over automatic facts and project over global within each tier.
+
+Existing remote bm clients receive bounded responses immediately after the server upgrade. Upgrade clients and reload their MCP servers or Pi extensions to advertise the new schema and filters or to bound local databases. Scripts that parse the old array must read the entries field instead. Cached session-start text can remain stale until a refresh succeeds.
 
 ## Configuration
 

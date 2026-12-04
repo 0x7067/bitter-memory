@@ -123,13 +123,24 @@ impl Client {
         if let Some(v) = data {
             req = req.json(&v)
         }
-        let res = req.send().await?;
+        let mut res = req.send().await?;
         let status = res.status();
         if !status.is_success() {
             anyhow::bail!(
                 "server returned {status}: {}",
                 res.text().await?.chars().take(400).collect::<String>()
             )
+        }
+        if path == "/v1/tools/cache_get" {
+            let mut body = Vec::new();
+            while let Some(chunk) = res.chunk().await? {
+                anyhow::ensure!(
+                    chunk.len() <= CACHE_PAGE_BYTES - body.len(),
+                    "cache_get response exceeds the byte limit; update the bm server"
+                );
+                body.extend_from_slice(&chunk);
+            }
+            return Ok(serde_json::from_slice(&body)?);
         }
         Ok(res.json().await?)
     }
