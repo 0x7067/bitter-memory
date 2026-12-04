@@ -203,6 +203,15 @@ impl Db {
     pub fn stats(c: &Connection) -> Result<Value> {
         Ok(objects(c,"SELECT (SELECT count(*) FROM events) events,(SELECT count(*) FROM sessions) sessions,(SELECT count(*) FROM episodes) episodes,(SELECT count(*) FROM sessions WHERE summary_through_seq>0) summarized_sessions,(SELECT count(*) FROM hot_cache WHERE invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?)) active_cache",[now()])?.remove(0))
     }
+    fn select_cache(c: &Connection, scope: &str, ts: i64) -> Result<Vec<HotCacheEntry>> {
+        let rows=objects(c,"SELECT id,scope,key,value,refs_json,expires_at,access_count FROM hot_cache WHERE scope IN ('global',?1) AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?2) ORDER BY scope DESC,access_count DESC,key",params![scope,ts])?;
+        let mut entries = vec![];
+        for mut r in rows {
+            r["refs"] = serde_json::from_str(r["refs_json"].as_str().context("invalid refs")?)?;
+            entries.push(serde_json::from_value(r)?)
+        }
+        Ok(entries)
+    }
     fn cache(&self, c: &mut Connection, p: Get) -> Result<Vec<HotCacheEntry>> {
         let scope = p.scope.unwrap_or_else(|| {
             p.project
@@ -212,23 +221,17 @@ impl Db {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ts = now();
         tx.execute("UPDATE hot_cache SET access_count=access_count+1,last_accessed_at=?1 WHERE scope IN ('global',?2) AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?1)",params![ts,scope])?;
-        let rows=objects(&tx,"SELECT id,scope,key,value,refs_json,expires_at,access_count FROM hot_cache WHERE scope IN ('global',?1) AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?2) ORDER BY scope DESC,access_count DESC,key",params![scope,ts])?;
-        let mut entries = vec![];
-        for mut r in rows {
-            r["refs"] = serde_json::from_str(r["refs_json"].as_str().context("invalid refs")?)?;
-            entries.push(serde_json::from_value(r)?)
-        }
+        let entries = Self::select_cache(&tx, &scope, ts)?;
         tx.commit()?;
         Ok(entries)
     }
     pub fn render_l0_context(&self, project: &str, max_chars: usize) -> Result<String> {
-        let entries = self.cache(
-            &mut self.conn()?,
-            Get {
-                scope: None,
-                project: Some(project.into()),
-            },
-        )?;
+        let scope = if project.is_empty() {
+            "global".to_string()
+        } else {
+            format!("project:{project}")
+        };
+        let entries = Self::select_cache(&self.conn()?, &scope, now())?;
         let mut out = String::new();
         let mut left = max_chars;
         for e in entries {

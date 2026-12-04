@@ -429,3 +429,89 @@ fn verbatim_unicode_paging() {
     }
     assert_eq!(output, msg);
 }
+
+#[tokio::test]
+async fn session_start_warm_cache_fast_and_worker_lanes_skip_l0() {
+    let h = Home::new();
+    let (server, url) = h.server();
+    let http = reqwest::Client::new();
+    assert!(http
+        .post(format!("{url}/v1/sessions/upsert"))
+        .bearer_auth("test")
+        .json(&json!({"session_id":"s","project":"demo","agent":"claude"}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert!(http
+        .post(format!("{url}/v1/events/batch"))
+        .bearer_auth("test")
+        .json(&json!({"events":[event()]}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert!(http
+        .post(format!("{url}/v1/tools/cache_set"))
+        .bearer_auth("test")
+        .json(&json!({
+            "scope":"project:demo",
+            "key":"build",
+            "value":"release",
+            "refs":[{"session_id":"s","from_seq":1,"to_seq":1}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+
+    let remote = |args: &[&str], input: &str, envs: &[(&str, &str)]| {
+        let mut cmd = h.cmd(args);
+        cmd.env("BM_SERVER_URL", &url)
+            .env("BM_TOKEN", "test")
+            .env("BM_HOOK_TIMEOUT_MS", "2000");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        execute(cmd, input)
+    };
+
+    // Cold cache populates local cache file from server.
+    let hook = ["hook", "claude", "session-start"];
+    let input = r#"{"session_id":"s","project":"demo"}"#;
+    let first = parse(remote(&hook, input, &[]));
+    assert!(first["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("release [s:1-1]"));
+
+    // Worker / subagent lanes must skip L0 injection completely.
+    for (payload, envs) in [
+        (input, &[("CLAUDE_CODE_CHILD_SESSION", "1")][..]),
+        (input, &[("BM_SKIP_L0", "1")][..]),
+        (r#"{"session_id":"s","project":"demo","agent_id":"sub-1"}"#, &[][..]),
+        (r#"{"session_id":"s","project":"demo","is_sidechain":true}"#, &[][..]),
+        (
+            r#"{"session_id":"s","project":"demo","transcript_path":"/tmp/p/subagents/a.jsonl"}"#,
+            &[][..],
+        ),
+    ] {
+        let out = remote(&hook, payload, envs);
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty(), "expected empty stdout for worker lane");
+    }
+
+    // Drop the server: warm cache must return immediately without waiting for the 2000ms HTTP timeout.
+    drop(server);
+    let t0 = std::time::Instant::now();
+    let cached = parse(remote(&hook, input, &[]));
+    let elapsed = t0.elapsed();
+    assert_eq!(cached, first);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "warm cache should not block on dead server, took {elapsed:?}"
+    );
+}

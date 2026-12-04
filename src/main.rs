@@ -70,6 +70,8 @@ enum Cmd {
     Flush {
         #[arg(long, hide = true)]
         background: bool,
+        #[arg(long, hide = true)]
+        refresh_l0: Option<String>,
     },
     Backfill {
         #[arg(long,default_value="all",value_parser=["all","claude","codex","pi","opencode","antigravity"])]
@@ -205,7 +207,15 @@ async fn main() -> Result<()> {
             kick()?;
             json!({"spooled":true})
         }
-        Cmd::Flush { background } => json!({"flushed":client.flush(background).await?}),
+        Cmd::Flush {
+            background,
+            refresh_l0,
+        } => {
+            if let Some(project) = refresh_l0 {
+                let _ = tokio::time::timeout(cfg.timeout(), client.l0(&project)).await;
+            }
+            json!({"flushed":client.flush(background).await?})
+        }
         Cmd::Backfill {
             source,
             dry_run,

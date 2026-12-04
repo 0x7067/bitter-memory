@@ -1,11 +1,31 @@
 use crate::{
     backfill::{field, project, tail},
-    client::{digest, kick, spool_append, Client},
+    client::{digest, kick, kick_with_refresh, spool_append, Client},
     models::*,
 };
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{env, path::Path};
+
+fn is_worker_lane(v: &Value, transcript: &str) -> bool {
+    if env::var("BM_SKIP_L0").is_ok_and(|val| val == "1")
+        || env::var_os("CLAUDE_CODE_CHILD_SESSION").is_some_and(|val| !val.is_empty())
+        || env::var("CLAUDE_CODE_HEADLESS").is_ok_and(|val| val == "1")
+    {
+        return true;
+    }
+    if !field(v, &["agent_id", "agentId", "agent_type", "agentType"]).is_empty() {
+        return true;
+    }
+    if v.get("is_sidechain")
+        .or_else(|| v.get("isSidechain"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    transcript.contains("/subagents/") || transcript.contains("\\subagents\\")
+}
 pub async fn run(client: &Client, agent: &str, event: &str, v: Value) -> Result<Option<Value>> {
     let c = &client.config;
     let cwd = field(&v, &["cwd", "workspace_root", "project_dir"]);
@@ -60,10 +80,26 @@ pub async fn run(client: &Client, agent: &str, event: &str, v: Value) -> Result<
                 },
             )?;
         }
-        let (_, context) = tokio::join!(
-            tokio::time::timeout(c.timeout(), client.spool_flush()),
-            client.cached_l0(&project_name)
-        );
+        if is_worker_lane(&v, transcript) {
+            let _ = kick();
+            return Ok(None);
+        }
+        let sync_l0 = env::var("BM_SYNC_L0").is_ok_and(|val| val == "1");
+        let context = if !sync_l0 {
+            if let Some((cached, fresh)) = client.read_cached_l0(&project_name) {
+                let _ = kick_with_refresh(if fresh { None } else { Some(&project_name) });
+                cached
+            } else {
+                let _ = kick();
+                client.cached_l0(&project_name).await
+            }
+        } else {
+            let (_, context) = tokio::join!(
+                tokio::time::timeout(c.timeout(), client.spool_flush()),
+                client.cached_l0(&project_name)
+            );
+            context
+        };
         return Ok(Some(
             json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":format!("<bitter-memory-l0>\n{context}</bitter-memory-l0>")}}),
         ));

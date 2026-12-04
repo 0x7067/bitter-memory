@@ -216,6 +216,18 @@ impl Client {
             ))[..32]
         ))
     }
+    pub fn read_cached_l0(&self, p: &str) -> Option<(String, bool)> {
+        let path = self.cache_path(p);
+        let meta = fs::metadata(&path).ok()?;
+        let text = fs::read_to_string(&path).ok()?;
+        let fresh = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age <= self.config.l0_cache_ttl());
+        let trimmed: String = text.chars().take(self.config.l0_max_chars).collect();
+        Some((trimmed, fresh))
+    }
     pub async fn cached_l0(&self, p: &str) -> String {
         if let Ok(Ok(s)) = tokio::time::timeout(self.config.timeout(), self.l0(p)).await {
             return s;
@@ -288,9 +300,15 @@ impl Client {
     }
 }
 pub fn kick() -> Result<()> {
+    kick_with_refresh(None)
+}
+pub fn kick_with_refresh(refresh_l0: Option<&str>) -> Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args(["flush", "--background"])
-        .stdin(Stdio::null())
+    cmd.args(["flush", "--background"]);
+    if let Some(project) = refresh_l0 {
+        cmd.args(["--refresh-l0", project]);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(unix)]
