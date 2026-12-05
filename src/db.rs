@@ -24,8 +24,9 @@ fn cache_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<HotCacheEntry
         key: row.get(2)?,
         value: row.get(3)?,
         refs,
-        expires_at: row.get(5)?,
-        access_count: row.get(6)?,
+        evidence_at: row.get(5)?,
+        expires_at: row.get(6)?,
+        access_count: row.get(7)?,
     }))
 }
 
@@ -49,20 +50,48 @@ impl Db {
         }
         let db = Self(path.into());
         let mut c = db.conn()?;
-        if c.query_row("pragma user_version", [], |r| r.get::<_, i64>(0))? == 0 {
+        let version: i64 = c.query_row("pragma user_version", [], |r| r.get(0))?;
+        if version < 2 {
             let mut lock_name = path.as_os_str().to_owned();
             lock_name.push(".migrate.lock");
             let _migration = crate::client::lock(Path::new(&lock_name), true)?;
             c.pragma_update(None, "journal_mode", "WAL")?;
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if tx.query_row("pragma user_version", [], |r| r.get::<_, i64>(0))? == 0 {
+            let version: i64 = tx.query_row("pragma user_version", [], |r| r.get(0))?;
+            if version == 0 {
                 tx.execute_batch(include_str!("schema.sql"))?;
-                tx.pragma_update(None, "user_version", 1)?;
+                tx.pragma_update(None, "user_version", 2)?;
+            } else if version == 1 {
+                tx.execute_batch(
+                    "ALTER TABLE hot_cache ADD COLUMN evidence_at INTEGER NOT NULL DEFAULT 0;
+                     UPDATE hot_cache
+                     SET evidence_at = COALESCE(
+                         (SELECT MIN(hot_cache.created_at, MAX(e.ts_ms))
+                          FROM json_each(hot_cache.refs_json) r
+                          JOIN events e
+                            ON e.session_id = json_extract(r.value, '$.session_id')
+                           AND e.seq BETWEEN json_extract(r.value, '$.from_seq') AND json_extract(r.value, '$.to_seq')),
+                         created_at
+                     )
+                     WHERE evidence_at = 0;
+                     UPDATE hot_cache
+                     SET updated_at = created_at
+                     WHERE invalidated_at IS NOT NULL AND updated_at = invalidated_at;
+                     CREATE VIEW IF NOT EXISTS active_hot_cache AS
+                     SELECT id, scope, key, value, refs_json, access_count, last_accessed_at,
+                            created_at, updated_at, evidence_at, expires_at, source
+                     FROM hot_cache
+                     WHERE invalidated_at IS NULL
+                       AND (expires_at IS NULL OR expires_at > CAST(strftime('%s','now') AS INTEGER) * 1000);
+                     CREATE INDEX IF NOT EXISTS active_cache_order
+                     ON hot_cache(scope, evidence_at DESC, id DESC) WHERE invalidated_at IS NULL;",
+                )?;
+                tx.pragma_update(None, "user_version", 2)?;
             }
             tx.commit()?;
         }
         ensure!(
-            c.query_row("pragma user_version", [], |r| r.get::<_, i64>(0))? == 1,
+            c.query_row("pragma user_version", [], |r| r.get::<_, i64>(0))? == 2,
             "unsupported database schema"
         );
         Ok(db)
@@ -194,7 +223,7 @@ impl Db {
         let mut c = self.conn()?;
         match name {
             "memory_describe" | "describe" => {
-                let schema=objects(&c,"SELECT name,sql FROM sqlite_schema WHERE type='table' AND (name IN ('sessions','events','episodes','hot_cache') OR name LIKE '%_fts')",[])?;
+                let schema=objects(&c,"SELECT name,sql FROM sqlite_schema WHERE (type='table' AND (name IN ('sessions','events','episodes','hot_cache') OR name LIKE '%_fts')) OR (type='view' AND name='active_hot_cache')",[])?;
                 Ok(
                     json!({"schema":schema,"event_types":EVENT_TYPES,"counts": Self::stats(&c)?,"fleet":objects(&c,"SELECT agent,host,project,count(*) AS sessions FROM sessions GROUP BY agent,host,project ORDER BY sessions DESC LIMIT 200",[])?, "samples":objects(&c,"SELECT session_id,seq,event_type,substr(content,1,200) AS content FROM events ORDER BY id DESC LIMIT 3",[])?}),
                 )
@@ -291,17 +320,26 @@ impl Db {
                 .unwrap_or_else(|| "global".into())
         });
         let start = match p.cursor {
-            None => (2, 0),
+            None => (2, i64::MAX, i64::MAX),
             Some(cursor) => {
-                let (priority, id) = cursor.split_once(':').context("invalid cache cursor")?;
-                let priority = match priority {
-                    "0" => 0,
-                    "1" => 1,
+                let mut parts = cursor.split(':');
+                let priority = match parts.next() {
+                    Some("0") => 0,
+                    Some("1") => 1,
                     _ => bail!("invalid cache cursor"),
                 };
-                let id: i64 = id.parse().context("invalid cache cursor")?;
-                ensure!(id > 0, "invalid cache cursor");
-                (priority, id)
+                let evidence_at: i64 = parts
+                    .next()
+                    .context("invalid cache cursor")?
+                    .parse()
+                    .context("invalid cache cursor")?;
+                let id: i64 = parts
+                    .next()
+                    .context("invalid cache cursor")?
+                    .parse()
+                    .context("invalid cache cursor")?;
+                ensure!(parts.next().is_none() && id > 0, "invalid cache cursor");
+                (priority, evidence_at, id)
             }
         };
         let limit = p.limit.unwrap_or(10).clamp(1, 50);
@@ -312,13 +350,13 @@ impl Db {
         let mut has_more = false;
         {
             let mut list = c.prepare(
-                "SELECT source='agent' AS pinned, id,
+                "SELECT source='agent' AS pinned, evidence_at, id,
                         length(CAST(scope||key||value||refs_json AS BLOB))
                  FROM hot_cache WHERE scope IN ('global',?1) AND invalidated_at IS NULL
                    AND (expires_at IS NULL OR expires_at>?2)
                    AND (?3 IS NULL OR key=?3) AND (?4 IS NULL OR instr(key,?4)=1)
-                   AND (source='agent',id)<(?5,?6)
-                 ORDER BY pinned DESC,id DESC LIMIT ?7",
+                   AND (source='agent',evidence_at,id)<(?5,?6,?7)
+                 ORDER BY pinned DESC,evidence_at DESC,id DESC LIMIT ?8",
             )?;
             let mut rows = list.query(params![
                 scope,
@@ -327,9 +365,10 @@ impl Db {
                 p.prefix,
                 start.0,
                 start.1,
+                start.2,
                 limit as i64 + 1
             ])?;
-            let mut get = c.prepare("SELECT id,scope,key,value,refs_json,expires_at,access_count FROM hot_cache WHERE id=?")?;
+            let mut get = c.prepare("SELECT id,scope,key,value,refs_json,evidence_at,expires_at,access_count FROM hot_cache WHERE id=?")?;
             let mut bytes = 0;
             let mut examined = 0;
             while let Some(row) = rows.next()? {
@@ -337,8 +376,8 @@ impl Db {
                     has_more = true;
                     break;
                 }
-                let (priority, id, raw_bytes): (i64, i64, i64) =
-                    (row.get(0)?, row.get(1)?, row.get(2)?);
+                let (priority, evidence_at, id, raw_bytes): (i64, i64, i64, i64) =
+                    (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
                 if raw_bytes > CACHE_PAYLOAD_BYTES as i64 {
                     skipped_oversized += 1;
                 } else {
@@ -356,7 +395,7 @@ impl Db {
                     }
                 }
                 examined += 1;
-                last = Some((priority, id));
+                last = Some((priority, evidence_at, id));
             }
         }
         if !entries.is_empty() {
@@ -373,7 +412,7 @@ impl Db {
         }
         let next_cursor = last
             .filter(|_| has_more)
-            .map(|(priority, id)| format!("{priority}:{id}"));
+            .map(|(priority, evidence_at, id)| format!("{priority}:{evidence_at}:{id}"));
         Ok(
             json!({"entries":entries,"truncated":has_more || skipped_oversized > 0,
                   "next_cursor":next_cursor,"skipped_oversized":skipped_oversized}),
@@ -395,11 +434,11 @@ impl Db {
         };
         let c = self.conn()?;
         let mut stmt = c.prepare(
-            "SELECT id,scope,key,value,refs_json,expires_at,access_count FROM hot_cache
+            "SELECT id,scope,key,value,refs_json,evidence_at,expires_at,access_count FROM hot_cache
              WHERE scope IN ('global',?1) AND invalidated_at IS NULL
                AND (expires_at IS NULL OR expires_at>?2)
                AND length(CAST(scope||key||value||refs_json AS BLOB))<=?3
-             ORDER BY (source='agent') DESC,(scope=?1) DESC,id DESC LIMIT 256",
+             ORDER BY (source='agent') DESC,(scope=?1) DESC,evidence_at DESC,id DESC LIMIT 256",
         )?;
         let sampled_at_ms = now();
         let mut entries = stmt.query_map(
@@ -411,10 +450,16 @@ impl Db {
         while left > 0 {
             let Some(e) = entries.next() else { break };
             let e = e??;
+            let date = (e.evidence_at > 0)
+                .then(|| chrono::DateTime::from_timestamp_millis(e.evidence_at))
+                .flatten()
+                .map(|dt| format!(" ({})", dt.format("%Y-%m-%d")))
+                .unwrap_or_default();
             let line = format!(
-                "{} / {}: {} [{}]\n",
+                "{} / {}{}: {} [{}]\n",
                 e.scope,
                 e.key,
+                date,
                 e.value,
                 e.refs
                     .iter()
@@ -588,22 +633,28 @@ pub fn set_cache(c: &Connection, p: Set, source: &str) -> Result<i64> {
         !p.refs.is_empty() && !p.key.trim().is_empty() && !p.value.trim().is_empty(),
         "key, value and refs required"
     );
+    let ts = now();
+    let mut evidence_at: Option<i64> = None;
     for r in &p.refs {
         ensure!(
             r.from_seq > 0 && r.to_seq >= r.from_seq,
             "invalid citation range"
         );
-        let count: i64 = c.query_row(
-            "SELECT count(*) FROM events WHERE session_id=? AND seq BETWEEN ? AND ?",
+        let (count, max_ts): (i64, Option<i64>) = c.query_row(
+            "SELECT count(*), max(ts_ms) FROM events WHERE session_id=? AND seq BETWEEN ? AND ?",
             params![r.session_id, r.from_seq, r.to_seq],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         ensure!(
             count == r.to_seq - r.from_seq + 1,
             "citation must refer to existing events"
         );
+        if let Some(t) = max_ts {
+            let clamped = t.min(ts);
+            evidence_at = Some(evidence_at.map_or(clamped, |prev| prev.max(clamped)));
+        }
     }
-    let ts = now();
+    let evidence_at = evidence_at.unwrap_or(ts);
     let expiry = p
         .ttl_seconds
         .map(|s| {
@@ -613,12 +664,12 @@ pub fn set_cache(c: &Connection, p: Set, source: &str) -> Result<i64> {
                 .context("TTL overflow")
         })
         .transpose()?;
-    c.execute("UPDATE hot_cache SET invalidated_at=?1,updated_at=?1,invalidation_reason='superseded' WHERE scope=?2 AND key=?3 AND invalidated_at IS NULL",params![ts,p.scope,p.key])?;
-    c.execute("INSERT INTO hot_cache(scope,key,value,refs_json,last_accessed_at,created_at,updated_at,expires_at,source) VALUES(?1,?2,?3,?4,?5,?5,?5,?6,?7)",params![p.scope,p.key,p.value,serde_json::to_string(&p.refs)?,ts,expiry,source])?;
+    c.execute("UPDATE hot_cache SET invalidated_at=?1,invalidation_reason='superseded' WHERE scope=?2 AND key=?3 AND invalidated_at IS NULL",params![ts,p.scope,p.key])?;
+    c.execute("INSERT INTO hot_cache(scope,key,value,refs_json,last_accessed_at,created_at,updated_at,evidence_at,expires_at,source) VALUES(?1,?2,?3,?4,?5,?5,?5,?6,?7,?8)",params![p.scope,p.key,p.value,serde_json::to_string(&p.refs)?,ts,evidence_at,expiry,source])?;
     Ok(c.last_insert_rowid())
 }
 pub fn invalidate(c: &Connection, p: Invalidate) -> Result<usize> {
-    Ok(c.execute("UPDATE hot_cache SET invalidated_at=?1,updated_at=?1,invalidated_by_event_id=?2,invalidation_reason=?3 WHERE scope=?4 AND key=?5 AND invalidated_at IS NULL",params![now(),p.event_id,p.reason.unwrap_or_default(),p.scope,p.key])?)
+    Ok(c.execute("UPDATE hot_cache SET invalidated_at=?1,invalidated_by_event_id=?2,invalidation_reason=?3 WHERE scope=?4 AND key=?5 AND invalidated_at IS NULL",params![now(),p.event_id,p.reason.unwrap_or_default(),p.scope,p.key])?)
 }
 
 #[cfg(test)]
@@ -767,7 +818,7 @@ mod tests {
                 .lines()
                 .next()
                 .unwrap(),
-            "global / pin: Pinned [s:1-1]"
+            "global / pin (1970-01-01): Pinned [s:1-1]"
         );
         let touched: i64 = c.query_row("SELECT count(*) FROM hot_cache WHERE last_accessed_at > 1 AND source='consolidator'", [], |r|r.get(0)).unwrap();
         assert_eq!(touched, 1);
@@ -787,10 +838,10 @@ mod tests {
         let skip_then_resume = db
             .tool(
                 "cache_get",
-                json!({"prefix":"noise.","limit":1,"cursor":"0:3990"}),
+                json!({"prefix":"noise.","limit":1,"cursor":"0:0:3990"}),
             )
             .unwrap();
-        assert_eq!(skip_then_resume["next_cursor"], "0:3989");
+        assert_eq!(skip_then_resume["next_cursor"], "0:0:3989");
         let resumed = db
             .tool(
                 "cache_get",
@@ -802,7 +853,7 @@ mod tests {
         let max = db
             .tool(
                 "cache_get",
-                json!({"prefix":"noise.","cursor":"0:3989","limit":100000}),
+                json!({"prefix":"noise.","cursor":"0:0:3989","limit":100000}),
             )
             .unwrap();
         assert_eq!(max["entries"].as_array().unwrap().len(), 50);
@@ -812,6 +863,7 @@ mod tests {
             json!([])
         );
         assert!(db.tool("cache_get", json!({"cursor":"bogus"})).is_err());
+        assert!(db.tool("cache_get", json!({"cursor":"0:3990"})).is_err());
     }
     #[test]
     fn cited_cache_history_and_ttl() {
@@ -849,5 +901,85 @@ mod tests {
         args["ttl_seconds"] = json!(0);
         db.tool("cache_set", args).unwrap();
         assert!(db.render_l0_context("demo", 200).unwrap().is_empty());
+    }
+    #[test]
+    fn evidence_at_orders_newer_facts_first_and_migration_v1_to_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            let full = include_str!("schema.sql");
+            let before_view = full.split("CREATE VIEW active_hot_cache").next().unwrap();
+            let after_idx = full
+                .split("WHERE invalidated_at IS NULL;\n")
+                .last()
+                .unwrap();
+            let v1_schema = format!(
+                "{}{}",
+                before_view.replace("    evidence_at INTEGER NOT NULL DEFAULT 0,\n", ""),
+                after_idx
+            );
+            c.execute_batch(&v1_schema).unwrap();
+            c.execute_batch(
+                "INSERT INTO sessions(session_id,host,agent,project,started_at,last_event_at,updated_at)
+                 VALUES('s1','h','pi','demo',1000,2000,2000);
+                 INSERT INTO events(session_id,seq,ts_ms,event_type,content)
+                 VALUES('s1',1,1700000000000,'user_message','old'),
+                       ('s1',2,1750000000000,'user_message','new');
+                 INSERT INTO hot_cache(scope,key,value,refs_json,last_accessed_at,created_at,updated_at,invalidated_at,source)
+                 VALUES('project:demo','dead','Old dead','[{\"session_id\":\"s1\",\"from_seq\":1,\"to_seq\":1}]',10,1760000000000,1790000000000,1790000000000,'consolidator'),
+                       ('project:demo','newer','Newer fact','[{\"session_id\":\"s1\",\"from_seq\":2,\"to_seq\":2}]',10,1780000000000,1780000000000,NULL,'consolidator'),
+                       ('project:demo','older','Older fact','[{\"session_id\":\"s1\",\"from_seq\":1,\"to_seq\":1}]',10,1785000000000,1785000000000,NULL,'consolidator');",
+            )
+            .unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        // Migration backfilled evidence_at and repaired updated_at on dead rows.
+        let rows = db
+            .tool(
+                "sessions_query",
+                json!({"sql":"SELECT key, evidence_at, updated_at, invalidated_at FROM hot_cache ORDER BY id"}),
+            )
+            .unwrap();
+        assert_eq!(
+            rows["rows"],
+            json!([
+                ["dead", 1700000000000_i64, 1760000000000_i64, 1790000000000_i64],
+                ["newer", 1750000000000_i64, 1780000000000_i64, null],
+                ["older", 1700000000000_i64, 1785000000000_i64, null]
+            ])
+        );
+        // active_hot_cache view excludes invalidated rows.
+        let active_view = db
+            .tool(
+                "sessions_query",
+                json!({"sql":"SELECT key FROM active_hot_cache ORDER BY evidence_at DESC"}),
+            )
+            .unwrap();
+        assert_eq!(active_view["rows"], json!([["newer"], ["older"]]));
+        // cache_get & render_l0_context rank by evidence_at DESC even though 'older' has higher id.
+        let page = db.tool("cache_get", json!({"project":"demo"})).unwrap();
+        assert_eq!(page["entries"][0]["key"], "newer");
+        assert_eq!(page["entries"][0]["evidence_at"], 1750000000000_i64);
+        assert_eq!(page["entries"][1]["key"], "older");
+        assert_eq!(page["entries"][1]["evidence_at"], 1700000000000_i64);
+        let l0 = db.render_l0_context("demo", 500).unwrap();
+        let lines: Vec<_> = l0.lines().collect();
+        assert!(lines[0].contains("newer (2025-06-15)"));
+        assert!(lines[1].contains("older (2023-11-14)"));
+        // Invalidating must not bump updated_at.
+        db.tool(
+            "cache_invalidate",
+            json!({"scope":"project:demo","key":"older","reason":"stale"}),
+        )
+        .unwrap();
+        let after_inv = db
+            .tool(
+                "sessions_query",
+                json!({"sql":"SELECT updated_at, invalidated_at IS NOT NULL FROM hot_cache WHERE key='older'"}),
+            )
+            .unwrap();
+        assert_eq!(after_inv["rows"], json!([[1785000000000_i64, 1]]));
     }
 }

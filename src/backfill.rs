@@ -81,7 +81,8 @@ pub fn parse_record(s: &mut SessionUpsert, v: &Value, origin: &str) -> Vec<Event
     }
     let ts = timestamp(&v["timestamp"])
         .or_else(|| timestamp(&v["created_at"]))
-        .or_else(|| timestamp(&v["ts_ms"]));
+        .or_else(|| timestamp(&v["ts_ms"]))
+        .or_else(|| v.pointer("/snapshot/timestamp").and_then(timestamp));
     if s.started_at.is_none() {
         s.started_at = ts
     }
@@ -218,6 +219,8 @@ struct Cursor {
     first: String,
     session: SessionUpsert,
     #[serde(default)]
+    last_ts: Option<i64>,
+    #[serde(default)]
     db_pos: (i64, String),
 }
 type State = BTreeMap<String, Cursor>;
@@ -246,6 +249,30 @@ fn fallback(path: &Path, src: &str) -> String {
         .to_string_lossy()
         .into_owned()
 }
+fn file_mtime_ms(meta: &fs::Metadata) -> Option<i64> {
+    meta.modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+}
+fn apply_timestamps(
+    session: &mut SessionUpsert,
+    events: &mut [EventInput],
+    last_ts: &mut Option<i64>,
+    fallback_ts: Option<i64>,
+) {
+    for event in events {
+        if let Some(t) = event.ts_ms {
+            *last_ts = Some(t);
+        } else if let Some(t) = (*last_ts).or(fallback_ts) {
+            event.ts_ms = Some(t);
+        }
+    }
+    if session.started_at.is_none() {
+        session.started_at = (*last_ts).or(fallback_ts);
+    }
+}
 pub fn tail(
     c: &Config,
     src: &str,
@@ -265,7 +292,9 @@ pub fn tail(
         return Ok(0);
     }
     let fingerprint = digest(&first);
-    let length = reader.get_ref().metadata()?.len();
+    let meta = reader.get_ref().metadata()?;
+    let length = meta.len();
+    let fallback_ts = file_mtime_ms(&meta);
     let cursor = state.entry(key.clone()).or_default();
     if cursor.first != fingerprint || cursor.offset > length {
         *cursor = Cursor {
@@ -281,6 +310,7 @@ pub fn tail(
     }
     let mut offset = cursor.offset;
     let mut session = cursor.session.clone();
+    let mut last_ts = cursor.last_ts;
     reader.seek(SeekFrom::Start(offset))?;
     let mut count = 0;
     let mut buf = String::new();
@@ -298,7 +328,8 @@ pub fn tail(
             let v: Value = serde_json::from_str(raw)
                 .unwrap_or_else(|_| json!({"type":"unparsed","content":raw}));
             let origin = format!("{}:{offset}", path.display());
-            let events = parse_record(&mut session, &v, &origin);
+            let mut events = parse_record(&mut session, &v, &origin);
+            apply_timestamps(&mut session, &mut events, &mut last_ts, fallback_ts);
             if batch
                 .sessions
                 .last()
@@ -321,6 +352,7 @@ pub fn tail(
             let cursor = state.get_mut(&key).unwrap();
             cursor.offset = offset;
             cursor.session = session.clone();
+            cursor.last_ts = last_ts;
             checkpoint(state_path, &state)?;
         }
         count += read;
@@ -587,5 +619,49 @@ mod tests {
             assert_eq!(events[0].content, "two\nlines");
             assert_eq!(events[0].metadata, v);
         }
+    }
+    #[test]
+    fn tail_inherits_previous_timestamp_for_metadata_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let transcript = temp.path().join("sess.jsonl");
+        let lines = [
+            json!({"sessionId":"s1","type":"user","timestamp":"2026-11-02T03:10:32Z","message":{"role":"user","content":"hello"}}),
+            json!({"type":"file-history-snapshot","snapshot":{"timestamp":"2026-11-02T03:10:40Z"}}),
+            json!({"type":"last-prompt","lastPrompt":"hello","sessionId":"s1"}),
+        ];
+        let body = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&transcript, body).unwrap();
+        let c = Config {
+            spool_dir: temp.path().join("spool"),
+            ..Default::default()
+        };
+        let state_path = temp.path().join("state.json");
+        assert_eq!(
+            tail(&c, "claude", &transcript, None, &state_path, 100, false).unwrap(),
+            3
+        );
+        let spooled: String = fs::read_dir(&c.spool_dir)
+            .unwrap()
+            .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        let ts_values: Vec<i64> = spooled
+            .lines()
+            .filter_map(|l| {
+                let v: Value = serde_json::from_str(l).ok()?;
+                v.get("event")?.get("ts_ms")?.as_i64()
+            })
+            .collect();
+        let t1 = chrono::DateTime::parse_from_rfc3339("2026-11-02T03:10:32Z")
+            .unwrap()
+            .timestamp_millis();
+        let t2 = chrono::DateTime::parse_from_rfc3339("2026-11-02T03:10:40Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(ts_values, vec![t1, t2, t2]);
     }
 }

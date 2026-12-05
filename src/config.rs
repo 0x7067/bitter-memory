@@ -21,6 +21,7 @@ pub struct Config {
     pub consolidate_interval_secs: u64,
     pub l0_max_chars: usize,
     pub l0_cache_ttl_secs: u64,
+    pub l0_cache_max_stale_secs: u64,
     pub hook_timeout_ms: u64,
 }
 impl Default for Config {
@@ -50,6 +51,7 @@ impl Default for Config {
             consolidate_interval_secs: 300,
             l0_max_chars: 6000,
             l0_cache_ttl_secs: 60,
+            l0_cache_max_stale_secs: 3600,
             hook_timeout_ms: 1500,
         }
     }
@@ -83,6 +85,7 @@ impl Config {
             consolidate_interval_secs,
             l0_max_chars,
             l0_cache_ttl_secs,
+            l0_cache_max_stale_secs,
             hook_timeout_ms
         );
         for p in [&mut c.db_path, &mut c.spool_dir, &mut c.cache_dir] {
@@ -97,6 +100,9 @@ impl Config {
     }
     pub fn l0_cache_ttl(&self) -> Duration {
         Duration::from_secs(self.l0_cache_ttl_secs)
+    }
+    pub fn l0_cache_max_stale(&self) -> Duration {
+        Duration::from_secs(self.l0_cache_max_stale_secs.max(self.l0_cache_ttl_secs))
     }
     pub fn state(&self, name: &str) -> PathBuf {
         self.spool_dir.parent().unwrap_or(Path::new(".")).join(name)

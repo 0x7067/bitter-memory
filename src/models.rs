@@ -104,6 +104,7 @@ pub struct HotCacheEntry {
     pub key: String,
     pub value: String,
     pub refs: Vec<L2Ref>,
+    pub evidence_at: i64,
     pub expires_at: Option<i64>,
     pub access_count: i64,
 }
@@ -153,7 +154,7 @@ pub fn tools() -> Vec<Value> {
  tool!("sessions_list",List,"Browse L1 session metadata by agent, host, project or epoch-millisecond window. Follow a session ID into sessions_read."),
  tool!("sessions_search",Search,"Find BM25-ranked evidence. Choose events for verbatim L2 hits, or episodes/sessions for L1 pointers. Read neighboring sequence numbers before citing."),
  tool!("sessions_read",Read,"Read a bounded inclusive range of verbatim L2 events. Use session_id and seq as citations."),
- tool!("sessions_query",Query,"Run a bounded read-only SQLite SELECT, WITH or EXPLAIN to aggregate fleet evidence. Use memory_describe to inspect tables."),
+ tool!("sessions_query",Query,"Run a bounded read-only SQLite SELECT, WITH or EXPLAIN to aggregate fleet evidence. Use memory_describe to inspect tables; query active_hot_cache (not raw hot_cache) for live L0 facts."),
  tool!("cache_get",Get,"Look up active L0 facts by exact key or literal key prefix. Returns a bounded page (default 10, at most 8 KiB of JSON), pinned facts first. Project scope includes global facts. Follow next_cursor with the same filters only if needed; oversized entries are omitted. Verify relevant L2 citations."),
  tool!("cache_set",Set,"Pin or replace a concise durable fact in global or project:<name>. Supply supporting L2 ranges and optionally a TTL in seconds."),
  tool!("cache_invalidate",Invalidate,"Retire an obsolete L0 fact. Link the contradicting L2 event by global event_id and explain the reason.")]

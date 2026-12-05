@@ -55,6 +55,7 @@ CREATE TABLE hot_cache (
     last_accessed_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    evidence_at INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER,
     invalidated_at INTEGER,
     invalidated_by_event_id INTEGER REFERENCES events(id),
@@ -62,7 +63,15 @@ CREATE TABLE hot_cache (
     source TEXT NOT NULL DEFAULT 'agent'
 );
 
+CREATE VIEW active_hot_cache AS
+SELECT id, scope, key, value, refs_json, access_count, last_accessed_at,
+       created_at, updated_at, evidence_at, expires_at, source
+FROM hot_cache
+WHERE invalidated_at IS NULL
+  AND (expires_at IS NULL OR expires_at > CAST(strftime('%s','now') AS INTEGER) * 1000);
+
 CREATE UNIQUE INDEX active_cache_key ON hot_cache(scope,key) WHERE invalidated_at IS NULL;
+CREATE INDEX active_cache_order ON hot_cache(scope, evidence_at DESC, id DESC) WHERE invalidated_at IS NULL;
 CREATE INDEX sessions_recent ON sessions(last_event_at DESC);
 CREATE VIRTUAL TABLE events_fts USING fts5(content, tool_name, event_type, session_id,content='events',content_rowid='rowid',tokenize='porter unicode61');
 CREATE TRIGGER events_ai AFTER INSERT ON events

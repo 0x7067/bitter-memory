@@ -291,6 +291,11 @@ impl Client {
         use std::io::Read;
         let mut file = File::open(self.cache_path(p)).ok()?;
         let meta = file.metadata().ok()?;
+        let age = meta.modified().ok()?.elapsed().ok()?;
+        // Bound how stale a snapshot may be before it is ignored entirely.
+        if age > self.config.l0_cache_max_stale() {
+            return None;
+        }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).ok()?;
         let L0Snapshot {
@@ -304,11 +309,7 @@ impl Client {
         } else {
             now_ms
         };
-        let fresh = meta
-            .modified()
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age <= self.config.l0_cache_ttl());
+        let fresh = age <= self.config.l0_cache_ttl();
         // A refresh can refill the character budget with entries that didn't fit before.
         let has_expired = entries
             .iter()

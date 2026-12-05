@@ -59,7 +59,7 @@ fn window(db: &Db, id: &str) -> Result<Option<Window>> {
     if events.is_empty() {
         return Ok(None);
     }
-    let facts=objects(&c,"SELECT id,scope,key,value,source FROM hot_cache WHERE scope IN ('global',?) AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND length(CAST(value AS BLOB))<=2048 ORDER BY (source='agent') DESC,id DESC LIMIT 16",params![format!("project:{project}"),now()])?;
+    let facts=objects(&c,"SELECT id,scope,key,value,evidence_at,source FROM hot_cache WHERE scope IN ('global',?) AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND length(CAST(value AS BLOB))<=2048 ORDER BY (source='agent') DESC,evidence_at DESC,id DESC LIMIT 16",params![format!("project:{project}"),now()])?;
     Ok(Some(Window {
         session: id.into(),
         through,
@@ -100,7 +100,12 @@ fn apply(db: &Db, w: Window, d: Derived) -> Result<bool> {
             let Some(event) = w.events.iter().find(|event| event["seq"] == contra.seq) else {
                 continue;
             };
-            if !w.facts.iter().any(|fact| fact["id"] == contra.cache_id)
+            let Some(fact) = w.facts.iter().find(|fact| fact["id"] == contra.cache_id) else {
+                continue;
+            };
+            let event_ts = event["ts_ms"].as_i64().unwrap_or(0);
+            let fact_ts = fact["evidence_at"].as_i64().unwrap_or(0);
+            if event_ts < fact_ts
                 || !supports(event, contra.kind, ts)
                 || contra.reason.trim().is_empty()
                 || contra.reason.len() > 512
@@ -108,7 +113,7 @@ fn apply(db: &Db, w: Window, d: Derived) -> Result<bool> {
                 continue;
             }
             tx.execute(
-                "UPDATE hot_cache SET invalidated_at=?1,updated_at=?1,invalidated_by_event_id=?2,
+                "UPDATE hot_cache SET invalidated_at=?1,invalidated_by_event_id=?2,
                  invalidation_reason=?3 WHERE id=?4 AND scope=?5 AND source='consolidator'
                  AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?1)",
                 params![
@@ -142,13 +147,13 @@ fn apply(db: &Db, w: Window, d: Derived) -> Result<bool> {
                 }
             }
         }
-        // Injection and eviction both use newest derived entries, not access counters;
-        // counters historically counted bulk reads and are not evidence of utility.
+        // Injection and eviction both use newest evidence time, not access counters
+        // or insertion order; backfilled sessions must not evict fresher facts.
         tx.execute(
-            "UPDATE hot_cache SET invalidated_at=?1,updated_at=?1,invalidation_reason='automatic scope cap'
+            "UPDATE hot_cache SET invalidated_at=?1,invalidation_reason='automatic scope cap'
              WHERE id IN (SELECT id FROM hot_cache WHERE scope=?2 AND source='consolidator'
                  AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?1)
-                 ORDER BY id DESC LIMIT -1 OFFSET ?3)",
+                 ORDER BY evidence_at DESC, id DESC LIMIT -1 OFFSET ?3)",
             params![ts,scope,AUTO_SCOPE_LIMIT as i64],
         )?;
     }
@@ -165,8 +170,15 @@ fn supports(event: &Value, kind: EvidenceKind, ts: i64) -> bool {
     match kind {
         EvidenceKind::StandingRule => {
             event["event_type"] == "user_message"
-                && event["content"].as_str().is_some_and(|s| {
-                    let s = s.to_ascii_lowercase();
+                && event["content"].as_str().is_some_and(|raw| {
+                    let trimmed = raw.trim_start();
+                    if trimmed.starts_with("<system-reminder>")
+                        || trimmed.starts_with("# AGENTS.md instructions")
+                        || trimmed.starts_with("<INSTRUCTIONS>")
+                    {
+                        return false;
+                    }
+                    let s = raw.to_ascii_lowercase();
                     [
                         "always ",
                         "never ",
@@ -315,7 +327,7 @@ pub async fn run_before(
             "SELECT session_id FROM sessions s
             WHERE (?1 IS NULL OR session_id=?1) AND last_event_at<=?3 AND EXISTS (
                 SELECT 1 FROM events e WHERE e.session_id=s.session_id AND seq>s.summary_through_seq
-            ) ORDER BY updated_at,session_id LIMIT ?2",
+            ) ORDER BY last_event_at DESC,session_id LIMIT ?2",
         )?;
         let ids = st
             .query_map(params![session, limit.min(1000) as i64, idle_before], |r| {

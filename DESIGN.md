@@ -95,12 +95,14 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
   - `last_accessed_at INTEGER NOT NULL`
   - `created_at INTEGER NOT NULL`
   - `updated_at INTEGER NOT NULL`
+  - `evidence_at INTEGER NOT NULL DEFAULT 0` (epoch ms of the newest cited L2 event; used for recency ordering and L0 display)
   - `expires_at INTEGER` (nullable epoch ms for TTL invalidation)
   - `invalidated_at INTEGER` (nullable epoch ms)
   - `invalidated_by_event_id INTEGER` (nullable FK to `events(id)`)
   - `invalidation_reason TEXT NOT NULL DEFAULT ''`
   - `source TEXT NOT NULL DEFAULT 'agent'` (`agent` | `consolidator`)
   - Partial unique index on `(scope, key) WHERE invalidated_at IS NULL`.
+  - `active_hot_cache` SQL view exposing only live (non-invalidated, non-expired) rows.
 
 ## MCP Tools (Closed-Loop Retrieval + Cache)
 
@@ -109,7 +111,7 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
 3. `sessions_search`: FTS5 full-text search across L2 events (and optionally L1 episodes/sessions), returning BM25-ranked snippets with `session_id`, `seq`, `event_type`, `role`, `ts_ms`, `agent`, `project`, `host`.
 4. `sessions_read`: Read verbatim L2 events for `session_id` in `[from_seq, to_seq]` (with safe default window and max char cap).
 5. `sessions_query`: Execute read-only SQL (`SELECT`/`WITH`/`EXPLAIN`) against the fleet SQLite DB via a strictly read-only connection + SQLite authorizer + row/output caps + query timeout.
-6. `cache_get`: Look up active L0 entries by exact `key` or literal `prefix`. Default scope is `global`; `project` or `scope: "project:<name>"` includes global entries. The result is `{entries, truncated, next_cursor, skipped_oversized}`, not a bare array. Pages default to 10 matches (limit clamped to 1–50) and are capped at 8 KiB of compact UTF-8 JSON. Follow `next_cursor` with the same filters; oversized legacy rows are omitted and counted. Pins come first, then newest IDs within each tier. Only delivered entries get an access-count bump. Pagination is live, not a snapshot.
+6. `cache_get`: Look up active L0 entries by exact `key` or literal `prefix`. Default scope is `global`; `project` or `scope: "project:<name>"` includes global entries. The result is `{entries, truncated, next_cursor, skipped_oversized}`, not a bare array. Pages default to 10 matches (limit clamped to 1–50) and are capped at 8 KiB of compact UTF-8 JSON. Follow `next_cursor` with the same filters; oversized legacy rows are omitted and counted. Pins come first, then newest `evidence_at` (then `id`) within each tier. Only delivered entries get an access-count bump. Pagination is live, not a snapshot.
 7. `cache_set`: Pin or update an L0 hot cache entry with mandatory L2 citations (`refs`) and optional `ttl_seconds`.
 8. `cache_invalidate`: Mark an active L0 hot cache entry as invalidated with optional `event_id` and `reason`.
 
