@@ -118,7 +118,7 @@ pub enum Layer {
     Sessions,
     Episodes,
 }
-payload!(Search{query:String,layer:Option<Layer>,limit:Option<usize>});
+payload!(Search{query:String,layer:Option<Layer>,project:Option<String>,agent:Option<String>,host:Option<String>,from_ts:Option<i64>,to_ts:Option<i64>,limit:Option<usize>});
 payload!(Read{session_id:String,from_seq:Option<i64>,to_seq:Option<i64>,max_chars:Option<usize>,content_offset:Option<usize>,include_metadata:Option<bool>,limit:Option<usize>});
 payload!(Query{sql:String,limit:Option<usize>});
 pub const CACHE_PAGE_BYTES: usize = 8192;

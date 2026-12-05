@@ -71,52 +71,113 @@ impl Db {
         let c = Connection::open(&self.0)?;
         c.busy_timeout(Duration::from_secs(5))?;
         c.pragma_update(None, "foreign_keys", true)?;
+        c.pragma_update(None, "synchronous", "NORMAL")?;
+        c.pragma_update(None, "temp_store", "MEMORY")?;
         Ok(c)
     }
     pub fn ingest(&self, b: Batch) -> Result<Value> {
         let mut c = self.conn()?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut inserted = 0;
+        let ts_now = now();
+        let mut known_sessions = std::collections::HashSet::with_capacity(b.sessions.len());
         for s in b.sessions {
             ensure!(!s.session_id.is_empty(), "missing session_id");
-            tx.execute("INSERT INTO sessions(session_id,host,agent,project,cwd,branch,title,started_at,last_event_at,updated_at,tags_json,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,coalesce(?10,'[]'),coalesce(?11,'{}')) ON CONFLICT(session_id) DO UPDATE SET host=coalesce(nullif(excluded.host,''),host),agent=coalesce(nullif(excluded.agent,''),agent),project=coalesce(nullif(excluded.project,''),project),cwd=coalesce(nullif(excluded.cwd,''),cwd),branch=coalesce(nullif(excluded.branch,''),branch),title=coalesce(nullif(excluded.title,''),title),started_at=min(started_at,excluded.started_at),updated_at=excluded.updated_at,tags_json=coalesce(?10,tags_json),metadata_json=coalesce(?11,metadata_json)",params![s.session_id,s.host,s.agent,s.project,s.cwd,s.branch,s.title,s.started_at.unwrap_or_else(now),now(),s.tags.map(|v|json!(v).to_string()),s.metadata.map(|v|v.to_string())])?;
+            known_sessions.insert(s.session_id.clone());
+            tx.execute("INSERT INTO sessions(session_id,host,agent,project,cwd,branch,title,started_at,last_event_at,updated_at,tags_json,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,coalesce(?10,'[]'),coalesce(?11,'{}')) ON CONFLICT(session_id) DO UPDATE SET host=coalesce(nullif(excluded.host,''),host),agent=coalesce(nullif(excluded.agent,''),agent),project=coalesce(nullif(excluded.project,''),project),cwd=coalesce(nullif(excluded.cwd,''),cwd),branch=coalesce(nullif(excluded.branch,''),branch),title=coalesce(nullif(excluded.title,''),title),started_at=min(started_at,excluded.started_at),updated_at=excluded.updated_at,tags_json=coalesce(?10,tags_json),metadata_json=coalesce(?11,metadata_json)",params![s.session_id,s.host,s.agent,s.project,s.cwd,s.branch,s.title,s.started_at.unwrap_or(ts_now),ts_now,s.tags.map(|v|json!(v).to_string()),s.metadata.map(|v|v.to_string())])?;
         }
-        for e in b.events {
-            ensure!(
-                !e.session_id.is_empty() && EVENT_TYPES.contains(&e.event_type.as_str()),
-                "invalid session or event type"
-            );
-            if let Some(key) = &e.dedupe_key {
-                ensure!(!key.is_empty(), "empty dedupe_key");
-                if let Some(owner) = tx
-                    .query_row(
-                        "SELECT session_id FROM events WHERE dedupe_key=?",
-                        [key],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                {
-                    ensure!(
-                        owner == e.session_id,
-                        "dedupe key belongs to another session"
-                    );
-                    continue;
-                }
-            }
-            let ts = e.ts_ms.unwrap_or_else(now);
-            tx.execute("INSERT INTO sessions(session_id,agent,host,started_at,last_event_at,updated_at) VALUES(?1,'','',?2,?2,?2) ON CONFLICT DO NOTHING",params![e.session_id,ts])?;
-            let last: i64 = tx.query_row(
-                "SELECT coalesce(max(seq),0) FROM events WHERE session_id=?",
-                [&e.session_id],
-                |r| r.get(0),
+        struct SessionDelta {
+            last_seq: i64,
+            events: i64,
+            turns: i64,
+            min_ts: i64,
+            max_ts: i64,
+        }
+        let mut deltas: std::collections::HashMap<String, SessionDelta> =
+            std::collections::HashMap::new();
+        {
+            let mut check_dedupe =
+                tx.prepare_cached("SELECT session_id FROM events WHERE dedupe_key=?")?;
+            let mut ensure_session = tx.prepare_cached(
+                "INSERT INTO sessions(session_id,agent,host,started_at,last_event_at,updated_at) VALUES(?1,'','',?2,?2,?2) ON CONFLICT DO NOTHING",
             )?;
-            let seq = e
-                .seq
-                .unwrap_or(last.checked_add(1).context("sequence exhausted")?);
-            ensure!(seq > last, "sequence must advance");
-            tx.execute("INSERT INTO events(session_id,seq,dedupe_key,ts_ms,event_type,role,tool_name,content,metadata_json) VALUES(?,?,?,?,?,?,?,?,?)",params![e.session_id,seq,e.dedupe_key,ts,e.event_type,e.role,e.tool_name,e.content,e.metadata.to_string()])?;
-            tx.execute("UPDATE sessions SET event_count=event_count+1,turn_count=turn_count+?1,started_at=min(started_at,?2),last_event_at=CASE WHEN event_count=0 THEN ?2 ELSE max(last_event_at,?2) END,updated_at=?3 WHERE session_id=?4",params![e.event_type=="user_message",ts,now(),e.session_id])?;
-            inserted += 1;
+            let mut max_seq_stmt =
+                tx.prepare_cached("SELECT coalesce(max(seq),0) FROM events WHERE session_id=?")?;
+            let mut insert_event = tx.prepare_cached(
+                "INSERT INTO events(session_id,seq,dedupe_key,ts_ms,event_type,role,tool_name,content,metadata_json) VALUES(?,?,?,?,?,?,?,?,?)",
+            )?;
+            for e in b.events {
+                ensure!(
+                    !e.session_id.is_empty() && EVENT_TYPES.contains(&e.event_type.as_str()),
+                    "invalid session or event type"
+                );
+                if let Some(key) = &e.dedupe_key {
+                    ensure!(!key.is_empty(), "empty dedupe_key");
+                    if let Some(owner) = check_dedupe
+                        .query_row([key], |r| r.get::<_, String>(0))
+                        .optional()?
+                    {
+                        ensure!(
+                            owner == e.session_id,
+                            "dedupe key belongs to another session"
+                        );
+                        continue;
+                    }
+                }
+                let ts = e.ts_ms.unwrap_or(ts_now);
+                if known_sessions.insert(e.session_id.clone()) {
+                    ensure_session.execute(params![e.session_id, ts])?;
+                }
+                let delta = match deltas.get_mut(&e.session_id) {
+                    Some(d) => d,
+                    None => {
+                        let last: i64 = max_seq_stmt.query_row([&e.session_id], |r| r.get(0))?;
+                        deltas.entry(e.session_id.clone()).or_insert(SessionDelta {
+                            last_seq: last,
+                            events: 0,
+                            turns: 0,
+                            min_ts: ts,
+                            max_ts: ts,
+                        })
+                    }
+                };
+                let seq = e.seq.unwrap_or(
+                    delta
+                        .last_seq
+                        .checked_add(1)
+                        .context("sequence exhausted")?,
+                );
+                ensure!(seq > delta.last_seq, "sequence must advance");
+                insert_event.execute(params![
+                    e.session_id,
+                    seq,
+                    e.dedupe_key,
+                    ts,
+                    e.event_type,
+                    e.role,
+                    e.tool_name,
+                    e.content,
+                    e.metadata.to_string()
+                ])?;
+                delta.last_seq = seq;
+                delta.events += 1;
+                if e.event_type == "user_message" {
+                    delta.turns += 1;
+                }
+                delta.min_ts = delta.min_ts.min(ts);
+                delta.max_ts = delta.max_ts.max(ts);
+                inserted += 1;
+            }
+        }
+        {
+            let mut update_session = tx.prepare_cached(
+                "UPDATE sessions SET event_count=event_count+?1,turn_count=turn_count+?2,started_at=min(started_at,?3),last_event_at=CASE WHEN event_count=0 THEN ?4 ELSE max(last_event_at,?4) END,updated_at=?5 WHERE session_id=?6",
+            )?;
+            for (session_id, d) in deltas {
+                update_session.execute(params![
+                    d.events, d.turns, d.min_ts, d.max_ts, ts_now, session_id
+                ])?;
+            }
         }
         tx.commit()?;
         Ok(json!({"inserted":inserted}))
@@ -244,14 +305,13 @@ impl Db {
             }
         };
         let limit = p.limit.unwrap_or(10).clamp(1, 50);
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ts = now();
         let mut entries = Vec::new();
         let mut skipped_oversized = 0;
         let mut last = None;
         let mut has_more = false;
         {
-            let mut list = tx.prepare(
+            let mut list = c.prepare(
                 "SELECT source='agent' AS pinned, id,
                         length(CAST(scope||key||value||refs_json AS BLOB))
                  FROM hot_cache WHERE scope IN ('global',?1) AND invalidated_at IS NULL
@@ -269,9 +329,7 @@ impl Db {
                 start.1,
                 limit as i64 + 1
             ])?;
-            let mut get = tx.prepare("SELECT id,scope,key,value,refs_json,expires_at,access_count FROM hot_cache WHERE id=?")?;
-            let mut touch =
-                tx.prepare("UPDATE hot_cache SET access_count=?1,last_accessed_at=?2 WHERE id=?3")?;
+            let mut get = c.prepare("SELECT id,scope,key,value,refs_json,expires_at,access_count FROM hot_cache WHERE id=?")?;
             let mut bytes = 0;
             let mut examined = 0;
             while let Some(row) = rows.next()? {
@@ -294,7 +352,6 @@ impl Db {
                         break;
                     } else {
                         bytes += size;
-                        touch.execute(params![entry.access_count, ts, id])?;
                         entries.push(entry);
                     }
                 }
@@ -302,7 +359,18 @@ impl Db {
                 last = Some((priority, id));
             }
         }
-        tx.commit()?;
+        if !entries.is_empty() {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut touch = tx.prepare_cached(
+                    "UPDATE hot_cache SET access_count=access_count+1,last_accessed_at=?1 WHERE id=?2",
+                )?;
+                for e in &entries {
+                    touch.execute(params![ts, e.id])?;
+                }
+            }
+            tx.commit()?;
+        }
         let next_cursor = last
             .filter(|_| has_more)
             .map(|(priority, id)| format!("{priority}:{id}"));
@@ -471,11 +539,19 @@ pub fn objects(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Ve
     Ok(out)
 }
 fn search(c: &Connection, p: Search) -> Result<Value> {
-    let sql=match p.layer.unwrap_or_default(){
- Layer::Events=>"SELECT e.session_id,e.seq,e.event_type,e.role,e.ts_ms,s.agent,s.project,s.host,snippet(events_fts,0,'[',']','…',24) snippet,bm25(events_fts) rank FROM events_fts JOIN events e ON e.id=events_fts.rowid JOIN sessions s USING(session_id) WHERE events_fts MATCH ? ORDER BY rank LIMIT ?",
- Layer::Episodes=>"SELECT e.*,snippet(episodes_fts,-1,'[',']','…',24) snippet,bm25(episodes_fts) rank FROM episodes_fts JOIN episodes e ON e.id=episodes_fts.rowid WHERE episodes_fts MATCH ? ORDER BY rank LIMIT ?",
- Layer::Sessions=>"SELECT s.*,snippet(sessions_fts,-1,'[',']','…',24) snippet,bm25(sessions_fts) rank FROM sessions_fts JOIN sessions s ON s.rowid=sessions_fts.rowid WHERE sessions_fts MATCH ? ORDER BY rank LIMIT ?"};
-    let run = |q: &str| objects(c, sql, params![q, p.limit.unwrap_or(30).min(500) as i64]);
+    let sql = match p.layer.unwrap_or_default() {
+        Layer::Events => "SELECT e.session_id,e.seq,e.event_type,e.role,e.ts_ms,s.agent,s.project,s.host,snippet(events_fts,0,'[',']','…',24) snippet,events_fts.rank rank FROM events_fts JOIN events e ON e.id=events_fts.rowid JOIN sessions s USING(session_id) WHERE events_fts MATCH ?1 AND (?2 IS NULL OR s.project=?2) AND (?3 IS NULL OR s.agent=?3) AND (?4 IS NULL OR s.host=?4) AND (?5 IS NULL OR e.ts_ms>=?5) AND (?6 IS NULL OR e.ts_ms<=?6) ORDER BY events_fts.rank LIMIT ?7",
+        Layer::Episodes => "SELECT e.*,s.agent,s.project,s.host,snippet(episodes_fts,-1,'[',']','…',24) snippet,episodes_fts.rank rank FROM episodes_fts JOIN episodes e ON e.id=episodes_fts.rowid JOIN sessions s USING(session_id) WHERE episodes_fts MATCH ?1 AND (?2 IS NULL OR s.project=?2) AND (?3 IS NULL OR s.agent=?3) AND (?4 IS NULL OR s.host=?4) AND (?5 IS NULL OR s.last_event_at>=?5) AND (?6 IS NULL OR s.started_at<=?6) ORDER BY episodes_fts.rank LIMIT ?7",
+        Layer::Sessions => "SELECT s.*,snippet(sessions_fts,-1,'[',']','…',24) snippet,sessions_fts.rank rank FROM sessions_fts JOIN sessions s ON s.rowid=sessions_fts.rowid WHERE sessions_fts MATCH ?1 AND (?2 IS NULL OR s.project=?2) AND (?3 IS NULL OR s.agent=?3) AND (?4 IS NULL OR s.host=?4) AND (?5 IS NULL OR s.last_event_at>=?5) AND (?6 IS NULL OR s.started_at<=?6) ORDER BY sessions_fts.rank LIMIT ?7",
+    };
+    let limit = p.limit.unwrap_or(30).min(500) as i64;
+    let run = |q: &str| {
+        objects(
+            c,
+            sql,
+            params![q, p.project, p.agent, p.host, p.from_ts, p.to_ts, limit],
+        )
+    };
     let hits = match run(&p.query) {
         Ok(v) => v,
         Err(_) => {
