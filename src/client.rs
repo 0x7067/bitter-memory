@@ -277,22 +277,44 @@ impl Client {
                 }
             }
             paths.sort();
+            const MAX_BATCH_EVENTS: usize = 500;
+            const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
             let mut count = 0;
+            let mut batch = Batch::default();
+            let mut claimed: Vec<PathBuf> = Vec::new();
+            let mut batch_bytes = 0usize;
             for p in paths {
                 let claim = p.with_extension("sending");
                 if p != claim {
                     fs::rename(p, &claim)?
                 }
-                let mut b = Batch::default();
+                let file_len = fs::metadata(&claim).map(|m| m.len() as usize).unwrap_or(0);
+                if !claimed.is_empty()
+                    && (batch.events.len() >= MAX_BATCH_EVENTS
+                        || batch_bytes + file_len > MAX_BATCH_BYTES)
+                {
+                    self.batch(std::mem::take(&mut batch)).await?;
+                    for c in claimed.drain(..) {
+                        fs::remove_file(c)?;
+                        count += 1;
+                    }
+                    batch_bytes = 0;
+                }
                 for line in BufReader::new(File::open(&claim)?).lines() {
                     match serde_json::from_str(&line?)? {
-                        Line::Event(e) => b.events.push(e),
-                        Line::Session(s) => b.sessions.push(s),
+                        Line::Event(e) => batch.events.push(e),
+                        Line::Session(s) => batch.sessions.push(s),
                     }
                 }
-                self.batch(b).await?;
-                fs::remove_file(claim)?;
-                count += 1
+                batch_bytes += file_len;
+                claimed.push(claim);
+            }
+            if !claimed.is_empty() {
+                self.batch(batch).await?;
+                for c in claimed {
+                    fs::remove_file(c)?;
+                    count += 1;
+                }
             }
             flushed += count;
             drop(_guard);
