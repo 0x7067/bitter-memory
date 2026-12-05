@@ -82,6 +82,21 @@ pub struct L2Ref {
     pub from_seq: i64,
     pub to_seq: i64,
 }
+#[derive(Serialize, Deserialize)]
+pub(crate) struct L0Entry {
+    pub text: String,
+    pub expires_at: Option<i64>,
+}
+
+pub(crate) fn render_l0_entries(entries: &[L0Entry], now_ms: i64, max_chars: usize) -> String {
+    entries
+        .iter()
+        .filter(|entry| entry.expires_at.is_none_or(|expiry| expiry > now_ms))
+        .flat_map(|entry| entry.text.chars())
+        .take(max_chars)
+        .collect()
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct HotCacheEntry {
     pub id: i64,

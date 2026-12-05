@@ -311,7 +311,12 @@ impl Db {
                   "next_cursor":next_cursor,"skipped_oversized":skipped_oversized}),
         )
     }
-    pub fn render_l0_context(&self, project: &str, max_chars: usize) -> Result<String> {
+    #[cfg(test)]
+    fn render_l0_context(&self, project: &str, max_chars: usize) -> Result<String> {
+        let entries = self.l0_entries(project, max_chars)?;
+        Ok(render_l0_entries(&entries, now(), max_chars))
+    }
+    pub(crate) fn l0_entries(&self, project: &str, max_chars: usize) -> Result<Vec<L0Entry>> {
         let scope = if project.is_empty() {
             "global".to_string()
         } else {
@@ -329,7 +334,7 @@ impl Db {
             params![scope, now(), CACHE_PAYLOAD_BYTES as i64],
             cache_entry,
         )?;
-        let mut out = String::new();
+        let mut out = Vec::new();
         let mut left = max_chars;
         while left > 0 {
             let Some(e) = entries.next() else { break };
@@ -347,7 +352,10 @@ impl Db {
             );
             let len = line.chars().count();
             if len <= left {
-                out.push_str(&line);
+                out.push(L0Entry {
+                    text: line,
+                    expires_at: e.expires_at,
+                });
                 left -= len
             }
         }

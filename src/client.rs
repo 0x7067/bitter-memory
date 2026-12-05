@@ -194,31 +194,42 @@ impl Client {
     }
     pub async fn l0(&self, project: &str) -> Result<String> {
         let n = self.config.l0_max_chars;
-        let data = if self.config.server_url.is_empty() {
+        let entries: Vec<L0Entry> = if self.config.server_url.is_empty() {
             let p = project.to_owned();
-            self.local(move |db| db.render_l0_context(&p, n)).await?
+            self.local(move |db| db.l0_entries(&p, n)).await?
         } else {
-            self.request(
-                Method::GET,
-                "/v1/l0/context",
-                None,
-                &[("project", project), ("max_chars", &n.to_string())],
-            )
-            .await?["context"]
-                .as_str()
-                .context("invalid L0 response")?
-                .chars()
-                .take(n)
-                .collect()
+            let mut response = self
+                .request(
+                    Method::GET,
+                    "/v1/l0/context",
+                    None,
+                    &[
+                        ("project", project),
+                        ("max_chars", &n.to_string()),
+                        ("with_expiry", "true"),
+                    ],
+                )
+                .await?;
+            if let Some(entries) = response.as_object_mut().and_then(|v| v.remove("entries")) {
+                serde_json::from_value(entries).context("invalid L0 entries")?
+            } else {
+                // Older servers still render against live expiry. Their text is usable
+                // immediately, but is unsafe to reuse without per-entry expiry.
+                return Ok(response["context"]
+                    .as_str()
+                    .context("invalid L0 response")?
+                    .chars()
+                    .take(n)
+                    .collect());
+            }
         };
-        atomic(&self.cache_path(project), |f| {
-            Ok(f.write_all(data.as_bytes())?)
-        })?;
-        Ok(data)
+        self.write_cached_l0(project, &entries)?;
+        Ok(render_l0_entries(&entries, now(), n))
     }
     fn cache_path(&self, p: &str) -> PathBuf {
+        // Ignore legacy text snapshots: they cannot distinguish expired entries.
         self.config.cache_dir.join(format!(
-            "l0-{}.txt",
+            "l0-{}.v2.json",
             &digest(format!(
                 "{}\0{}\0{}",
                 self.config.server_url,
@@ -227,27 +238,41 @@ impl Client {
             ))[..32]
         ))
     }
+    fn write_cached_l0(&self, p: &str, entries: &[L0Entry]) -> Result<()> {
+        let bytes = serde_json::to_vec(entries)?;
+        atomic(&self.cache_path(p), |f| Ok(f.write_all(&bytes)?))
+    }
     pub fn read_cached_l0(&self, p: &str) -> Option<(String, bool)> {
-        let path = self.cache_path(p);
-        let meta = fs::metadata(&path).ok()?;
-        let text = fs::read_to_string(&path).ok()?;
+        self.read_cached_l0_at(p, now())
+    }
+    fn read_cached_l0_at(&self, p: &str, now_ms: i64) -> Option<(String, bool)> {
+        use std::io::Read;
+        let mut file = File::open(self.cache_path(p)).ok()?;
+        let meta = file.metadata().ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        let entries: Vec<L0Entry> = serde_json::from_slice(&bytes).ok()?;
         let fresh = meta
             .modified()
             .ok()
             .and_then(|m| m.elapsed().ok())
             .is_some_and(|age| age <= self.config.l0_cache_ttl());
-        let trimmed: String = text.chars().take(self.config.l0_max_chars).collect();
-        Some((trimmed, fresh))
+        // A refresh can refill the character budget with entries that didn't fit before.
+        let has_expired = entries
+            .iter()
+            .any(|entry| entry.expires_at.is_some_and(|expiry| expiry <= now_ms));
+        Some((
+            render_l0_entries(&entries, now_ms, self.config.l0_max_chars),
+            fresh && !has_expired,
+        ))
     }
     pub async fn cached_l0(&self, p: &str) -> String {
         if let Ok(Ok(s)) = tokio::time::timeout(self.config.timeout(), self.l0(p)).await {
             return s;
         }
-        fs::read_to_string(self.cache_path(p))
+        self.read_cached_l0(p)
+            .map(|(context, _)| context)
             .unwrap_or_default()
-            .chars()
-            .take(self.config.l0_max_chars)
-            .collect()
     }
     pub async fn spool_flush(&self) -> Result<usize> {
         self.flush(false).await
@@ -329,4 +354,68 @@ pub fn kick_with_refresh(refresh_l0: Option<&str>) -> Result<()> {
     }
     cmd.spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod l0_cache_tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, Client) {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::new(Config {
+            cache_dir: dir.path().to_path_buf(),
+            db_path: dir.path().join("test.db"),
+            l0_cache_ttl_secs: 600,
+            ..Config::default()
+        })
+        .unwrap();
+        (dir, client)
+    }
+
+    fn entries(expiry: i64) -> Vec<L0Entry> {
+        vec![
+            L0Entry {
+                text: "temporary [s:1-1]\n".into(),
+                expires_at: Some(expiry),
+            },
+            L0Entry {
+                text: "durable [s:2-2]\n".into(),
+                expires_at: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn warm_disk_cache_filters_at_the_expiry_boundary() {
+        let (_dir, client) = fixture();
+        client.write_cached_l0("fixture", &entries(10_000)).unwrap();
+
+        assert_eq!(
+            client.read_cached_l0_at("fixture", 9_999).unwrap(),
+            ("temporary [s:1-1]\ndurable [s:2-2]\n".into(), true)
+        );
+        assert_eq!(
+            client.read_cached_l0_at("fixture", 10_000).unwrap(),
+            ("durable [s:2-2]\n".into(), false)
+        );
+    }
+
+    #[test]
+    fn legacy_text_snapshot_is_not_read() {
+        let (_dir, client) = fixture();
+        let path = client.cache_path("fixture");
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let stem = name.strip_suffix(".v2.json").unwrap();
+        fs::write(path.with_file_name(format!("{stem}.txt")), "old context").unwrap();
+        assert!(client.read_cached_l0("fixture").is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_backend_refresh_filters_expired_disk_entries() {
+        let (dir, mut client) = fixture();
+        // Opening a directory as a local database fails without network access.
+        client.config.db_path = dir.path().to_path_buf();
+        client.write_cached_l0("fixture", &entries(now() - 1)).unwrap();
+        assert_eq!(client.cached_l0("fixture").await, "durable [s:2-2]\n");
+    }
 }
