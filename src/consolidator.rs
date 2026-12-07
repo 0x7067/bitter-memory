@@ -154,7 +154,7 @@ fn apply(db: &Db, w: Window, d: Derived) -> Result<bool> {
              WHERE id IN (SELECT id FROM hot_cache WHERE scope=?2 AND source='consolidator'
                  AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?1)
                  ORDER BY evidence_at DESC, id DESC LIMIT -1 OFFSET ?3)",
-            params![ts,scope,AUTO_SCOPE_LIMIT as i64],
+            params![ts, scope, AUTO_SCOPE_LIMIT as i64],
         )?;
     }
     tx.commit()?;
