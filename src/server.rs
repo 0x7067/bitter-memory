@@ -51,6 +51,7 @@ async fn auth(State(s): State<App>, r: Request, next: Next) -> Response {
 struct ContextParams {
     project: Option<String>,
     max_chars: Option<usize>,
+    with_expiry: Option<bool>,
 }
 #[derive(Deserialize)]
 struct Consolidate {
@@ -117,7 +118,12 @@ pub async fn serve(c: Config, bind: std::net::SocketAddr) -> anyhow::Result<()> 
                     .unwrap_or(s.c.l0_max_chars)
                     .min(s.c.l0_max_chars);
                 work(s, move |db| {
-                    Ok(json!({"context":db.render_l0_context(&p.project.unwrap_or_default(),n)?}))
+                    let (sampled_at_ms, entries) = db.sample_l0(&p.project.unwrap_or_default(), n)?;
+                    if p.with_expiry == Some(true) {
+                        Ok(json!({"sampled_at_ms": sampled_at_ms, "entries": entries}))
+                    } else {
+                        Ok(json!({"context": render_l0_entries(&entries, now(), n)}))
+                    }
                 })
             }),
         )
