@@ -70,10 +70,12 @@ fn session_start_omits_expired_entries_without_losing_durable_ones() {
     let snapshot = fs::read_dir(root.join("cache").join("bitter-memory"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .find(|path| path.to_string_lossy().ends_with(".v2.json"))
+        .find(|path| path.to_string_lossy().ends_with(".v3.json"))
         .expect("versioned startup snapshot");
-    let mut entries: Vec<Value> = serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
-    let temporary = entries
+    let mut snapshot_data: Value = serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
+    let temporary = snapshot_data["entries"]
+        .as_array_mut()
+        .unwrap()
         .iter_mut()
         .find(|entry| entry["text"].as_str().unwrap().contains("synthetic temporary fact"))
         .unwrap();
@@ -81,7 +83,7 @@ fn session_start_omits_expired_entries_without_losing_durable_ones() {
     // Simulate advancing the clock past the fact's TTL, without waiting
     // or making the snapshot's file timestamp old.
     temporary["expires_at"] = json!(1);
-    fs::write(snapshot, serde_json::to_vec(&entries).unwrap()).unwrap();
+    fs::write(snapshot, serde_json::to_vec(&snapshot_data).unwrap()).unwrap();
 
     let result = bm(
         root,

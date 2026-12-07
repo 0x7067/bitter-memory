@@ -385,6 +385,9 @@ impl Db {
         Ok(render_l0_entries(&entries, now(), max_chars))
     }
     pub(crate) fn l0_entries(&self, project: &str, max_chars: usize) -> Result<Vec<L0Entry>> {
+        Ok(self.sample_l0(project, max_chars)?.1)
+    }
+    pub(crate) fn sample_l0(&self, project: &str, max_chars: usize) -> Result<(i64, Vec<L0Entry>)> {
         let scope = if project.is_empty() {
             "global".to_string()
         } else {
@@ -398,8 +401,9 @@ impl Db {
                AND length(CAST(scope||key||value||refs_json AS BLOB))<=?3
              ORDER BY (source='agent') DESC,(scope=?1) DESC,id DESC LIMIT 256",
         )?;
+        let sampled_at_ms = now();
         let mut entries = stmt.query_map(
-            params![scope, now(), CACHE_PAYLOAD_BYTES as i64],
+            params![scope, sampled_at_ms, CACHE_PAYLOAD_BYTES as i64],
             cache_entry,
         )?;
         let mut out = Vec::new();
@@ -427,7 +431,7 @@ impl Db {
                 left -= len
             }
         }
-        Ok(out)
+        Ok((sampled_at_ms, out))
     }
     fn query(&self, p: Query) -> Result<Value> {
         use rusqlite::{

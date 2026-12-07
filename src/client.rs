@@ -9,9 +9,40 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+#[derive(Deserialize, Serialize)]
+struct L0Snapshot {
+    written_at_ms: i64,
+    entries: Vec<L0Entry>,
+}
+
+fn rebase_l0_entries(
+    entries: Vec<L0Entry>,
+    sampled_at_ms: Option<i64>,
+    observed_at_ms: i64,
+    round_trip: Duration,
+) -> Vec<L0Entry> {
+    // The server sampled during the request. Subtract the entire round trip,
+    // rounded up, so time in flight never extends a fact's remaining lifetime.
+    let elapsed_ms = i64::try_from(round_trip.as_nanos().div_ceil(1_000_000)).ok();
+    let earliest_sample = elapsed_ms.and_then(|elapsed| observed_at_ms.checked_sub(elapsed));
+    entries
+        .into_iter()
+        .filter_map(|mut entry| {
+            if let Some(expiry) = entry.expires_at {
+                let remaining = expiry.checked_sub(sampled_at_ms?)?;
+                if remaining <= 0 {
+                    return None;
+                }
+                entry.expires_at = Some(earliest_sample?.checked_add(remaining)?);
+            }
+            Some(entry)
+        })
+        .collect()
+}
 
 pub fn digest(data: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(data))
@@ -194,10 +225,12 @@ impl Client {
     }
     pub async fn l0(&self, project: &str) -> Result<String> {
         let n = self.config.l0_max_chars;
-        let entries: Vec<L0Entry> = if self.config.server_url.is_empty() {
+        let (observed_at_ms, entries) = if self.config.server_url.is_empty() {
             let p = project.to_owned();
-            self.local(move |db| db.l0_entries(&p, n)).await?
+            let entries = self.local(move |db| db.l0_entries(&p, n)).await?;
+            (now(), entries)
         } else {
+            let started = Instant::now();
             let mut response = self
                 .request(
                     Method::GET,
@@ -211,7 +244,14 @@ impl Client {
                 )
                 .await?;
             if let Some(entries) = response.as_object_mut().and_then(|v| v.remove("entries")) {
-                serde_json::from_value(entries).context("invalid L0 entries")?
+                let observed_at_ms = now();
+                let entries = rebase_l0_entries(
+                    serde_json::from_value(entries).context("invalid L0 entries")?,
+                    response["sampled_at_ms"].as_i64(),
+                    observed_at_ms,
+                    started.elapsed(),
+                );
+                (observed_at_ms, entries)
             } else {
                 // Older servers still render against live expiry. Their text is usable
                 // immediately, but is unsafe to reuse without per-entry expiry.
@@ -223,13 +263,15 @@ impl Client {
                     .collect());
             }
         };
-        self.write_cached_l0(project, &entries)?;
-        Ok(render_l0_entries(&entries, now(), n))
+        let written_at_ms = now().max(observed_at_ms);
+        let context = render_l0_entries(&entries, written_at_ms, n);
+        self.write_cached_l0(project, entries, written_at_ms)?;
+        Ok(context)
     }
     fn cache_path(&self, p: &str) -> PathBuf {
-        // Ignore legacy text snapshots: they cannot distinguish expired entries.
+        // Ignore older formats: text has no deadlines; v2 may use a server clock.
         self.config.cache_dir.join(format!(
-            "l0-{}.v2.json",
+            "l0-{}.v3.json",
             &digest(format!(
                 "{}\0{}\0{}",
                 self.config.server_url,
@@ -238,8 +280,8 @@ impl Client {
             ))[..32]
         ))
     }
-    fn write_cached_l0(&self, p: &str, entries: &[L0Entry]) -> Result<()> {
-        let bytes = serde_json::to_vec(entries)?;
+    fn write_cached_l0(&self, p: &str, entries: Vec<L0Entry>, written_at_ms: i64) -> Result<()> {
+        let bytes = serde_json::to_vec(&L0Snapshot { written_at_ms, entries })?;
         atomic(&self.cache_path(p), |f| Ok(f.write_all(&bytes)?))
     }
     pub fn read_cached_l0(&self, p: &str) -> Option<(String, bool)> {
@@ -251,7 +293,17 @@ impl Client {
         let meta = file.metadata().ok()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).ok()?;
-        let entries: Vec<L0Entry> = serde_json::from_slice(&bytes).ok()?;
+        let L0Snapshot {
+            written_at_ms,
+            entries,
+        } = serde_json::from_slice(&bytes).ok()?;
+        // If the wall clock is now earlier than the snapshot, keep only durable
+        // facts until a successful refresh establishes new deadlines.
+        let now_ms = if now_ms < written_at_ms {
+            i64::MAX
+        } else {
+            now_ms
+        };
         let fresh = meta
             .modified()
             .ok()
@@ -408,9 +460,61 @@ mod l0_cache_tests {
     }
 
     #[test]
+    fn remote_deadlines_use_the_client_clock_without_extending_ttl() {
+        let server_sample = 1_000_000;
+        for offset in [-300_000, 300_000] {
+            let observed = server_sample + offset + 100;
+            let translated = rebase_l0_entries(
+                entries(server_sample + 120_000),
+                Some(server_sample),
+                observed,
+                Duration::from_millis(400),
+            );
+            let deadline = observed + 119_600;
+            assert_eq!(translated[0].expires_at, Some(deadline));
+            assert_eq!(
+                render_l0_entries(&translated, observed, 100),
+                "temporary [s:1-1]\ndurable [s:2-2]\n"
+            );
+            let (_dir, client) = fixture();
+            client
+                .write_cached_l0("fixture", translated, observed)
+                .unwrap();
+            assert!(client
+                .read_cached_l0_at("fixture", deadline - 1)
+                .unwrap()
+                .0
+                .contains("temporary"));
+            assert_eq!(
+                client.read_cached_l0_at("fixture", deadline).unwrap().0,
+                "durable [s:2-2]\n"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_facts_without_a_safe_deadline_fail_closed() {
+        for (sample, expiry, observed, elapsed) in [
+            (None, 1000, 1000, Duration::ZERO),
+            (Some(1000), 1000, 1000, Duration::ZERO),
+            (Some(1000), 1001, 1000, Duration::from_micros(1_001)),
+            (Some(i64::MIN), i64::MAX, 1000, Duration::ZERO),
+            (Some(1), 2, i64::MAX, Duration::ZERO),
+        ] {
+            let translated = rebase_l0_entries(entries(expiry), sample, observed, elapsed);
+            assert_eq!(
+                render_l0_entries(&translated, observed, 100),
+                "durable [s:2-2]\n"
+            );
+        }
+    }
+
+    #[test]
     fn warm_disk_cache_filters_at_the_expiry_boundary() {
         let (_dir, client) = fixture();
-        client.write_cached_l0("fixture", &entries(10_000)).unwrap();
+        client
+            .write_cached_l0("fixture", entries(10_000), 9_000)
+            .unwrap();
 
         assert_eq!(
             client.read_cached_l0_at("fixture", 9_999).unwrap(),
@@ -420,15 +524,24 @@ mod l0_cache_tests {
             client.read_cached_l0_at("fixture", 10_000).unwrap(),
             ("durable [s:2-2]\n".into(), false)
         );
+        assert_eq!(
+            client.read_cached_l0_at("fixture", 8_999).unwrap(),
+            ("durable [s:2-2]\n".into(), false)
+        );
     }
 
     #[test]
-    fn legacy_text_snapshot_is_not_read() {
+    fn snapshots_without_client_deadlines_are_not_read() {
         let (_dir, client) = fixture();
         let path = client.cache_path("fixture");
         let name = path.file_name().unwrap().to_str().unwrap();
-        let stem = name.strip_suffix(".v2.json").unwrap();
+        let stem = name.strip_suffix(".v3.json").unwrap();
         fs::write(path.with_file_name(format!("{stem}.txt")), "old context").unwrap();
+        fs::write(
+            path.with_file_name(format!("{stem}.v2.json")),
+            serde_json::to_vec(&entries(i64::MAX)).unwrap(),
+        )
+        .unwrap();
         assert!(client.read_cached_l0("fixture").is_none());
     }
 
@@ -437,7 +550,9 @@ mod l0_cache_tests {
         let (dir, mut client) = fixture();
         // Opening a directory as a local database fails without network access.
         client.config.db_path = dir.path().to_path_buf();
-        client.write_cached_l0("fixture", &entries(now() - 1)).unwrap();
+        client
+            .write_cached_l0("fixture", entries(now() - 1), now())
+            .unwrap();
         assert_eq!(client.cached_l0("fixture").await, "durable [s:2-2]\n");
     }
 }
