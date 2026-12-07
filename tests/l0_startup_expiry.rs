@@ -33,7 +33,11 @@ fn bm(root: &Path, args: &[&str], input: Option<&Value>) -> String {
             .unwrap();
     }
     let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -43,8 +47,17 @@ fn session_start_omits_expired_entries_without_losing_durable_ones() {
     let root = dir.path();
     bm(
         root,
-        &["ingest", "--session", "fixture", "--agent", "claude", "--project",
-            "fixture", "--content", "synthetic evidence"],
+        &[
+            "ingest",
+            "--session",
+            "fixture",
+            "--agent",
+            "claude",
+            "--project",
+            "fixture",
+            "--content",
+            "synthetic evidence",
+        ],
         None,
     );
     bm(root, &["flush"], None);
@@ -77,7 +90,12 @@ fn session_start_omits_expired_entries_without_losing_durable_ones() {
         .as_array_mut()
         .unwrap()
         .iter_mut()
-        .find(|entry| entry["text"].as_str().unwrap().contains("synthetic temporary fact"))
+        .find(|entry| {
+            entry["text"]
+                .as_str()
+                .unwrap()
+                .contains("synthetic temporary fact")
+        })
         .unwrap();
     assert!(temporary["expires_at"].as_i64().is_some());
     // Simulate advancing the clock past the fact's TTL, without waiting

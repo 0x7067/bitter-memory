@@ -281,7 +281,10 @@ impl Client {
         ))
     }
     fn write_cached_l0(&self, p: &str, entries: Vec<L0Entry>, written_at_ms: i64) -> Result<()> {
-        let bytes = serde_json::to_vec(&L0Snapshot { written_at_ms, entries })?;
+        let bytes = serde_json::to_vec(&L0Snapshot {
+            written_at_ms,
+            entries,
+        })?;
         atomic(&self.cache_path(p), |f| Ok(f.write_all(&bytes)?))
     }
     pub fn read_cached_l0(&self, p: &str) -> Option<(String, bool)> {

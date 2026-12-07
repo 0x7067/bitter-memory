@@ -118,7 +118,8 @@ pub async fn serve(c: Config, bind: std::net::SocketAddr) -> anyhow::Result<()> 
                     .unwrap_or(s.c.l0_max_chars)
                     .min(s.c.l0_max_chars);
                 work(s, move |db| {
-                    let (sampled_at_ms, entries) = db.sample_l0(&p.project.unwrap_or_default(), n)?;
+                    let (sampled_at_ms, entries) =
+                        db.sample_l0(&p.project.unwrap_or_default(), n)?;
                     if p.with_expiry == Some(true) {
                         Ok(json!({"sampled_at_ms": sampled_at_ms, "entries": entries}))
                     } else {
