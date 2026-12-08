@@ -73,7 +73,12 @@ pub struct EpisodeRecord {
     pub files: Vec<String>,
     #[serde(default)]
     pub decisions: Vec<String>,
+    // Advisory only: the consolidator authoritatively sets the episode range
+    // from the window it supplied, so a model that omits or misreports these
+    // must not fail the whole consolidation.
+    #[serde(default)]
     pub from_seq: i64,
+    #[serde(default)]
     pub to_seq: i64,
 }
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]

@@ -12,6 +12,7 @@ use std::time::Duration;
 #[derive(Deserialize)]
 struct Derived {
     episode: EpisodeRecord,
+    #[serde(default)]
     session_summary: String,
     #[serde(default)]
     facts: Vec<Value>,
@@ -75,16 +76,22 @@ fn apply(db: &Db, w: Window, d: Derived) -> Result<bool> {
         .as_i64()
         .context("missing seq")?;
     let e = d.episode;
+    // The episode range is owned by the window (first..=last), not by the
+    // model's echoed from_seq/to_seq, so only the human-authored text must be
+    // present. A blank session_summary falls back to the previous one so the
+    // session still advances instead of retrying this window forever.
     ensure!(
-        e.from_seq == first
-            && e.to_seq == last
-            && !e.summary.trim().is_empty()
-            && !d.session_summary.trim().is_empty(),
-        "summary must cite the entire supplied range"
+        !e.topic.trim().is_empty() && !e.summary.trim().is_empty(),
+        "episode must have a non-empty topic and summary"
     );
+    let session_summary = if d.session_summary.trim().is_empty() {
+        w.summary.clone()
+    } else {
+        d.session_summary
+    };
     let mut c = db.conn()?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let changed=tx.execute("UPDATE sessions SET summary=?,summary_through_seq=?,updated_at=? WHERE session_id=? AND summary_through_seq=?",params![d.session_summary,last,now(),w.session,w.through])?;
+    let changed=tx.execute("UPDATE sessions SET summary=?,summary_through_seq=?,updated_at=? WHERE session_id=? AND summary_through_seq=?",params![session_summary,last,now(),w.session,w.through])?;
     if changed == 0 {
         return Ok(false);
     }

@@ -319,10 +319,15 @@ async fn consolidation_checks_evidence_and_retires_contradictions() {
     let mode = invalid.clone();
     let mock=Router::new().route("/v1/chat/completions",post(move|Json(body):Json<Value>|{let mode=mode.clone();async move{
  assert_eq!(body["model"],"fixture-model");let evidence:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
- let seq=evidence["events"][0]["seq"].as_i64().unwrap();let through=if mode.load(Ordering::Relaxed){seq+1}else{seq};
+ let seq=evidence["events"][0]["seq"].as_i64().unwrap();
+ // Invalid mode returns an unusable (empty-summary) episode, which must be
+ // rejected. The echoed to_seq is deliberately wrong to prove the server
+ // ignores it and derives the range from its own window.
+ let bad=mode.load(Ordering::Relaxed);
+ let summary=if bad{""}else{"use specified profile"};
  let refs = json!([{"session_id":"s","from_seq":seq,"to_seq":seq}]);
  let content = evidence["events"][0]["content"].clone();
- let mut result=json!({"session_summary":"cited build guidance","episode":{"topic":"build","summary":"use specified profile","from_seq":seq,"to_seq":through},"facts":[
+ let mut result=json!({"session_summary":"cited build guidance","episode":{"topic":"build","summary":summary,"from_seq":seq,"to_seq":seq+1},"facts":[
      {"kind":"standing_rule","key":"global-leak","scope":"global","value":content,"refs":refs},
      {"kind":"standing_rule","key":"wrong-project","scope":"project:other","value":content,"refs":refs},
      {"kind":"standing_rule","key":"non-outcome","scope":"project:demo","value":"The user requested a change; no outcome was established.","refs":refs},
