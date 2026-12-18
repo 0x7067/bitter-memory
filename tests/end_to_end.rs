@@ -200,7 +200,7 @@ fn mcp_stream() {
     assert_eq!(replies.len(), 5);
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(replies[1]["error"]["code"], -32700);
-    assert_eq!(replies[2]["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(replies[2]["result"]["tools"].as_array().unwrap().len(), 9);
     let data: Value =
         serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(data["rows"], json!([[42]]));
@@ -726,4 +726,19 @@ async fn older_session_cannot_contradict_newer_fact_or_promote_system_reminder()
     assert_eq!(page["entries"][0]["key"], "mode");
     assert_eq!(page["entries"][0]["value"], "Always use release.");
     task.abort();
+}
+
+#[test]
+fn missing_transcript_preserves_last_reply() {
+    let h = Home::new();
+    let input = json!({"session_id":"lost","event_id":"end","transcript_path":h.path("missing"),"last_assistant_message":"verified result"});
+    assert!(
+        execute(h.cmd(&["hook", "codex", "stop"]), &input.to_string())
+            .status
+            .success()
+    );
+    h.run(&["flush"], "");
+    let result = h.tool("sessions_read", json!({"session_id":"lost"}));
+    assert_eq!(result["events"][0]["event_type"], "assistant_message");
+    assert_eq!(result["events"][0]["content"], "verified result");
 }

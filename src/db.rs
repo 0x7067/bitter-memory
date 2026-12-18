@@ -30,6 +30,16 @@ fn cache_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<HotCacheEntry
     }))
 }
 
+// Some historical producers supplied ten-digit Unix seconds. Keep small
+// synthetic timestamps and modern millisecond timestamps unchanged.
+fn event_time_ms(ts: i64) -> i64 {
+    if (1_000_000_000..10_000_000_000).contains(&ts) {
+        ts * 1000
+    } else {
+        ts
+    }
+}
+
 #[derive(Clone)]
 pub struct Db(pub PathBuf);
 impl Db {
@@ -51,7 +61,7 @@ impl Db {
         let db = Self(path.into());
         let mut c = db.conn()?;
         let version: i64 = c.query_row("pragma user_version", [], |r| r.get(0))?;
-        if version < 2 {
+        if version < 3 {
             let mut lock_name = path.as_os_str().to_owned();
             lock_name.push(".migrate.lock");
             let _migration = crate::client::lock(Path::new(&lock_name), true)?;
@@ -60,7 +70,6 @@ impl Db {
             let version: i64 = tx.query_row("pragma user_version", [], |r| r.get(0))?;
             if version == 0 {
                 tx.execute_batch(include_str!("schema.sql"))?;
-                tx.pragma_update(None, "user_version", 2)?;
             } else if version == 1 {
                 tx.execute_batch(
                     "ALTER TABLE hot_cache ADD COLUMN evidence_at INTEGER NOT NULL DEFAULT 0;
@@ -77,23 +86,39 @@ impl Db {
                      UPDATE hot_cache
                      SET updated_at = created_at
                      WHERE invalidated_at IS NOT NULL AND updated_at = invalidated_at;
-                     CREATE VIEW IF NOT EXISTS active_hot_cache AS
+                     CREATE INDEX IF NOT EXISTS active_cache_order
+                     ON hot_cache(scope, evidence_at DESC, id DESC) WHERE invalidated_at IS NULL;",
+                )?;
+            }
+            if (0..3).contains(&version) {
+                // Older importers mixed Unix seconds into millisecond session bounds.
+                // Leave immutable event payloads and their original timestamps alone.
+                tx.execute_batch(
+                    "UPDATE sessions SET started_at = started_at * 1000
+                     WHERE started_at BETWEEN 1000000000 AND 9999999999
+                       AND started_at * 1000 <= last_event_at;
+                     DROP VIEW IF EXISTS active_hot_cache;
+                     CREATE VIEW active_hot_cache AS
                      SELECT id, scope, key, value, refs_json, access_count, last_accessed_at,
                             created_at, updated_at, evidence_at, expires_at, source
                      FROM hot_cache
                      WHERE invalidated_at IS NULL
-                       AND (expires_at IS NULL OR expires_at > CAST(strftime('%s','now') AS INTEGER) * 1000);
-                     CREATE INDEX IF NOT EXISTS active_cache_order
-                     ON hot_cache(scope, evidence_at DESC, id DESC) WHERE invalidated_at IS NULL;",
+                       AND (expires_at IS NULL OR expires_at > CAST(round(unixepoch('now','subsec') * 1000) AS INTEGER));
+                     CREATE INDEX IF NOT EXISTS cache_history_key ON hot_cache(scope,key);
+                     CREATE TABLE IF NOT EXISTS host_aliases (
+                         alias TEXT PRIMARY KEY NOT NULL, canonical TEXT NOT NULL
+                     );",
                 )?;
-                tx.pragma_update(None, "user_version", 2)?;
+                tx.pragma_update(None, "user_version", 3)?;
             }
             tx.commit()?;
         }
         ensure!(
-            c.query_row("pragma user_version", [], |r| r.get::<_, i64>(0))? == 2,
+            c.query_row("pragma user_version", [], |r| r.get::<_, i64>(0))? == 3,
             "unsupported database schema"
         );
+        crate::usage::init(&c)?;
+        crate::analytics::init(&c)?;
         Ok(db)
     }
     pub fn conn(&self) -> Result<Connection> {
@@ -104,17 +129,44 @@ impl Db {
         c.pragma_update(None, "temp_store", "MEMORY")?;
         Ok(c)
     }
+    /// Flatten aliases on write so ingest needs only one indexed lookup.
+    pub fn rename_host(&self, from: &str, to: &str) -> Result<usize> {
+        ensure!(
+            !from.trim().is_empty() && !to.trim().is_empty() && from != to,
+            "expected two distinct non-empty hostnames"
+        );
+        let mut c = self.conn()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let canonical: String = tx.query_row(
+            "SELECT coalesce((SELECT canonical FROM host_aliases WHERE alias=?1), ?1)",
+            [to],
+            |r| r.get(0),
+        )?;
+        ensure!(canonical != from, "host alias cycle");
+        tx.execute(
+            "UPDATE host_aliases SET canonical=?1 WHERE canonical=?2",
+            params![canonical, from],
+        )?;
+        tx.execute(
+            "INSERT INTO host_aliases(alias,canonical) VALUES(?1,?2)
+             ON CONFLICT(alias) DO UPDATE SET canonical=excluded.canonical",
+            params![from, canonical],
+        )?;
+        let changed = tx.execute(
+            "UPDATE sessions SET host=?1 WHERE host=?2",
+            params![canonical, from],
+        )?;
+        tx.commit()?;
+        Ok(changed)
+    }
     pub fn ingest(&self, b: Batch) -> Result<Value> {
         let mut c = self.conn()?;
+        // The client may discard its only spool copy immediately after this commit.
+        c.pragma_update(None, "synchronous", "FULL")?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut inserted = 0;
         let ts_now = now();
-        let mut known_sessions = std::collections::HashSet::with_capacity(b.sessions.len());
-        for s in b.sessions {
-            ensure!(!s.session_id.is_empty(), "missing session_id");
-            known_sessions.insert(s.session_id.clone());
-            tx.execute("INSERT INTO sessions(session_id,host,agent,project,cwd,branch,title,started_at,last_event_at,updated_at,tags_json,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,coalesce(?10,'[]'),coalesce(?11,'{}')) ON CONFLICT(session_id) DO UPDATE SET host=coalesce(nullif(excluded.host,''),host),agent=coalesce(nullif(excluded.agent,''),agent),project=coalesce(nullif(excluded.project,''),project),cwd=coalesce(nullif(excluded.cwd,''),cwd),branch=coalesce(nullif(excluded.branch,''),branch),title=coalesce(nullif(excluded.title,''),title),started_at=min(started_at,excluded.started_at),updated_at=excluded.updated_at,tags_json=coalesce(?10,tags_json),metadata_json=coalesce(?11,metadata_json)",params![s.session_id,s.host,s.agent,s.project,s.cwd,s.branch,s.title,s.started_at.unwrap_or(ts_now),ts_now,s.tags.map(|v|json!(v).to_string()),s.metadata.map(|v|v.to_string())])?;
-        }
+        let mut replayed = std::collections::HashSet::new();
         struct SessionDelta {
             last_seq: i64,
             events: i64,
@@ -150,16 +202,15 @@ impl Db {
                             owner == e.session_id,
                             "dedupe key belongs to another session"
                         );
+                        replayed.insert(owner);
                         continue;
                     }
                 }
-                let ts = e.ts_ms.unwrap_or(ts_now);
-                if known_sessions.insert(e.session_id.clone()) {
-                    ensure_session.execute(params![e.session_id, ts])?;
-                }
+                let ts = event_time_ms(e.ts_ms.unwrap_or(ts_now));
                 let delta = match deltas.get_mut(&e.session_id) {
                     Some(d) => d,
                     None => {
+                        ensure_session.execute(params![e.session_id, ts])?;
                         let last: i64 = max_seq_stmt.query_row([&e.session_id], |r| r.get(0))?;
                         deltas.entry(e.session_id.clone()).or_insert(SessionDelta {
                             last_seq: last,
@@ -188,6 +239,7 @@ impl Db {
                     e.content,
                     e.metadata.to_string()
                 ])?;
+                crate::usage::record(&tx, tx.last_insert_rowid(), &e.session_id, ts, &e.metadata)?;
                 delta.last_seq = seq;
                 delta.events += 1;
                 if e.event_type == "user_message" {
@@ -199,6 +251,46 @@ impl Db {
             }
         }
         {
+            // Apply explicit metadata only after establishing which events are new.
+            // Replaying an acknowledged spool must not undo a newer host/project.
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO sessions(session_id,host,agent,project,cwd,branch,title,started_at,
+                                      last_event_at,updated_at,tags_json,metadata_json)
+                 VALUES(?1,coalesce((SELECT canonical FROM host_aliases WHERE alias=?2),?2),
+                        ?3,?4,?5,?6,?7,?8,?8,?9,coalesce(?10,'[]'),coalesce(?11,'{}'))
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     host=coalesce(nullif(excluded.host,''),host),
+                     agent=coalesce(nullif(excluded.agent,''),agent),
+                     project=coalesce(nullif(excluded.project,''),project),
+                     cwd=coalesce(nullif(excluded.cwd,''),cwd),
+                     branch=coalesce(nullif(excluded.branch,''),branch),
+                     title=coalesce(nullif(excluded.title,''),title),
+                     started_at=min(started_at,excluded.started_at),
+                     updated_at=excluded.updated_at,tags_json=coalesce(?10,tags_json),
+                     metadata_json=coalesce(?11,metadata_json)
+                 WHERE ?12 IS NULL OR event_count=0 OR last_event_at<=?12",
+            )?;
+            for s in b.sessions {
+                ensure!(!s.session_id.is_empty(), "missing session_id");
+                let delta = deltas.get(&s.session_id);
+                if delta.is_none() && replayed.contains(&s.session_id) {
+                    continue;
+                }
+                upsert.execute(params![
+                    s.session_id,
+                    s.host,
+                    s.agent,
+                    s.project,
+                    s.cwd,
+                    s.branch,
+                    s.title,
+                    event_time_ms(s.started_at.unwrap_or(ts_now)),
+                    ts_now,
+                    s.tags.map(|v| json!(v).to_string()),
+                    s.metadata.map(|v| v.to_string()),
+                    delta.map(|d| d.max_ts)
+                ])?;
+            }
             let mut update_session = tx.prepare_cached(
                 "UPDATE sessions SET event_count=event_count+?1,turn_count=turn_count+?2,started_at=min(started_at,?3),last_event_at=CASE WHEN event_count=0 THEN ?4 ELSE max(last_event_at,?4) END,updated_at=?5 WHERE session_id=?6",
             )?;
@@ -223,11 +315,12 @@ impl Db {
         let mut c = self.conn()?;
         match name {
             "memory_describe" | "describe" => {
-                let schema=objects(&c,"SELECT name,sql FROM sqlite_schema WHERE (type='table' AND (name IN ('sessions','events','episodes','hot_cache') OR name LIKE '%_fts')) OR (type='view' AND name='active_hot_cache')",[])?;
+                let schema=objects(&c,"SELECT name,sql FROM sqlite_schema WHERE (type='table' AND (name IN ('sessions','events','episodes','hot_cache','event_usage','usage_progress','host_aliases') OR name LIKE '%_fts')) OR (type='view' AND name='active_hot_cache')",[])?;
                 Ok(
-                    json!({"schema":schema,"event_types":EVENT_TYPES,"counts": Self::stats(&c)?,"fleet":objects(&c,"SELECT agent,host,project,count(*) AS sessions FROM sessions GROUP BY agent,host,project ORDER BY sessions DESC LIMIT 200",[])?, "samples":objects(&c,"SELECT session_id,seq,event_type,substr(content,1,200) AS content FROM events ORDER BY id DESC LIMIT 3",[])?}),
+                    json!({"schema":schema,"event_types":EVENT_TYPES,"counts": Self::stats(&c)?,"fleet":objects(&c,"SELECT agent,host,project,count(*) AS sessions,sum(event_count>0) AS populated,sum(turn_count>0) AS with_user_turns,max(last_event_at) FILTER (WHERE event_count>0) AS latest_ms FROM sessions GROUP BY agent,host,project ORDER BY sessions DESC LIMIT 200",[])?, "samples":objects(&c,"SELECT session_id,seq,event_type,substr(content,1,200) AS content FROM events ORDER BY id DESC LIMIT 3",[])?}),
                 )
             }
+            "sessions_resume" => crate::analytics::resume(&c, arg!()),
             "sessions_list" => {
                 let p: List = arg!();
                 Ok(json!(objects(&c,"SELECT * FROM sessions WHERE (?1 IS NULL OR agent=?1) AND (?2 IS NULL OR host=?2) AND (?3 IS NULL OR project=?3) AND (?4 IS NULL OR last_event_at>=?4) AND (?5 IS NULL OR started_at<=?5) ORDER BY last_event_at DESC, session_id LIMIT ?6 OFFSET ?7",params![p.agent,p.host,p.project,p.from_ts,p.to_ts,p.limit.unwrap_or(50).min(1000) as i64,i64::try_from(p.offset.unwrap_or(0))?])?))
@@ -311,7 +404,12 @@ impl Db {
         }
     }
     pub fn stats(c: &Connection) -> Result<Value> {
-        Ok(objects(c,"SELECT (SELECT count(*) FROM events) events,(SELECT count(*) FROM sessions) sessions,(SELECT count(*) FROM episodes) episodes,(SELECT count(*) FROM sessions WHERE summary_through_seq>0) summarized_sessions,(SELECT count(*) FROM hot_cache WHERE invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?)) active_cache",[now()])?.remove(0))
+        Ok(objects(c,"SELECT (SELECT coalesce(sum(event_count),0) FROM sessions) events,
+            EXISTS(SELECT 1 FROM sqlite_schema WHERE name='events_dimensions') AS dimensions_index,
+            (SELECT through_id FROM usage_progress) AS usage_through_id,
+            (SELECT target_id FROM usage_progress) AS usage_target_id,
+            (SELECT count(*) FROM sessions s WHERE EXISTS(SELECT 1 FROM events e WHERE e.session_id=s.session_id AND e.seq>s.summary_through_seq)) AS sessions_with_unsummarized_events,
+            (SELECT max(last_event_at) FROM sessions WHERE event_count>0) AS latest_event_ms,(SELECT count(*) FROM sessions) sessions,(SELECT count(*) FROM episodes) episodes,(SELECT count(*) FROM sessions WHERE summary_through_seq>0) summarized_sessions,(SELECT count(*) FROM hot_cache WHERE invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?)) active_cache",[now()])?.remove(0))
     }
     fn cache(c: &mut Connection, p: Get) -> Result<Value> {
         let scope = p.scope.unwrap_or_else(|| {
@@ -540,7 +638,11 @@ impl Db {
         ensure!(bytes <= 65536, "column names exceed byte limit");
         let mut rows = st.query([])?;
         let limit = p.limit.unwrap_or(200).min(1000);
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows.next().map_err(|e| {
+            if e.sqlite_error_code()==Some(rusqlite::ErrorCode::OperationInterrupted) {
+                anyhow::anyhow!("query interrupted at 2s. Filter events by ts_ms or session_id, query event_usage for tokens and cost, or inspect EXPLAIN QUERY PLAN and bm status dimensions_index")
+            } else {e.into()}
+        })? {
             if result.rows.len() >= limit {
                 result.truncated = true;
                 break;
@@ -587,6 +689,53 @@ pub fn objects(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Ve
     }
     Ok(out)
 }
+fn question_terms(query: &str) -> Option<String> {
+    if query.contains(['"', '*', '(', ')', ':', '^'])
+        || query
+            .split_whitespace()
+            .any(|w| matches!(w, "AND" | "OR" | "NOT" | "NEAR"))
+    {
+        return None;
+    }
+    let words: Vec<_> = query
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .take(65)
+        .collect();
+    if words.len() > 64
+        || !(query.trim_end().ends_with('?')
+            || matches!(
+                words.first()?.to_ascii_lowercase().as_str(),
+                "what"
+                    | "which"
+                    | "who"
+                    | "how"
+                    | "when"
+                    | "why"
+                    | "where"
+                    | "did"
+                    | "was"
+                    | "is"
+                    | "can"
+            ))
+    {
+        return None;
+    }
+    const STOP: &[&str] = &[
+        "what", "which", "who", "how", "when", "why", "where", "did", "do", "does", "was", "were",
+        "is", "are", "can", "has", "have", "had", "we", "i", "you", "my", "our", "your", "the",
+        "a", "an", "for", "to", "of", "on", "in", "at", "by", "from", "with", "it", "that", "this",
+        "about",
+    ];
+    let mut terms = vec![];
+    for word in words {
+        if !STOP.contains(&word.to_ascii_lowercase().as_str()) {
+            terms.push(format!("\"{word}\""));
+        }
+    }
+    (terms.len() >= 2).then(|| terms.join(" "))
+}
+
 fn search(c: &Connection, p: Search) -> Result<Value> {
     let sql = match p.layer.unwrap_or_default() {
         Layer::Events => "SELECT e.session_id,e.seq,e.event_type,e.role,e.ts_ms,s.agent,s.project,s.host,snippet(events_fts,0,'[',']','…',24) snippet,events_fts.rank rank FROM events_fts JOIN events e ON e.id=events_fts.rowid JOIN sessions s USING(session_id) WHERE events_fts MATCH ?1 AND (?2 IS NULL OR s.project=?2) AND (?3 IS NULL OR s.agent=?3) AND (?4 IS NULL OR s.host=?4) AND (?5 IS NULL OR e.ts_ms>=?5) AND (?6 IS NULL OR e.ts_ms<=?6) ORDER BY events_fts.rank LIMIT ?7",
@@ -619,6 +768,13 @@ fn search(c: &Connection, p: Search) -> Result<Value> {
             }
         }
     };
+    // Preserve exact and explicit FTS syntax. A plain question can fail even
+    // when every subject term is present, due to words like "which" or "did".
+    if hits.is_empty() {
+        if let Some(q) = question_terms(&p.query) {
+            return Ok(json!(run(&q)?));
+        }
+    }
     Ok(json!(hits))
 }
 pub fn set_cache(c: &Connection, p: Set, source: &str) -> Result<i64> {
@@ -686,6 +842,76 @@ mod tests {
     fn event(key: &str, ts: i64) -> Value {
         json!({"session_id":"s","event_type":"user_message","content":"Running migrations","dedupe_key":key,"ts_ms":ts})
     }
+    #[test]
+    fn historical_replay_preserves_current_metadata_and_counts() {
+        let (_dir, db) = database();
+        let older = batch(json!([event("a", 20)]));
+        db.ingest(older.clone()).unwrap();
+        let mut recent = batch(json!([event("b", 40)]));
+        recent.sessions[0].project = "current".into();
+        db.ingest(recent).unwrap();
+        assert_eq!(db.ingest(older).unwrap()["inserted"], 0);
+        db.ingest(batch(json!([event("late", 10)]))).unwrap();
+        let row = &db.tool("sessions_list", json!({})).unwrap()[0];
+        assert_eq!(row["project"], "current");
+        assert_eq!(row["event_count"], 3);
+        assert_eq!(row["started_at"], 10);
+        assert_eq!(row["last_event_at"], 40);
+    }
+
+    #[test]
+    fn aliases_survive_restart_and_update_session_search() {
+        let (dir, db) = database();
+        let mut b = batch(json!([event("a", 20)]));
+        b.sessions[0].host = "oldhost".into();
+        db.ingest(b.clone()).unwrap();
+        assert_eq!(db.rename_host("oldhost", "middle").unwrap(), 1);
+        assert_eq!(db.rename_host("middle", "newhost").unwrap(), 1);
+        assert!(db.rename_host("newhost", "oldhost").is_err());
+        let db = Db::open(&dir.path().join("memory.db")).unwrap();
+        b.events.clear();
+        db.ingest(b).unwrap();
+        let result = db
+            .tool(
+                "sessions_search",
+                json!({"query":"newhost","layer":"sessions"}),
+            )
+            .unwrap();
+        assert_eq!(result[0]["host"], "newhost");
+        assert_eq!(
+            db.tool("sessions_read", json!({"session_id":"s"})).unwrap()["events"][0]["content"],
+            "Running migrations"
+        );
+    }
+
+    #[test]
+    fn repairs_mixed_timestamp_units_without_rewriting_l2() {
+        let (dir, db) = database();
+        db.ingest(batch(json!([
+            event("a", 1_790_000_000),
+            event("b", 1_790_000_001_001)
+        ])))
+        .unwrap();
+        let rows = db.tool("sessions_list", json!({})).unwrap();
+        assert_eq!(rows[0]["started_at"], 1_790_000_000_000_i64);
+        assert_eq!(rows[0]["last_event_at"], 1_790_000_001_001_i64);
+        db.conn()
+            .unwrap()
+            .execute_batch(
+                "UPDATE sessions SET started_at=1790000000;
+             UPDATE events SET ts_ms=1790000000 WHERE seq=1;
+             DROP TABLE host_aliases;
+             DROP INDEX cache_history_key;
+             PRAGMA user_version=2;",
+            )
+            .unwrap();
+        let db = Db::open(&dir.path().join("memory.db")).unwrap();
+        let repaired = db.tool("sessions_list", json!({})).unwrap();
+        assert_eq!(repaired[0]["started_at"], 1_790_000_000_000_i64);
+        let original = db.tool("sessions_read", json!({"session_id":"s"})).unwrap();
+        assert_eq!(original["events"][0]["ts_ms"], 1_790_000_000);
+    }
+
     #[test]
     fn transactional_ingest_and_fts() {
         let (_dir, db) = database();
@@ -901,6 +1127,13 @@ mod tests {
         args["ttl_seconds"] = json!(0);
         db.tool("cache_set", args).unwrap();
         assert!(db.render_l0_context("demo", 200).unwrap().is_empty());
+        let active = db
+            .tool(
+                "sessions_query",
+                json!({"sql":"SELECT count(*) FROM active_hot_cache"}),
+            )
+            .unwrap();
+        assert_eq!(active["rows"], json!([[0]]));
     }
     #[test]
     fn evidence_at_orders_newer_facts_first_and_migration_v1_to_v2() {

@@ -15,6 +15,11 @@ use std::{
 };
 use walkdir::WalkDir;
 
+#[path = "cursor.rs"]
+mod cursor;
+#[path = "jcode.rs"]
+mod jcode;
+
 pub fn field<'a>(v: &'a Value, names: &[&str]) -> &'a str {
     names.iter().find_map(|n| v.get(n)?.as_str()).unwrap_or("")
 }
@@ -26,11 +31,19 @@ pub fn project(cwd: &str) -> String {
         .into_owned()
 }
 fn timestamp(v: &Value) -> Option<i64> {
-    v.as_i64().or_else(|| {
-        chrono::DateTime::parse_from_rfc3339(v.as_str()?)
-            .ok()
-            .map(|d| d.timestamp_millis())
-    })
+    // Agent logs mix Unix seconds with millisecond timestamps. Explicit
+    // ts_ms fields bypass this heuristic, including in synthetic fixtures.
+    let number = v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok());
+    if let Some(n) = number {
+        return match n {
+            1_000_000_000.0..10_000_000_000.0 => Some((n * 1000.).round() as i64),
+            1_000_000_000_000.0..10_000_000_000_000.0 => Some(n as i64),
+            _ => None,
+        };
+    }
+    chrono::DateTime::parse_from_rfc3339(v.as_str()?)
+        .ok()
+        .map(|d| d.timestamp_millis())
 }
 fn content(v: &Value) -> String {
     v.as_str()
@@ -81,7 +94,7 @@ pub fn parse_record(s: &mut SessionUpsert, v: &Value, origin: &str) -> Vec<Event
     }
     let ts = timestamp(&v["timestamp"])
         .or_else(|| timestamp(&v["created_at"]))
-        .or_else(|| timestamp(&v["ts_ms"]))
+        .or_else(|| v["ts_ms"].as_i64().filter(|t| *t > 0))
         .or_else(|| v.pointer("/snapshot/timestamp").and_then(timestamp));
     if s.started_at.is_none() {
         s.started_at = ts
@@ -224,6 +237,15 @@ struct Cursor {
     db_pos: (i64, String),
 }
 type State = BTreeMap<String, Cursor>;
+// Checkpoints are atomically replaced, so dry runs can safely read a
+// consistent snapshot without creating a directory or lock file.
+fn checkpoint_lock(path: &Path, dry: bool) -> Result<Option<File>> {
+    if dry {
+        Ok(None)
+    } else {
+        lock(&path.with_extension("lock"), true)
+    }
+}
 fn state(path: &Path) -> Result<State> {
     match fs::read(path) {
         Ok(buf) => Ok(serde_json::from_slice(&buf)?),
@@ -273,6 +295,28 @@ fn apply_timestamps(
         session.started_at = (*last_ts).or(fallback_ts);
     }
 }
+// Codex moves a rollout to archived_sessions without changing its filename.
+// Preserve the original dedupe keys when an already captured session moves.
+fn transcript_origin(src: &str, path: &Path) -> PathBuf {
+    if src == "codex" {
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|v| v.to_str()))
+        {
+            if dir.ends_with("archived_sessions") {
+                if let Some(date) = name
+                    .strip_prefix("rollout-")
+                    .and_then(|s| s.get(..10))
+                    .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                {
+                    return dir
+                        .with_file_name("sessions")
+                        .join(date.format("%Y/%m/%d").to_string())
+                        .join(name);
+                }
+            }
+        }
+    }
+    path.to_owned()
+}
 pub fn tail(
     c: &Config,
     src: &str,
@@ -282,7 +326,7 @@ pub fn tail(
     limit: usize,
     dry: bool,
 ) -> Result<usize> {
-    let _guard = lock(&state_path.with_extension("lock"), true)?;
+    let _guard = checkpoint_lock(state_path, dry)?;
     let mut state = state(state_path)?;
     let key = format!("{src}:{}", path.display());
     let mut reader = BufReader::new(File::open(path)?);
@@ -308,6 +352,7 @@ pub fn tail(
             ..Default::default()
         }
     }
+    let original = transcript_origin(src, path);
     let mut offset = cursor.offset;
     let mut session = cursor.session.clone();
     let mut last_ts = cursor.last_ts;
@@ -327,7 +372,7 @@ pub fn tail(
             let raw = buf.trim_end_matches(['\r', '\n']);
             let v: Value = serde_json::from_str(raw)
                 .unwrap_or_else(|_| json!({"type":"unparsed","content":raw}));
-            let origin = format!("{}:{offset}", path.display());
+            let origin = format!("{}:{offset}", original.display());
             let mut events = parse_record(&mut session, &v, &origin);
             apply_timestamps(&mut session, &mut events, &mut last_ts, fallback_ts);
             if batch
@@ -393,7 +438,7 @@ fn opencode_rows(
     dry: bool,
     v2: bool,
 ) -> Result<usize> {
-    let _guard = lock(&progress.with_extension("lock"), true)?;
+    let _guard = checkpoint_lock(progress, dry)?;
     let mut state = state(progress)?;
     let source = if v2 { "opencode-v2" } else { "opencode" };
     let key = format!("{source}:{}", path.display());
@@ -455,6 +500,20 @@ fn opencode_rows(
             ..Default::default()
         });
         let event_key = digest(format!("{source}:{}:{}:{}", pos.1, pos.0, digest(&raw)));
+        // OpenCode stores the same usage on message revisions and their
+        // step-finish parts. v2 keeps the part kind in SQL, outside data.
+        let mut metadata = v.clone();
+        if let Some(object) = metadata.as_object_mut() {
+            if pos.1.starts_with("p:") {
+                object.insert("bm_opencode_kind".into(), json!("part"));
+                if v2 {
+                    object.entry("type").or_insert_with(|| json!(ty));
+                }
+            } else {
+                object.insert("bm_opencode_kind".into(), json!("message"));
+                object.insert("bm_usage_key".into(), json!(format!("opencode:{}", pos.1)));
+            }
+        }
         let event = EventInput {
             session_id: id,
             event_type: kind.into(),
@@ -471,7 +530,7 @@ fn opencode_rows(
                 .or_else(|| (v2 && ty == "message").then(|| v.get("content")).flatten())
                 .map(content)
                 .unwrap_or_else(|| raw.clone()),
-            metadata: v.clone(),
+            metadata,
             seq: None,
             dedupe_key: Some(event_key.clone()),
             ts_ms: Some(ts),
@@ -508,9 +567,24 @@ fn opencode_rows(
     }
     Ok(count)
 }
-pub async fn run(client: &Client, src: &str, limit: usize, dry: bool) -> Result<Value> {
+pub async fn run(
+    client: &Client,
+    src: &str,
+    limit: usize,
+    dry: bool,
+    replay_id: Option<&str>,
+) -> Result<Value> {
     let home = dirs::home_dir().context("home unavailable")?;
-    let imported = collect(&client.config, &home, src, limit, dry);
+    let progress = match replay_id {
+        Some(id) => {
+            anyhow::ensure!(!id.is_empty(), "empty replay ID");
+            client
+                .config
+                .state(&format!("backfill-replay-{}.json", digest(id)))
+        }
+        None => client.config.state("backfill-state.json"),
+    };
+    let imported = collect(&client.config, &home, src, limit, dry, &progress);
     // A later source can fail after earlier sources have already committed to the spool.
     let flushed = if !dry {
         client.spool_flush().await.map(|_| ())
@@ -522,46 +596,99 @@ pub async fn run(client: &Client, src: &str, limit: usize, dry: bool) -> Result<
     Ok(json!({"records":count,"dry_run":dry}))
 }
 
-fn collect(c: &Config, home: &Path, src: &str, limit: usize, dry: bool) -> Result<usize> {
-    let progress = c.state("backfill-state.json");
+fn collect(
+    c: &Config,
+    home: &Path,
+    src: &str,
+    limit: usize,
+    dry: bool,
+    progress: &Path,
+) -> Result<usize> {
     let mut count = 0;
-    for (source, rel) in [
-        ("claude", ".claude/projects"),
-        ("codex", ".codex/sessions"),
-        ("pi", ".pi"),
-        ("antigravity", ".gemini/antigravity-cli/brain"),
-        ("opencode", ".local/share/opencode/opencode.db"),
+    let mut failures = Vec::new();
+    let codex = std::env::var_os("CODEX_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
+    for (source, root) in [
+        ("claude", home.join(".claude/projects")),
+        ("codex", codex.join("sessions")),
+        ("codex", codex.join("archived_sessions")),
+        ("pi", home.join(".pi")),
+        ("antigravity", home.join(".gemini/antigravity-cli/brain")),
+        ("opencode", home.join(".local/share/opencode/opencode.db")),
+        ("jcode", home.join(".jcode/sessions")),
+        ("cursor", home.to_owned()),
     ] {
         if (src != "all" && src != source) || count >= limit {
             continue;
         }
-        let root = home.join(rel);
-        if !root.try_exists()? {
+        // A damaged source must not starve the rest of the fleet history.
+        match root.try_exists() {
+            Ok(false) => continue,
+            Err(e) => {
+                failures.push(format!("{source}: {e}"));
+                continue;
+            }
+            Ok(true) => {}
+        }
+        if matches!(source, "cursor" | "opencode") {
+            let result = if source == "cursor" {
+                cursor::import(c, home, progress, limit - count, dry)
+            } else {
+                opencode(c, &root, progress, limit - count, dry)
+            };
+            match result {
+                Ok(n) => count += n,
+                Err(e) => failures.push(format!("{source}: {e:#}")),
+            }
             continue;
         }
-        if source == "opencode" {
-            count += opencode(c, &root, &progress, limit - count, dry)?;
-            continue;
-        }
-        for entry in WalkDir::new(root)
-            .sort_by_file_name()
+        let walk = WalkDir::new(&root).sort_by_file_name();
+        let (walk, ext) = if source == "jcode" {
+            (walk.max_depth(1), "json")
+        } else {
+            (walk, "jsonl")
+        };
+        for entry in walk
             .into_iter()
             .filter_entry(|e| !matches!(e.file_name().to_str(), Some("node_modules" | ".git")))
         {
             if count >= limit {
                 break;
             }
-            let entry = entry?;
-            let path: PathBuf = entry.into_path();
-            if path.extension().is_none_or(|e| e != "jsonl") || !path.is_file() {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    failures.push(e.to_string());
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if !entry.file_type().is_file() || path.extension().is_none_or(|e| e != ext) {
                 continue;
             }
             if source == "antigravity" && !path.ends_with(".system_generated/logs/transcript.jsonl")
             {
                 continue;
             }
-            count += tail(c, source, &path, None, &progress, limit - count, dry)?;
+            let result = if source == "jcode" {
+                jcode::import(c, path, progress, limit - count, dry)
+            } else {
+                tail(c, source, path, None, progress, limit - count, dry)
+            };
+            match result {
+                Ok(n) => count += n,
+                Err(e) => failures.push(format!("{}: {e:#}", path.display())),
+            }
         }
+    }
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "{} backfill error(s), first: {}",
+            failures.len(),
+            failures[0]
+        );
     }
     Ok(count)
 }
@@ -604,6 +731,102 @@ mod tests {
         assert!(output.contains("modern prompt"));
         assert!(output.contains("modern part"));
     }
+    #[tokio::test]
+    async fn opencode_counts_only_latest_message_usage() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.db");
+        let conn = Connection::open(&source).unwrap();
+        conn.execute_batch(r#"
+            CREATE TABLE session_v2 (id, directory, title);
+            CREATE TABLE session_message (id, session_id, time_created, time_updated, data, type);
+            CREATE TABLE session_part (message_id, session_id, ordinal, time_created, time_updated, data, type);
+            INSERT INTO session_v2 VALUES ('s','/test',NULL);
+            INSERT INTO session_message VALUES ('m','s',1,1,'{"tokens":{"input":10},"cost":1}', 'assistant');
+            INSERT INTO session_part VALUES ('m','s',0,1,1,'{"tokens":{"input":10},"cost":1}', 'step-finish');
+        "#).unwrap();
+        let c = Config {
+            spool_dir: temp.path().join("spool"),
+            db_path: temp.path().join("local.db"),
+            ..Default::default()
+        };
+        let progress = temp.path().join("state");
+        assert_eq!(opencode(&c, &source, &progress, 100, false).unwrap(), 2);
+        conn.execute_batch(r#"UPDATE session_message SET time_updated=2, data='{"tokens":{"input":20},"cost":2}';"#).unwrap();
+        assert_eq!(opencode(&c, &source, &progress, 100, false).unwrap(), 1);
+        let db = crate::db::Db::open(&c.db_path).unwrap();
+        Client::new(c).unwrap().spool_flush().await.unwrap();
+        let writer = db.conn().unwrap();
+        assert_eq!(
+            writer
+                .query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        let row: (i64, f64) = writer
+            .query_row(
+                "SELECT sum(input_tokens),sum(cost_usd) FROM event_usage",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (20, 2.0));
+    }
+
+    #[test]
+    fn timestamps_distinguish_seconds_millis_and_missing() {
+        assert_eq!(timestamp(&json!(1750000000.123)), Some(1750000000123));
+        assert_eq!(timestamp(&json!("1750000000123")), Some(1750000000123));
+        assert_eq!(timestamp(&json!(0)), None);
+    }
+
+    #[test]
+    fn codex_archive_preserves_identity() {
+        let archived =
+            Path::new("home/.codex/archived_sessions/rollout-2026-01-02T11-12-13-id.jsonl");
+        let active =
+            Path::new("home/.codex/sessions/2026/01/02/rollout-2026-01-02T11-12-13-id.jsonl");
+        assert_eq!(transcript_origin("codex", archived), active);
+        assert_eq!(transcript_origin("codex", active), active);
+        assert_eq!(transcript_origin("claude", archived), archived);
+    }
+
+    #[test]
+    fn backfill_continues_after_bad_file_and_replays_independently() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".claude/projects");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("bad.jsonl"), [255, 10]).unwrap();
+        fs::write(
+            root.join("good.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"sessionId":"s"}),
+                json!({"content":"hello"})
+            ),
+        )
+        .unwrap();
+        let config = Config {
+            spool_dir: temp.path().join("spool"),
+            ..Default::default()
+        };
+        let run = |name: &str, limit| {
+            collect(
+                &config,
+                temp.path(),
+                "claude",
+                limit,
+                false,
+                &temp.path().join(name),
+            )
+        };
+        assert!(run("normal", 10).is_err());
+        fs::write(root.join("bad.jsonl"), "").unwrap();
+        assert_eq!(run("normal", 10).unwrap(), 0);
+        assert_eq!(run("replay", 1).unwrap(), 1);
+        assert_eq!(run("replay", 10).unwrap(), 1);
+        assert_eq!(run("replay", 10).unwrap(), 0);
+    }
+
     #[test]
     fn codex_event_messages_keep_the_original_speaker_and_text() {
         let mut session = SessionUpsert {

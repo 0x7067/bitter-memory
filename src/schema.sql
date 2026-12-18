@@ -68,7 +68,7 @@ SELECT id, scope, key, value, refs_json, access_count, last_accessed_at,
        created_at, updated_at, evidence_at, expires_at, source
 FROM hot_cache
 WHERE invalidated_at IS NULL
-  AND (expires_at IS NULL OR expires_at > CAST(strftime('%s','now') AS INTEGER) * 1000);
+  AND (expires_at IS NULL OR expires_at > CAST(round(unixepoch('now','subsec') * 1000) AS INTEGER));
 
 CREATE UNIQUE INDEX active_cache_key ON hot_cache(scope,key) WHERE invalidated_at IS NULL;
 CREATE INDEX active_cache_order ON hot_cache(scope, evidence_at DESC, id DESC) WHERE invalidated_at IS NULL;

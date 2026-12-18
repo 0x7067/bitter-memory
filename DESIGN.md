@@ -8,7 +8,7 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
 2. **Maximize the epistemic value of search**:
    - **L0 (Hot Cache)**: Zero-hop materialized views of frequently accessed facts/preferences/conventions, injected at session start within a bounded character budget. Every entry carries explicit L2 event citations (`refs`) and supports TTL expiration, contradiction invalidation, and agent-driven pin/update/invalidate.
    - **L1 (Index)**: One-hop high-scent pointers into L2 — deterministic session metadata (`host`, `agent`, `project`, `cwd`, `branch`, timestamps, turn/event counts) + FTS5 full-text indexes + asynchronous episode/session summaries with exact `(session_id, from_seq, to_seq)` ranges.
-   - **L2 (Event Log)**: Lossless, append-only SQLite + FTS5 source of truth with unlimited capacity, idempotent ingestion (`dedupe_key`), and read-only SQL + FTS5 retrieval.
+   - **L2 (Event Log)**: Lossless, append-only SQLite + FTS5 source of truth subject to local disk and SQLite limits, idempotent ingestion (`dedupe_key`), and read-only SQL + FTS5 retrieval.
 3. **Central server + local write-spool**:
    - One canonical `bm serve` HTTP server holds the fleet-wide SQLite+FTS5 database (WAL mode).
    - Every machine runs the single `bm` Rust binary for hooks, MCP server, CLI, and backfill.
@@ -20,7 +20,7 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
 - `bm serve [--bind 0.0.0.0:8420] [--db PATH] [--token TOKEN]`
   - Runs the central HTTP/JSON API server + background idle consolidator (L1 summaries + L0 cache maintenance).
 - `bm mcp`
-  - Runs the stdio JSON-RPC 2.0 MCP server exposing the 8 closed-loop memory tools.
+  - Runs the stdio JSON-RPC 2.0 MCP server exposing the 9 closed-loop memory tools.
 - `bm hook <agent> <event>`
   - Ultra-fast hook handler for coding agents (`claude`, `codex`, `antigravity`, `grok`, `cursor`, `devin`).
   - Events: `session-start`, `user-prompt`, `stop`, `post-tool`.
@@ -28,12 +28,14 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
   - `user-prompt` / `stop` / `post-tool`: parses hook stdin JSON (and/or incremental transcript tail), appends lossless L2 events to local spool, triggers non-blocking flush.
 - `bm ingest --session ID --agent AGENT ...` / `bm flush`
   - Explicit event ingestion and spool flushing.
-- `bm backfill [--source claude|codex|pi|opencode|antigravity|all] [--dry-run] [--limit N]`
+- `bm backfill [--source claude|codex|pi|opencode|antigravity|jcode|cursor|all] [--replay-id NAME] [--dry-run] [--limit N]`
   - Resumable, idempotent backfill of existing local transcripts into the central server (via batch API). OpenCode's legacy and v2 SQLite tables are imported independently, including databases that contain both schemas. If a later source fails, already-spooled records are still flushed before reporting the failure.
 - `bm consolidate [--session ID] [--limit N]`
   - Manually trigger L1 episode summarization & L0 hot-cache consolidation.
 - `bm status` / `bm query <sql>` / `bm search <query>` / `bm l0 [--project NAME]`
   - Operator CLI for inspecting fleet memory, running queries, and verifying health.
+
+See [Operations](OPERATIONS.md) for coverage, host reconciliation, reindexing and recovery. See [Usage](USAGE.md) for the event_usage projection.
 
 ## SQLite Schema (L2 + L1 + L0)
 
@@ -114,6 +116,7 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
 6. `cache_get`: Look up active L0 entries by exact `key` or literal `prefix`. Default scope is `global`; `project` or `scope: "project:<name>"` includes global entries. The result is `{entries, truncated, next_cursor, skipped_oversized}`, not a bare array. Pages default to 10 matches (limit clamped to 1–50) and are capped at 8 KiB of compact UTF-8 JSON. Follow `next_cursor` with the same filters; oversized legacy rows are omitted and counted. Pins come first, then newest `evidence_at` (then `id`) within each tier. Only delivered entries get an access-count bump. Pagination is live, not a snapshot.
 7. `cache_set`: Pin or update an L0 hot cache entry with mandatory L2 citations (`refs`) and optional `ttl_seconds`.
 8. `cache_invalidate`: Mark an active L0 hot cache entry as invalidated with optional `event_id` and `reason`.
+9. `sessions_resume` takes a project, an optional session to exclude, and a limit. It returns recent excerpts and episode pointers for further verification.
 
 ## L0 promotion and rollout
 

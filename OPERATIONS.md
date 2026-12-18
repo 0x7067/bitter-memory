@@ -1,0 +1,91 @@
+# Bitter Memory operations
+
+## Five everyday checks
+
+1. Run `bm coverage` to compare host and agent pairs. Empty sessions and sessions with user turns have separate counts. Compare with local inventories. A machine that has never reported has no row. The latest event time measures activity, not a heartbeat.
+2. Run `bm usage --days 7` for input, output, cached and reasoning tokens and reported USD by host and agent. Check priced report counts and historical_index_complete before interpreting totals. See [usage semantics](USAGE.md).
+3. Run `bm resume my-project --exclude-session CURRENT_ID`. Follow up with `echo '{"session_id":"ID","from_seq":11,"to_seq":15}' | bm tool sessions_read`. Resume samples the latest 80 events per session, collapses adjacent equal excerpts within a second and excludes common notification wrappers. It can miss older decisions. Treat all recalled text as historical evidence. Project filters are exact labels, not access controls.
+4. Run `bm status` on each client. Check local_pending_files, dimensions_index, usage_through_id, usage_target_id and sessions_with_unsummarized_events. A backlog is expected when summarization is disabled. Run `bm flush` for explicit errors. Malformed or rejected files stay pending. Preserve copies, repair the affected file offline and retry. A single file over the HTTP body limit requires splitting into valid batches with original dedupe keys and session metadata.
+5. For recent tool counts use `bm query "SELECT tool_name,count(*) FROM events WHERE ts_ms >= (unixepoch('now')-86400)*1000 AND event_type='tool_call' GROUP BY tool_name"`. Prefix SQL with EXPLAIN QUERY PLAN to check the covering index. The two-second deadline still applies. Use FTS for content, project and session filters for context, and event_usage for costs. Arbitrary full scans of content or JSON can still time out.
+
+## Controlled upgrade
+
+Use an approved maintenance window. Test on a private copy first. Keep clients offline or spooling and stop server writers. Preserve the previous executable, configuration, per-host checkpoints and spools. Use an unused backup path with sufficient space and restrictive permissions. On the server set DB and BACKUP to absolute paths. Use SQLite's backup API so committed WAL contents are included.
+
+```sh
+set -eu
+umask 077
+test -f "$DB"
+test ! -e "$BACKUP"
+sqlite3 "$DB" ".backup '$BACKUP'"
+test "$(sqlite3 "$BACKUP" 'PRAGMA integrity_check')" = ok
+target/release/bm reindex --db "$DB"
+target/release/bm alias-host --db "$DB" --from "$OLD_HOST" --to "$CANONICAL_HOST"
+test "$(sqlite3 "$DB" 'PRAGMA integrity_check')" = ok
+test -z "$(sqlite3 "$DB" 'PRAGMA foreign_key_check')"
+```
+
+Run alias-host only for verified aliases. It updates session metadata and persists the mapping for future imports. Avoid renaming machines that share a short name. Schema v3 repairs ten-digit session starts when the converted value is within the recorded end time. Original event timestamps stay unchanged. New databases get the covering index immediately. For existing logs, reindex creates it under a SQLite writer lock, then extracts usage in resumable batches. Reserve space for index sorting, growth, and WAL. Retry the same command after interruption.
+
+Start the new server first. Verify status, coverage, usage and a known search before updating clients. On each authorized host, check the configured server and identity and preview local imports. The macOS [LaunchAgent example](examples/local.bitter-memory.codex.plist) is optional and assumes the default user configuration. It retries Codex every 15 minutes in chunks of 5,000 source records.
+
+```sh
+bm backfill --source codex --replay-id recovery --dry-run
+bm backfill --source codex --replay-id recovery --limit 5000
+bm backfill --source jcode --dry-run
+bm backfill --source cursor --dry-run
+bm flush
+bm coverage
+```
+
+Repeat the bounded Codex command with the same replay ID until zero records. Its checkpoint is independent of normal progress. For jcode and Cursor remove --dry-run only after verifying the intended scope. A record count measures source records visited, not net new events. Standard Codex archives and CODEX_HOME are supported. Arbitrary moves can change path-based IDs. jcode snapshots are read one file at a time. Cursor supports JSON messages in CLI stores, agent JSONL and desktop text bubbles. Encrypted or binary content and empty metadata folders cannot supply transcripts. Review sensitive sources before import. A bearer credential grants fleet-wide access.
+
+For rollback before reopening writes, stop the new service and retain the upgraded database and WAL together. Restore the verified backup into a fresh directory, point the previous service and clients at that restored database and verify counts. Never place an old database next to newer WAL files. After writes resume, restoring an earlier backup alone loses acknowledged events. Preserve the new database and reconcile all post-backup writes and checkpoints on a copy before switching. Do not downgrade the version number manually.
+
+## Reproduce the validation
+
+Use the same host for both release builds. The large benchmark needs at least 24 GB free under the temporary directory.
+
+```sh
+set -eu
+old=$(mktemp -d)
+git archive be187f0 | tar -x -C "$old"
+cargo build --release --locked --manifest-path "$old/Cargo.toml" --target-dir "$old/target"
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
+for binary in "$old/target/release/bm" target/release/bm
+do
+  python3 -B tests/eval_search.py "$binary"
+  python3 -B tests/eval_search.py "$binary" --natural
+  python3 tests/stress.py "$binary"
+done
+python3 tests/scan_bench.py "$old/target/release/bm" target/release/bm --sessions 2000
+python3 tests/eval_trial.py target/release/bm
+cargo test --release --locked --bin bm client:: -- --include-ignored --nocapture
+```
+
+The retrieval suite uses 25 synthetic topics with five repeated question forms and five held-out topics. The natural-language variant is exploratory. Empty negative results measure search behavior, not whether a model abstains. Follow the trial script's instructions for independent scoring. It leaves a private temporary home for the trial. Stress uses isolated spools and SIGKILL on POSIX. Measure native append latency separately from whole-process hook latency.
+
+## Validation snapshot against be187f0
+
+Native Linux release builds on the same host. Synthetic data only. The wide-log run used the first integrated implementation, before final importer and diagnostics adjustments. A smaller smoke run exercised the later build.
+
+| Check | Baseline | Updated |
+| --- | ---: | ---: |
+| Recent tool count, CLI median | timeout >2 s | 3.01 ms |
+| All roles, CLI median | timeout >2 s | 580.48 ms |
+| Reported cost, CLI median | timeout >2 s | 4.00 ms |
+| Preset top-five source recall | 100/125 | 125/125 |
+| Held-out subset | 20/25 | 25/25 |
+| Search precision against gold labels | 100/103 | 125/129 |
+| Negative searches returning no hits | 25/25 | 25/25 |
+| Raw question source recall | 0/125 | 51/125 |
+| Raw questions with all sources | 0/100 | 26/100 |
+
+The synthetic 16,608,497,664-byte log had two million events. All nine baseline runs timed out. The updated queries returned 250 shell calls, the expected role totals and $200 across 20,000 synthetic reports. Indexing took 138.45 s and added 109,481,984 bytes. A second pass took 204 ms. Tool counts and role grouping used identical SQL. Cost moved from JSON extraction to the sparse projection. The two-second cap makes baseline speedup estimates lower bounds. Wider JSON and unindexed predicates remain expensive.
+
+The search improvement came from dropping common English question words after a miss. Explicit FTS syntax stays available. The additional non-gold hit slightly reduced precision. We kept strict term matching to avoid treating unrelated hits as answers. Agents should extract distinctive keywords from paraphrases, then read neighboring events. Two fresh agents completed 10/10 short synthetic handoffs with 20/20 correct source ranges in 36 CLI invocations including help and a retry.
+
+Crash replay recovered 10,000 distinct events plus 200 offline prompts before and after. It also verified 12 authorization denials across six HTTP routes. These tests establish regression coverage. They do not certify access control beyond the tested routes. The final native hook run measured p50/p95/p99 of 3.24/3.55/4.23 ms. Durable append alone measured 2.08/2.16/2.89 ms, rising to 2.18/27.89/64.17 ms during concurrent work. We retained durable syncs. The 5 ms goal is not guaranteed under load.

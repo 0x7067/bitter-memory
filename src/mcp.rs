@@ -19,7 +19,7 @@ async fn handle(c: &Client, v: Value) -> Option<Value> {
                 .and_then(Value::as_str)
                 .filter(|s| supported.contains(s))
                 .unwrap_or(supported[0]);
-            json!({"protocolVersion":version,"serverInfo":{"name":"bitter-memory","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}},"instructions":"Use the injected L0 context or a targeted cache_get lookup for durable facts. Search sessions or episodes for historical pointers, read verbatim events, and cite L2 sequence ranges when updating memory."})
+            json!({"protocolVersion":version,"serverInfo":{"name":"bitter-memory","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}},"instructions":"Use the injected L0 context or a targeted cache_get lookup for durable facts. Use sessions_resume for project handoffs. Search sessions or episodes for historical pointers, read verbatim events, and cite L2 sequence ranges when updating memory."})
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools":tools()}),

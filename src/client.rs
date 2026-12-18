@@ -82,6 +82,27 @@ enum Line {
     Session(SessionUpsert),
     Event(EventInput),
 }
+fn access_denied(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<reqwest::Error>()
+        .and_then(reqwest::Error::status)
+        .is_some_and(|s| matches!(s.as_u16(), 401 | 403))
+}
+
+fn read_spool(path: &Path) -> Result<Batch> {
+    let mut batch = Batch::default();
+    for line in BufReader::new(File::open(path)?).lines() {
+        match serde_json::from_str(&line?)? {
+            Line::Event(e) => batch.events.push(e),
+            Line::Session(s) => batch.sessions.push(s),
+        }
+    }
+    anyhow::ensure!(
+        !batch.events.is_empty() || !batch.sessions.is_empty(),
+        "empty spool file"
+    );
+    Ok(batch)
+}
+
 pub fn spool_append(c: &Config, b: Batch) -> Result<()> {
     if b.events.is_empty() && b.sessions.is_empty() {
         return Ok(());
@@ -157,6 +178,12 @@ impl Client {
         let mut res = req.send().await?;
         let status = res.status();
         if !status.is_success() {
+            // Preserve the status for callers distinguishing rejection from outage.
+            if matches!(status.as_u16(), 401 | 403 | 413)
+                || (path == "/v1/events/batch" && matches!(status.as_u16(), 400 | 422))
+            {
+                res.error_for_status_ref()?;
+            }
             anyhow::bail!(
                 "server returned {status}: {}",
                 res.text().await?.chars().take(400).collect::<String>()
@@ -224,6 +251,14 @@ impl Client {
         }
     }
     pub async fn l0(&self, project: &str) -> Result<String> {
+        let result = self.fetch_l0(project).await;
+        if result.as_ref().is_err_and(access_denied) {
+            // Do not treat explicit revocation as offline access.
+            let _ = fs::remove_file(self.cache_path(project));
+        }
+        result
+    }
+    async fn fetch_l0(&self, project: &str) -> Result<String> {
         let n = self.config.l0_max_chars;
         let (observed_at_ms, entries) = if self.config.server_url.is_empty() {
             let p = project.to_owned();
@@ -265,7 +300,9 @@ impl Client {
         };
         let written_at_ms = now().max(observed_at_ms);
         let context = render_l0_entries(&entries, written_at_ms, n);
-        self.write_cached_l0(project, entries, written_at_ms)?;
+        if let Err(err) = self.write_cached_l0(project, entries, written_at_ms) {
+            tracing::warn!(%err, "failed to persist L0 snapshot");
+        }
         Ok(context)
     }
     fn cache_path(&self, p: &str) -> PathBuf {
@@ -273,9 +310,10 @@ impl Client {
         self.config.cache_dir.join(format!(
             "l0-{}.v3.json",
             &digest(format!(
-                "{}\0{}\0{}",
+                "{}\0{}\0{}\0{}",
                 self.config.server_url,
                 self.config.db_path.display(),
+                self.config.token,
                 p
             ))[..32]
         ))
@@ -305,6 +343,13 @@ impl Client {
             written_at_ms,
             entries,
         } = serde_json::from_slice(&bytes).ok()?;
+        // Restoring or copying a file can reset mtime without refreshing the facts.
+        let age = age.max(Duration::from_millis(
+            now_ms.saturating_sub(written_at_ms).max(0) as u64,
+        ));
+        if age > self.config.l0_cache_max_stale() {
+            return None;
+        }
         // If the wall clock is now earlier than the snapshot, keep only durable
         // facts until a successful refresh establishes new deadlines.
         let now_ms = if now_ms < written_at_ms {
@@ -323,18 +368,69 @@ impl Client {
         ))
     }
     pub async fn cached_l0(&self, p: &str) -> String {
-        if let Ok(Ok(s)) = tokio::time::timeout(self.config.timeout(), self.l0(p)).await {
-            return s;
+        match tokio::time::timeout(self.config.timeout(), self.l0(p)).await {
+            Ok(Ok(s)) => return s,
+            Ok(Err(err)) if access_denied(&err) => return String::new(),
+            _ => {}
         }
         self.read_cached_l0(p)
             .map(|(context, _)| context)
             .unwrap_or_default()
+    }
+    async fn send_spool(
+        &self,
+        paths: &[PathBuf],
+        batch: Batch,
+        failed: &mut std::collections::BTreeMap<PathBuf, anyhow::Error>,
+    ) -> Result<usize> {
+        let events = batch.events.len() as u64;
+        match self.batch(batch).await {
+            Ok(reply) => {
+                anyhow::ensure!(
+                    reply["inserted"].as_u64().is_some_and(|n| n <= events),
+                    "invalid batch acknowledgement, retaining spool"
+                );
+                for path in paths {
+                    fs::remove_file(path)?;
+                }
+                Ok(paths.len())
+            }
+            Err(err) => {
+                let rejected = err
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(reqwest::Error::status)
+                    .is_some_and(|s| matches!(s.as_u16(), 400 | 413 | 422));
+                if !rejected
+                    && (!self.config.server_url.is_empty()
+                        || err.is::<rusqlite::Error>()
+                        || err.is::<std::io::Error>())
+                {
+                    return Err(err);
+                }
+                // Isolate a rejected transaction without retrying network failures.
+                if paths.len() == 1 {
+                    failed.insert(paths[0].clone(), err);
+                    return Ok(0);
+                }
+                let mut count = 0;
+                for path in paths {
+                    count += Box::pin(self.send_spool(
+                        std::slice::from_ref(path),
+                        read_spool(path)?,
+                        failed,
+                    ))
+                    .await?;
+                }
+                Ok(count)
+            }
+        }
     }
     pub async fn spool_flush(&self) -> Result<usize> {
         self.flush(false).await
     }
     pub async fn flush(&self, background: bool) -> Result<usize> {
         let dir = &self.config.spool_dir;
+        let mut failed = std::collections::BTreeMap::new();
         let mut flushed = 0;
         loop {
             let lock_path = dir.join("flush.lock");
@@ -353,61 +449,82 @@ impl Client {
                 if matches!(
                     p.extension().and_then(|s| s.to_str()),
                     Some("jsonl" | "sending")
-                ) {
+                ) && !failed.contains_key(&p)
+                {
                     paths.push(p)
                 }
             }
             paths.sort();
             const MAX_BATCH_EVENTS: usize = 500;
             const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
-            let mut count = 0;
+            // The exclusive lock already claims the snapshot. Renaming .jsonl to
+            // .sending could overwrite a recovered file with the same stem.
+            let mut queue = Vec::new();
+            let mut event_ids = std::collections::HashSet::<String>::new();
+            let mut metadata_ids = std::collections::HashSet::<String>::new();
             let mut batch = Batch::default();
-            let mut claimed: Vec<PathBuf> = Vec::new();
-            let mut batch_bytes = 0usize;
-            for p in paths {
-                let claim = p.with_extension("sending");
-                if p != claim {
-                    fs::rename(p, &claim)?
-                }
-                let file_len = fs::metadata(&claim).map(|m| m.len() as usize).unwrap_or(0);
-                if !claimed.is_empty()
-                    && (batch.events.len() >= MAX_BATCH_EVENTS
-                        || batch_bytes + file_len > MAX_BATCH_BYTES)
+            let mut bytes = 0;
+            for path in paths {
+                let file = match read_spool(&path) {
+                    Ok(file) => file,
+                    Err(err) => {
+                        failed.insert(path, err);
+                        continue;
+                    }
+                };
+                let len = fs::metadata(&path)?.len();
+                // Replay and event timestamp checks govern metadata per session,
+                // per transaction. Keep an upsert separate from other files'
+                // events for that session, even if all those events are retries.
+                let overlap = file
+                    .sessions
+                    .iter()
+                    .any(|s| event_ids.contains(&s.session_id))
+                    || file
+                        .events
+                        .iter()
+                        .any(|e| metadata_ids.contains(&e.session_id));
+                if !queue.is_empty()
+                    && (overlap
+                        || batch.events.len() + file.events.len() > MAX_BATCH_EVENTS
+                        || bytes + len > MAX_BATCH_BYTES as u64)
                 {
-                    self.batch(std::mem::take(&mut batch)).await?;
-                    for c in claimed.drain(..) {
-                        fs::remove_file(c)?;
-                        count += 1;
+                    flushed += self
+                        .send_spool(&queue, std::mem::take(&mut batch), &mut failed)
+                        .await?;
+                    queue.clear();
+                    event_ids.clear();
+                    metadata_ids.clear();
+                    bytes = 0;
+                }
+                for e in &file.events {
+                    if !event_ids.contains(&e.session_id) {
+                        event_ids.insert(e.session_id.clone());
                     }
-                    batch_bytes = 0;
                 }
-                for line in BufReader::new(File::open(&claim)?).lines() {
-                    match serde_json::from_str(&line?)? {
-                        Line::Event(e) => batch.events.push(e),
-                        Line::Session(s) => batch.sessions.push(s),
-                    }
-                }
-                batch_bytes += file_len;
-                claimed.push(claim);
+                metadata_ids.extend(file.sessions.iter().map(|s| s.session_id.clone()));
+                batch.events.extend(file.events);
+                batch.sessions.extend(file.sessions);
+                queue.push(path);
+                bytes += len;
             }
-            if !claimed.is_empty() {
-                self.batch(batch).await?;
-                for c in claimed {
-                    fs::remove_file(c)?;
-                    count += 1;
-                }
+            if !queue.is_empty() {
+                flushed += self.send_spool(&queue, batch, &mut failed).await?;
             }
-            flushed += count;
             drop(_guard);
             // A hook may have published after our snapshot, then seen the lock busy.
             // Recheck after unlocking so its worker or this one will drain the batch.
             let pending = fs::read_dir(dir)?.filter_map(Result::ok).any(|e| {
-                matches!(
-                    e.path().extension().and_then(|s| s.to_str()),
-                    Some("jsonl" | "sending")
-                )
+                !failed.contains_key(&e.path())
+                    && matches!(
+                        e.path().extension().and_then(|s| s.to_str()),
+                        Some("jsonl" | "sending")
+                    )
             });
             if !pending {
+                if let Some((path, err)) = failed.first_key_value() {
+                    anyhow::bail!("flushed {flushed} files, retained {} failed files, first failure at {}: {err}", failed.len(), path.display());
+                }
                 return Ok(flushed);
             }
         }
@@ -442,6 +559,7 @@ mod l0_cache_tests {
         let dir = tempfile::tempdir().unwrap();
         let client = Client::new(Config {
             cache_dir: dir.path().to_path_buf(),
+            spool_dir: dir.path().join("spool"),
             db_path: dir.path().join("test.db"),
             l0_cache_ttl_secs: 600,
             ..Config::default()
@@ -558,5 +676,140 @@ mod l0_cache_tests {
             .write_cached_l0("fixture", entries(now() - 1), now())
             .unwrap();
         assert_eq!(client.cached_l0("fixture").await, "durable [s:2-2]\n");
+    }
+
+    #[test]
+    fn snapshots_respect_original_write_time_and_credentials() {
+        let (_dir, mut client) = fixture();
+        client
+            .write_cached_l0("fixture", entries(i64::MAX), 1)
+            .unwrap();
+        assert!(client.read_cached_l0("fixture").is_none());
+        client
+            .write_cached_l0("fixture", entries(i64::MAX), now())
+            .unwrap();
+        assert!(client.read_cached_l0("fixture").is_some());
+        client.config.token = "rotated".into();
+        assert!(client.read_cached_l0("fixture").is_none());
+    }
+
+    #[tokio::test]
+    async fn bad_files_survive_without_blocking_valid_neighbors() {
+        let (_dir, client) = fixture();
+        let dir = &client.config.spool_dir;
+        fs::create_dir(dir).unwrap();
+        let line = |key, kind| {
+            json!({"event":{"event_type":kind, "content":key, "session_id":"s", "dedupe_key":key}})
+                .to_string()
+        };
+        let damaged = format!("{}\n{{", line("partial", "user_message"));
+        fs::write(dir.join("0.jsonl"), &damaged).unwrap();
+        fs::write(dir.join("1.jsonl"), line("one", "user_message")).unwrap();
+        fs::write(dir.join("1.sending"), line("two", "user_message")).unwrap();
+        fs::write(dir.join("2.jsonl"), line("unknown", "bogus")).unwrap();
+        fs::write(dir.join("3.jsonl"), line("three", "user_message")).unwrap();
+        assert!(client
+            .spool_flush()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("retained 2"));
+        assert_eq!(fs::read_to_string(dir.join("0.jsonl")).unwrap(), damaged);
+        assert_eq!(client.stats().await.unwrap()["events"], 3);
+        fs::write(dir.join("0.jsonl"), line("partial", "user_message")).unwrap();
+        fs::write(dir.join("2.jsonl"), line("unknown", "user_message")).unwrap();
+        assert_eq!(client.spool_flush().await.unwrap(), 2);
+        assert_eq!(client.stats().await.unwrap()["events"], 5);
+    }
+
+    #[tokio::test]
+    async fn denied_refresh_and_missing_ack_fail_closed() {
+        let (_dir, mut client) = fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        client.config.server_url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route(
+                "/v1/l0/context",
+                axum::routing::get(|| async { axum::http::StatusCode::FORBIDDEN }),
+            )
+            .route(
+                "/v1/events/batch",
+                axum::routing::post(|| async { axum::Json(json!({})) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        client
+            .write_cached_l0("fixture", entries(i64::MAX), now())
+            .unwrap();
+        assert_eq!(client.cached_l0("fixture").await, "");
+        assert!(client.read_cached_l0("fixture").is_none());
+        spool_append(
+            &client.config,
+            Batch {
+                sessions: vec![SessionUpsert {
+                    session_id: "s".into(),
+                    ..Default::default()
+                }],
+                events: vec![],
+            },
+        )
+        .unwrap();
+        assert!(client
+            .spool_flush()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("acknowledgement"));
+        client.config.server_url.clear();
+        assert_eq!(client.spool_flush().await.unwrap(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn replay_does_not_suppress_independent_session_update() {
+        let (_dir, client) = fixture();
+        let event = json!({"session_id":"s","event_type":"system_note","content":"once","dedupe_key":"one"});
+        client
+            .batch(serde_json::from_value(json!({"events":[event]})).unwrap())
+            .await
+            .unwrap();
+        let dir = &client.config.spool_dir;
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("1.sending"), json!({"event":event}).to_string()).unwrap();
+        fs::write(
+            dir.join("2.jsonl"),
+            json!({"session":{"session_id":"s","project":"current"}}).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join("3.jsonl"), json!({"event":event}).to_string()).unwrap();
+        assert_eq!(client.spool_flush().await.unwrap(), 3);
+        let sessions = client.tool("sessions_list", json!({})).await.unwrap();
+        assert_eq!(sessions[0]["project"], "current");
+        assert_eq!(sessions[0]["event_count"], 1);
+    }
+
+    #[test]
+    #[ignore = "native filesystem latency measurement"]
+    fn spool_append_latency() {
+        let (_dir, client) = fixture();
+        let batch: Batch = serde_json::from_value(json!({
+            "sessions":[{"session_id":"s","agent":"codex","project":"fixture"}],
+            "events":[{"session_id":"s","event_type":"user_message","content":"Find the last decision.","metadata":{"prompt":"Find the last decision."}}]
+        })).unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..1000 {
+            let input = batch.clone();
+            let start = Instant::now();
+            spool_append(&client.config, input).unwrap();
+            samples.push(start.elapsed());
+        }
+        samples.sort_unstable();
+        println!(
+            "spool_append n=1000 p50={:?} p95={:?} p99={:?}",
+            samples[499], samples[949], samples[989]
+        );
+        assert_eq!(
+            fs::read_dir(&client.config.spool_dir).unwrap().count(),
+            1000
+        );
     }
 }

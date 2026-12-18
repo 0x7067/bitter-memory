@@ -26,6 +26,20 @@ fn is_worker_lane(v: &Value, transcript: &str) -> bool {
     }
     transcript.contains("/subagents/") || transcript.contains("\\subagents\\")
 }
+// A missing or blank event ID gives no evidence that repeated prompts are
+// duplicates. Let spool_append allocate independent durable replay keys.
+fn event_key(v: &Value, agent: &str, id: &str, event: &str) -> Option<String> {
+    ["event_id", "eventId", "event-id"]
+        .iter()
+        .find_map(|field| match v.get(*field)? {
+            Value::String(s) if !s.trim().is_empty() => {
+                Some(digest(format!("{agent}:{id}:{event}:{s}")))
+            }
+            Value::Number(n) if n.is_u64() => Some(digest(format!("{agent}:{id}:{event}:{n}"))),
+            _ => None,
+        })
+}
+
 pub async fn run(client: &Client, agent: &str, event: &str, v: Value) -> Result<Option<Value>> {
     let c = &client.config;
     let cwd = field(&v, &["cwd", "workspace_root", "project_dir"]);
@@ -66,10 +80,7 @@ pub async fn run(client: &Client, agent: &str, event: &str, v: Value) -> Result<
         branch: field(&v, &["branch", "gitBranch"]).into(),
         ..Default::default()
     };
-    let key = v
-        .get("event_id")
-        .and_then(Value::as_str)
-        .map(|s| digest(format!("{agent}:{id}:{event}:{s}")));
+    let key = event_key(&v, agent, &id, event);
     if event == "session-start" {
         if !id.is_empty() {
             spool_append(
@@ -148,7 +159,8 @@ pub async fn run(client: &Client, agent: &str, event: &str, v: Value) -> Result<
             )
         }
         "stop" => {
-            if !transcript.is_empty() {
+            let mut needs_fallback = transcript.is_empty();
+            if !needs_fallback {
                 if let Err(err) = tail(
                     c,
                     agent,
@@ -158,10 +170,11 @@ pub async fn run(client: &Client, agent: &str, event: &str, v: Value) -> Result<
                     usize::MAX,
                     false,
                 ) {
+                    needs_fallback = true;
                     tracing::warn!(%err,"transcript tail failed")
                 }
             }
-            if transcript.is_empty() {
+            if needs_fallback {
                 if let Some(text) = v
                     .get("last_assistant_message")
                     .or(v.get("last-assistant-message"))
@@ -182,4 +195,19 @@ pub async fn run(client: &Client, agent: &str, event: &str, v: Value) -> Result<
     )?;
     kick().context("launching spool flush")?;
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_identity_accepts_aliases_without_collapsing_blank_ids() {
+        let key = |v| event_key(&v, "claude", "s", "user-prompt");
+        assert_eq!(key(json!({"event_id":" "})), None);
+        let original = key(json!({"event_id":"42"})).unwrap();
+        assert_eq!(original, digest("claude:s:user-prompt:42"));
+        assert_eq!(key(json!({"eventId":42})).unwrap(), original);
+        assert_eq!(key(json!({"event-id":"42"})).unwrap(), original);
+    }
 }
