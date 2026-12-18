@@ -136,17 +136,14 @@ pub fn spool_append(c: &Config, b: Batch) -> Result<()> {
 #[derive(Clone)]
 pub struct Client {
     pub config: Config,
-    http: reqwest::Client,
+    http: tokio::sync::OnceCell<reqwest::Client>,
 }
 impl Client {
-    pub fn new(config: Config) -> Result<Self> {
-        Ok(Self {
+    pub fn new(config: Config) -> Self {
+        Self {
             config,
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-        })
+            http: tokio::sync::OnceCell::new(),
+        }
     }
     async fn local<T: Send + 'static>(
         &self,
@@ -159,11 +156,18 @@ impl Client {
         &self,
         method: Method,
         path: &str,
-        data: Option<Value>,
+        data: Option<impl Serialize>,
         query: &[(&str, &str)],
     ) -> Result<Value> {
         let mut req = self
             .http
+            .get_or_try_init(|| async {
+                reqwest::Client::builder()
+                    .timeout(Duration::from_secs(120))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+            })
+            .await?
             .request(
                 method,
                 format!("{}{path}", self.config.server_url.trim_end_matches('/')),
@@ -206,13 +210,8 @@ impl Client {
         if self.config.server_url.is_empty() {
             self.local(move |db| db.ingest(b)).await
         } else {
-            self.request(
-                Method::POST,
-                "/v1/events/batch",
-                Some(serde_json::to_value(b)?),
-                &[],
-            )
-            .await
+            self.request(Method::POST, "/v1/events/batch", Some(b), &[])
+                .await
         }
     }
     pub async fn tool(&self, name: &str, args: Value) -> Result<Value> {
@@ -233,7 +232,8 @@ impl Client {
         if self.config.server_url.is_empty() {
             self.local(|db| Db::stats(&db.conn()?)).await
         } else {
-            self.request(Method::GET, "/v1/stats", None, &[]).await
+            self.request(Method::GET, "/v1/stats", None::<()>, &[])
+                .await
         }
     }
     pub async fn consolidate(&self, s: Option<String>, limit: usize) -> Result<Value> {
@@ -270,7 +270,7 @@ impl Client {
                 .request(
                     Method::GET,
                     "/v1/l0/context",
-                    None,
+                    None::<()>,
                     &[
                         ("project", project),
                         ("max_chars", &n.to_string()),
@@ -563,8 +563,7 @@ mod l0_cache_tests {
             db_path: dir.path().join("test.db"),
             l0_cache_ttl_secs: 600,
             ..Config::default()
-        })
-        .unwrap();
+        });
         (dir, client)
     }
 

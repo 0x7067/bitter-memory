@@ -191,7 +191,7 @@ fn database(
             .or(session.started_at)
             .or(fallback_ts);
         let record = json!({"role":role,"content":content,"ts_ms":ts,"cursor_key":key,"usage":v.get("usage")});
-        let mut events = parse_record(&mut session, &record, &key);
+        let mut events = parse_record(&mut session, record, &key);
         crate::usage::snapshot_usage(&mut events, "cursor", &key);
         batch.events.extend(events);
         batch.sessions.push(session.clone());

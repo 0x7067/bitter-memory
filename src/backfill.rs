@@ -58,7 +58,8 @@ fn role_type(role: &str) -> &'static str {
         _ => "system_note",
     }
 }
-pub fn parse_record(s: &mut SessionUpsert, v: &Value, origin: &str) -> Vec<EventInput> {
+pub fn parse_record(s: &mut SessionUpsert, record: Value, origin: &str) -> Vec<EventInput> {
+    let v = &record;
     let ty = field(v, &["type"]);
     let payload = &v["payload"];
     let header = match ty {
@@ -136,7 +137,7 @@ pub fn parse_record(s: &mut SessionUpsert, v: &Value, origin: &str) -> Vec<Event
             seq: None,
             dedupe_key: Some(key),
             metadata: if events.is_empty() {
-                v.clone()
+                Value::Null
             } else {
                 json!({"origin":origin})
             },
@@ -221,9 +222,11 @@ pub fn parse_record(s: &mut SessionUpsert, v: &Value, origin: &str) -> Vec<Event
                 s.session_id,
                 digest(v.to_string())
             ))),
-            metadata: v.clone(),
+            metadata: Value::Null,
         })
     }
+    // The fallback above guarantees a first event. Only it carries the full record.
+    events[0].metadata = record;
     events
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -373,7 +376,7 @@ pub fn tail(
             let v: Value = serde_json::from_str(raw)
                 .unwrap_or_else(|_| json!({"type":"unparsed","content":raw}));
             let origin = format!("{}:{offset}", original.display());
-            let mut events = parse_record(&mut session, &v, &origin);
+            let mut events = parse_record(&mut session, v, &origin);
             apply_timestamps(&mut session, &mut events, &mut last_ts, fallback_ts);
             if batch
                 .sessions
@@ -754,7 +757,7 @@ mod tests {
         conn.execute_batch(r#"UPDATE session_message SET time_updated=2, data='{"tokens":{"input":20},"cost":2}';"#).unwrap();
         assert_eq!(opencode(&c, &source, &progress, 100, false).unwrap(), 1);
         let db = crate::db::Db::open(&c.db_path).unwrap();
-        Client::new(c).unwrap().spool_flush().await.unwrap();
+        Client::new(c).spool_flush().await.unwrap();
         let writer = db.conn().unwrap();
         assert_eq!(
             writer
@@ -828,6 +831,23 @@ mod tests {
     }
 
     #[test]
+    fn only_first_event_owns_the_transcript_record() {
+        let mut session = SessionUpsert::default();
+        let record = json!({"role":"assistant","content":[
+            {"type":"text","text":"checking"},
+            {"type":"tool_use","name":"check"}
+        ]});
+        let events = parse_record(&mut session, record.clone(), "line");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].metadata, record);
+        assert_eq!(events[1].metadata, json!({"origin":"line"}));
+
+        let fallback = json!({"type":"compact","detail":42});
+        let events = parse_record(&mut session, fallback.clone(), "next");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].metadata, fallback);
+    }
+    #[test]
     fn codex_event_messages_keep_the_original_speaker_and_text() {
         let mut session = SessionUpsert {
             session_id: "s".into(),
@@ -836,7 +856,7 @@ mod tests {
         };
         for (kind, role) in [("agent_message", "assistant"), ("user_message", "user")] {
             let v = json!({"type":"event_msg","payload":{"type":kind,"message":"two\nlines"}});
-            let events = parse_record(&mut session, &v, "line");
+            let events = parse_record(&mut session, v.clone(), "line");
             assert_eq!(events[0].role, role);
             assert_eq!(events[0].event_type, format!("{role}_message"));
             assert_eq!(events[0].content, "two\nlines");

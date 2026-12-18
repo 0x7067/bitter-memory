@@ -147,15 +147,29 @@ fn stdin() -> Result<String> {
     std::io::stdin().read_to_string(&mut v)?;
     Ok(v)
 }
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .init();
     let cli = Cli::parse();
+    // Short-lived capture processes can drive their futures on the calling thread.
+    let mut runtime = match cli.command {
+        Cmd::Hook { .. } | Cmd::Ingest { .. } | Cmd::Flush { .. } => {
+            tokio::runtime::Builder::new_current_thread()
+        }
+        _ => {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(2);
+            builder
+        }
+    };
+    runtime.enable_all().build()?.block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<()> {
     let mut cfg = Config::load()?;
-    let client = Client::new(cfg.clone())?;
+    let client = Client::new(cfg.clone());
     let value = match cli.command {
         Cmd::Serve { bind, db, token } => {
             if let Some(db) = db {
@@ -228,7 +242,7 @@ async fn main() -> Result<()> {
                 let v = serde_json::from_str(&data)?;
                 backfill::parse_record(
                     &mut s,
-                    &v,
+                    v,
                     &dedupe_key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 )
             } else {

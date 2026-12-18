@@ -55,6 +55,8 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --release --locked
 cargo build --locked --release
+python3 tests/backfill_bench.py "$old/target/release/bm" target/release/bm
+python3 tests/flush_bench.py "$old/target/release/bm" target/release/bm
 for binary in "$old/target/release/bm" target/release/bm
 do
   python3 -B tests/eval_search.py "$binary"
@@ -65,6 +67,8 @@ python3 tests/scan_bench.py "$old/target/release/bm" target/release/bm --session
 python3 tests/eval_trial.py target/release/bm
 cargo test --release --locked --bin bm client:: -- --include-ignored --nocapture
 ```
+
+For a performance comparison against the previous release, substitute its commit for `be187f0` and keep the two target directories separate. The backfill benchmark times a dry run over 20,000 synthetic Codex records. The Linux flush benchmark measures client CPU for 20 batches of 500 events with nested metadata. A loopback receiver validates the JSON and acknowledges each batch without SQLite. Use the stress test to check real server writes and replay.
 
 The retrieval suite uses 25 synthetic topics with five repeated question forms and five held-out topics. The natural-language variant is exploratory. Empty negative results measure search behavior, not whether a model abstains. Follow the trial script's instructions for independent scoring. It leaves a private temporary home for the trial. Stress uses isolated spools and SIGKILL on POSIX. Measure native append latency separately from whole-process hook latency.
 

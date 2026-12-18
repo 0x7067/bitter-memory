@@ -252,7 +252,7 @@ mod tests {
                 if let Some(n) = usage {
                     msg[field] = json!({"output_tokens":n});
                 }
-                let mut events = crate::backfill::parse_record(&mut s, &msg, "mid");
+                let mut events = crate::backfill::parse_record(&mut s, msg, "mid");
                 snapshot_usage(&mut events, source, "mid");
                 db.ingest(Batch {
                     sessions: vec![s.clone()],

@@ -79,7 +79,7 @@ pub(super) fn import(
         let raw = message.to_string();
         bytes += raw.len();
         prefix = digest(prefix + &raw);
-        let mut events = parse_record(&mut session.clone(), message, mid);
+        let mut events = parse_record(&mut session.clone(), message.clone(), mid);
         anyhow::ensure!(
             events.iter().all(|e| e.session_id == id),
             "unexpected jcode session id at index {index}"
