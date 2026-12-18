@@ -53,7 +53,7 @@ git archive be187f0 | tar -x -C "$old"
 cargo build --release --locked --manifest-path "$old/Cargo.toml" --target-dir "$old/target"
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo test --release --locked
 cargo build --locked --release
 for binary in "$old/target/release/bm" target/release/bm
 do
