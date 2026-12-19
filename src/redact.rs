@@ -134,12 +134,13 @@ pub fn existing(db: &Db, apply: bool) -> Result<Value> {
     let mut last = String::new();
     loop {
         let cursor = last.clone();
-        let batch: Vec<(String, String, String)> = {
+        let batch: Vec<(String, String, String, String)> = {
             let mut st = c.prepare_cached(
-                "SELECT session_id,title,metadata_json FROM sessions WHERE session_id>? ORDER BY session_id LIMIT 1000",
+                "SELECT session_id,title,metadata_json,summary FROM sessions WHERE session_id>? ORDER BY session_id LIMIT 1000",
             )?;
-            let rows =
-                st.query_map([cursor.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows = st.query_map([cursor.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         if batch.is_empty() {
@@ -147,13 +148,22 @@ pub fn existing(db: &Db, apply: bool) -> Result<Value> {
         }
         last = batch.last().unwrap().0.clone();
         let mut updates = Vec::new();
-        for (id, title, metadata) in batch {
+        for (id, title, metadata, summary) in batch {
             let new_title = redact(&title);
             let new_metadata = redact(&metadata);
-            if matches!(new_title, Cow::Owned(_)) || matches!(new_metadata, Cow::Owned(_)) {
+            let new_summary = redact(&summary);
+            if matches!(new_title, Cow::Owned(_))
+                || matches!(new_metadata, Cow::Owned(_))
+                || matches!(new_summary, Cow::Owned(_))
+            {
                 sessions += 1;
                 if apply {
-                    updates.push((id, new_title.into_owned(), new_metadata.into_owned()));
+                    updates.push((
+                        id,
+                        new_title.into_owned(),
+                        new_metadata.into_owned(),
+                        new_summary.into_owned(),
+                    ));
                 }
             }
         }
@@ -161,20 +171,110 @@ pub fn existing(db: &Db, apply: bool) -> Result<Value> {
             let tx = c.transaction()?;
             {
                 let mut st = tx.prepare_cached(
-                    "UPDATE sessions SET title=?2, metadata_json=?3 WHERE session_id=?1",
+                    "UPDATE sessions SET title=?2, metadata_json=?3, summary=?4 WHERE session_id=?1",
                 )?;
-                for (id, title, metadata) in updates {
-                    st.execute(params![id, title, metadata])?;
+                for (id, title, metadata, summary) in updates {
+                    st.execute(params![id, title, metadata, summary])?;
                 }
             }
             tx.commit()?;
         }
+    }
+    // Derived L1/L0 text is model-written and may quote secrets from old
+    // raw events. Redact all stored text columns, then let the FTS update
+    // triggers rebuild their rows.
+    let mut derived = 0i64;
+    let mut episodes = Vec::new();
+    {
+        let mut st = c.prepare(
+            "SELECT id,topic,summary,entities_json,files_json,decisions_json FROM episodes",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, topic, summary, entities, files, decisions) = row?;
+            let t = redact(&topic);
+            let s = redact(&summary);
+            let e = redact(&entities);
+            let f = redact(&files);
+            let d = redact(&decisions);
+            if [&t, &s, &e, &f, &d]
+                .iter()
+                .any(|v| matches!(v, Cow::Owned(_)))
+            {
+                derived += 1;
+                if apply {
+                    episodes.push((
+                        id,
+                        t.into_owned(),
+                        s.into_owned(),
+                        e.into_owned(),
+                        f.into_owned(),
+                        d.into_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    if apply && !episodes.is_empty() {
+        let tx = c.transaction()?;
+        {
+            let mut st = tx.prepare_cached(
+                "UPDATE episodes SET topic=?2,summary=?3,entities_json=?4,files_json=?5,decisions_json=?6 WHERE id=?1",
+            )?;
+            for (id, topic, summary, entities, files, decisions) in episodes {
+                st.execute(params![id, topic, summary, entities, files, decisions])?;
+            }
+        }
+        tx.commit()?;
+    }
+    let mut cache = Vec::new();
+    {
+        let mut st = c.prepare("SELECT id,key,value FROM hot_cache")?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, key, value) = row?;
+            let new_value = redact(&value);
+            if matches!(new_value, Cow::Owned(_)) {
+                derived += 1;
+                // Keep keys stable so active-fact lookups do not silently change.
+                let _ = key;
+                if apply {
+                    cache.push((id, new_value.into_owned()));
+                }
+            }
+        }
+    }
+    if apply && !cache.is_empty() {
+        let tx = c.transaction()?;
+        {
+            let mut st = tx.prepare_cached("UPDATE hot_cache SET value=?2 WHERE id=?1")?;
+            for (id, value) in cache {
+                st.execute(params![id, value])?;
+            }
+        }
+        tx.commit()?;
     }
     Ok(json!({
         "dry_run": !apply,
         "events_scanned": scanned,
         "events_redacted": changed,
         "sessions_redacted": sessions,
+        "derived_redacted": derived,
         "matches": hits,
     }))
 }
@@ -241,8 +341,17 @@ mod tests {
             "INSERT INTO events(session_id,seq,dedupe_key,ts_ms,event_type,role,tool_name,content,metadata_json) VALUES('s',2,'legacy:1',0,'tool_result','tool','',?1,?2)",
             params![format!("legacy {secret}"), json!({"raw": secret}).to_string()],
         )?;
+        c.execute(
+            "INSERT INTO episodes(session_id,from_seq,to_seq,topic,summary,created_at) VALUES('s',99,99,'t',?1,0)",
+            params![format!("summary {secret}")],
+        )?;
+        c.execute(
+            "INSERT INTO hot_cache(scope,key,value,refs_json,last_accessed_at,created_at,updated_at) VALUES('global','fact',?1,'[]',0,0,0)",
+            params![format!("fact {secret}")],
+        )?;
         let dry = existing(&db, false)?;
         assert_eq!(dry["events_redacted"], 1);
+        assert_eq!(dry["derived_redacted"], 2);
         assert_eq!(dry["dry_run"], true);
         let before: i64 = c.query_row(
             "SELECT count(*) FROM events WHERE content LIKE '%ghp_%'",
@@ -252,8 +361,15 @@ mod tests {
         assert_eq!(before, 1);
         let applied = existing(&db, true)?;
         assert_eq!(applied["events_redacted"], 1);
+        assert_eq!(applied["derived_redacted"], 2);
         let after: i64 = c.query_row("SELECT count(*) FROM events WHERE content LIKE '%ghp_%' OR metadata_json LIKE '%ghp_%'", [], |r| r.get(0))?;
         assert_eq!(after, 0);
+        let derived_left: i64 = c.query_row(
+            "SELECT (SELECT count(*) FROM episodes WHERE summary LIKE '%ghp_%') + (SELECT count(*) FROM hot_cache WHERE value LIKE '%ghp_%')",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(derived_left, 0);
         Ok(())
     }
 }
