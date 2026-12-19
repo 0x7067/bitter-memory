@@ -19,6 +19,7 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
 
 - `bm serve [--bind 0.0.0.0:8420] [--db PATH] [--token TOKEN]`
   - Runs the central HTTP/JSON API server + background idle consolidator (L1 summaries + L0 cache maintenance).
+  - Serves the built-in web trace browser at `/ui` (static page; talks to the bearer-protected API). It includes an overview/coverage and usage dashboard, session filters, full-text search, and a per-session event timeline with tool calls/results and parent links. The API token is entered in the page or passed once as `?token=` and stored in browser local storage.
 - `bm mcp`
   - Runs the stdio JSON-RPC 2.0 MCP server exposing the 9 closed-loop memory tools.
 - `bm hook <agent> <event>`
