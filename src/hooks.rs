@@ -111,9 +111,13 @@ pub async fn run(client: &Client, agent: &str, event: &str, v: Value) -> Result<
             );
             context
         };
-        return Ok(Some(
-            json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":format!("<bitter-memory-l0>\n{context}</bitter-memory-l0>")}}),
-        ));
+        let text = format!("<bitter-memory-l0>\n{context}</bitter-memory-l0>");
+        return Ok(Some(if agent == "cursor" {
+            // Cursor sessionStart hooks return top-level additional_context.
+            json!({"additional_context":text})
+        } else {
+            json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":text}})
+        }));
     }
     anyhow::ensure!(
         !id.is_empty(),
@@ -153,6 +157,7 @@ pub async fn run(client: &Client, agent: &str, event: &str, v: Value) -> Result<
                 "tool_result",
                 "tool",
                 v.get("tool_response")
+                    .or(v.get("tool_output"))
                     .or(v.get("tool_result"))
                     .or(v.get("result"))
                     .unwrap_or(&v),

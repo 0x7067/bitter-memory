@@ -186,6 +186,42 @@ async fn remote_api_spool_recovery_and_offline_context() {
     assert_eq!(h.run(&["status"], "")["events"], 2);
     assert_eq!(h.run(&["flush"], "")["flushed"], 0);
 }
+#[tokio::test]
+async fn cursor_hooks_inject_context_and_record_tool_output() {
+    let h = Home::new();
+    let (_server, url) = h.server();
+    let remote = |args: &[&str], input: &str| {
+        let mut cmd = h.cmd(args);
+        cmd.env("BM_SERVER_URL", &url).env("BM_TOKEN", "test");
+        execute(cmd, input)
+    };
+    let cursor = parse(remote(
+        &["hook", "cursor", "session-start"],
+        &json!({"session_id":"cursor-s","workspace_roots":[h.path("proj").to_string_lossy()]})
+            .to_string(),
+    ));
+    assert!(cursor["additional_context"]
+        .as_str()
+        .unwrap()
+        .contains("<bitter-memory-l0>"));
+    assert!(cursor.get("hookSpecificOutput").is_none());
+    let claude = parse(remote(
+        &["hook", "claude", "session-start"],
+        r#"{"session_id":"claude-s","project":"proj"}"#,
+    ));
+    assert!(claude["hookSpecificOutput"]["additionalContext"].is_string());
+    remote(
+        &["hook", "cursor", "post-tool"],
+        &json!({"conversation_id":"cursor-s","tool_name":"Shell","tool_input":{"command":"npm test"},"tool_output":"{\"stdout\":\"ok\"}"}).to_string(),
+    );
+    parse(remote(&["flush"], ""));
+    let rows = parse(remote(
+        &["query", "SELECT tool_name,content FROM events WHERE session_id='cursor-s' AND event_type='tool_result'"],
+        "",
+    ));
+    assert_eq!(rows["rows"], json!([["Shell", "{\"stdout\":\"ok\"}"]]));
+}
+
 #[test]
 fn mcp_stream() {
     let h = Home::new();
