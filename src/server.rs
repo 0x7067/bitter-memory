@@ -1,6 +1,6 @@
 use crate::{config::Config, db::Db, models::*};
 use axum::{
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -10,7 +10,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 use subtle::ConstantTimeEq;
 #[derive(Clone)]
 struct App {
@@ -26,6 +26,26 @@ fn err(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 }
 async fn ui() -> Html<&'static str> {
     Html(include_str!("../ui/index.html"))
+}
+fn is_tailnet_peer(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets[0] == 100 && (64..=127).contains(&octets[1])
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+/// Tailnet peers get the UI token automatically. LAN, loopback and proxied
+/// public requests must still paste the token.
+async fn ui_token(
+    State(s): State<App>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Result<Json<Value>, StatusCode> {
+    if !is_tailnet_peer(addr) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(Json(json!({"token": s.c.token})))
 }
 async fn work(s: App, f: impl FnOnce(Db) -> anyhow::Result<Value> + Send + 'static) -> Api {
     tokio::task::spawn_blocking(move || f(s.db))
@@ -155,22 +175,41 @@ pub async fn serve(c: Config, bind: std::net::SocketAddr) -> anyhow::Result<()> 
         .route("/", get(ui))
         .route("/ui", get(ui))
         .route("/ui/", get(ui))
+        .route("/ui/token", get(ui_token))
         .route("/health", get(|| async { Json(json!({"ok":true})) }))
         .with_state(app);
     tracing::info!(addr=%listener.local_addr()?,"serving bitter-memory");
-    axum::serve(listener, routes)
-        .with_graceful_shutdown(async {
-            #[cfg(unix)]
+    axum::serve(
+        listener,
+        routes.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        #[cfg(unix)]
+        {
+            if let Ok(mut term) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             {
-                if let Ok(mut term) =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                {
-                    tokio::select! {_=tokio::signal::ctrl_c()=>{},_=term.recv()=>{}}
-                    return;
-                }
+                tokio::select! {_=tokio::signal::ctrl_c()=>{},_=term.recv()=>{}}
+                return;
             }
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+        }
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tailnet_peer_check_is_limited_to_cgnat_range() {
+        assert!(is_tailnet_peer("100.64.0.1:1234".parse().unwrap()));
+        assert!(is_tailnet_peer("100.127.255.254:1".parse().unwrap()));
+        assert!(!is_tailnet_peer("100.63.255.255:1".parse().unwrap()));
+        assert!(!is_tailnet_peer("100.128.0.1:1".parse().unwrap()));
+        assert!(!is_tailnet_peer("127.0.0.1:1".parse().unwrap()));
+        assert!(!is_tailnet_peer("192.168.3.34:1".parse().unwrap()));
+        assert!(!is_tailnet_peer("[::1]:1".parse().unwrap()));
+    }
 }

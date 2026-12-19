@@ -223,7 +223,16 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   }
   function setHash(h) { if (location.hash !== "#" + h) location.hash = h; }
 
-  function boot() {
+  async function tailnetToken() {
+    try {
+      const res = await fetch("/ui/token");
+      if (!res.ok) return false;
+      const j = await res.json();
+      if (j && typeof j.token === "string" && j.token) { saveToken(j.token); return true; }
+    } catch (_) {}
+    return false;
+  }
+  async function boot() {
     const u = new URL(location.href);
     let t = u.searchParams.get("token") || "";
     if (t) {
@@ -233,7 +242,10 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
     } else {
       try { state.token = localStorage.getItem("bm_token") || ""; } catch (_) {}
     }
-    if (!state.token) { renderLogin(""); return; }
+    if (!state.token) {
+      if (await tailnetToken()) { route(); return; }
+      renderLogin(""); return;
+    }
     route();
   }
 

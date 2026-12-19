@@ -113,6 +113,14 @@ async fn remote_api_spool_recovery_and_offline_context() {
     assert!(ui.status().is_success());
     assert!(ui.text().await.unwrap().contains("Bitter Memory"));
     assert_eq!(
+        http.get(format!("{url}/ui/token"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
         http.get(format!("{url}/v1/stats"))
             .bearer_auth("other")
             .send()
