@@ -4,7 +4,7 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
 
 ## Design Principles
 
-1. **Defer compression until query time**: Raw experience (user turns, assistant responses, tool calls, tool results, outcomes) is stored verbatim in an append-only event log (**L2**). Nothing is discarded at ingest time.
+1. **Defer compression until query time**: Raw experience (user turns, assistant responses, tool calls, tool results, outcomes) is stored verbatim in an append-only event log (**L2**). Nothing is discarded at ingest time except secret-shaped values, which the server redacts before storage (tokens, private keys, JWTs; see `bm redact`).
 2. **Maximize the epistemic value of search**:
    - **L0 (Hot Cache)**: Zero-hop materialized views of frequently accessed facts/preferences/conventions, injected at session start within a bounded character budget. Every entry carries explicit L2 event citations (`refs`) and supports TTL expiration, contradiction invalidation, and agent-driven pin/update/invalidate.
    - **L1 (Index)**: One-hop high-scent pointers into L2 — deterministic session metadata (`host`, `agent`, `project`, `cwd`, `branch`, timestamps, turn/event counts) + FTS5 full-text indexes + asynchronous episode/session summaries with exact `(session_id, from_seq, to_seq)` ranges.
@@ -32,6 +32,8 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
   - Resumable, idempotent backfill of existing local transcripts into the central server (via batch API). OpenCode's legacy and v2 SQLite tables are imported independently, including databases that contain both schemas. If a later source fails, already-spooled records are still flushed before reporting the failure.
 - `bm consolidate [--session ID] [--limit N]`
   - Manually trigger L1 episode summarization & L0 hot-cache consolidation.
+- `bm coverage` / `bm usage [--days N]` / `bm resume <project>` / `bm redact [--db PATH] [--apply]`
+  - Fleet coverage, reported token usage, project memory recall, and secret redaction. `bm redact` reports secret-shaped rows unless `--apply` is passed; ingest redaction covers every new event.
 - `bm status` / `bm query <sql>` / `bm search <query>` / `bm l0 [--project NAME]`
   - Operator CLI for inspecting fleet memory, running queries, and verifying health.
 

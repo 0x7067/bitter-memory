@@ -228,6 +228,8 @@ impl Db {
                         .context("sequence exhausted")?,
                 );
                 ensure!(seq > delta.last_seq, "sequence must advance");
+                let content = crate::redact::redact(&e.content).into_owned();
+                let metadata = crate::redact::redact(&e.metadata.to_string()).into_owned();
                 insert_event.execute(params![
                     e.session_id,
                     seq,
@@ -236,9 +238,11 @@ impl Db {
                     e.event_type,
                     e.role,
                     e.tool_name,
-                    e.content,
-                    e.metadata.to_string()
+                    content,
+                    metadata
                 ])?;
+                // Usage extraction reads the pre-redaction structured value;
+                // redaction never changes numeric fields or keys.
                 crate::usage::record(&tx, tx.last_insert_rowid(), &e.session_id, ts, &e.metadata)?;
                 delta.last_seq = seq;
                 delta.events += 1;
@@ -276,6 +280,11 @@ impl Db {
                 if delta.is_none() && replayed.contains(&s.session_id) {
                     continue;
                 }
+                let title = crate::redact::redact(&s.title).into_owned();
+                let metadata = s
+                    .metadata
+                    .as_ref()
+                    .map(|v| crate::redact::redact(&v.to_string()).into_owned());
                 upsert.execute(params![
                     s.session_id,
                     s.host,
@@ -283,11 +292,11 @@ impl Db {
                     s.project,
                     s.cwd,
                     s.branch,
-                    s.title,
+                    title,
                     event_time_ms(s.started_at.unwrap_or(ts_now)),
                     ts_now,
                     s.tags.map(|v| json!(v).to_string()),
-                    s.metadata.map(|v| v.to_string()),
+                    metadata,
                     delta.map(|d| d.max_ts)
                 ])?;
             }

@@ -7,6 +7,7 @@ mod db;
 mod hooks;
 mod mcp;
 mod models;
+mod redact;
 mod server;
 mod usage;
 use anyhow::{Context, Result};
@@ -53,6 +54,13 @@ enum Cmd {
         from: String,
         #[arg(long)]
         to: String,
+    },
+    /// Redact secret-shaped values in stored payloads; reports unless --apply.
+    Redact {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
     },
     /// Retrieve recent project evidence, optionally excluding the current session.
     Resume {
@@ -198,6 +206,10 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::AliasHost { db, from, to } => {
             anyhow::ensure!(db.is_file(), "expected existing database");
             json!({"sessions_updated":db::Db::open(&db)?.rename_host(&from,&to)?})
+        }
+        Cmd::Redact { db, apply } => {
+            let path = db.unwrap_or_else(|| cfg.db_path.clone());
+            redact::existing(&db::Db::open(&path)?, apply)?
         }
         Cmd::Mcp => return mcp::run(&client).await,
         Cmd::Hook { agent, event } => {

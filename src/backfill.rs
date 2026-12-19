@@ -67,14 +67,38 @@ pub fn parse_record(s: &mut SessionUpsert, record: Value, origin: &str) -> Vec<E
         "session" => v,
         _ => &Value::Null,
     };
-    let id = field(header, &["session_id", "id"]);
-    let id = if id.is_empty() {
-        field(v, &["sessionId", "session_id"])
+    // Codex writes a unique thread id in `id`; subagent rollouts keep the
+    // parent thread in `session_id` and link back with `parent_thread_id`.
+    // Prefer the rollout's own id so subagent traces stay separate sessions.
+    let id = if ty == "session_meta" {
+        let id = field(header, &["id", "session_id"]);
+        if id.is_empty() {
+            field(v, &["sessionId", "session_id"])
+        } else {
+            id
+        }
     } else {
-        id
+        let id = field(header, &["session_id", "id"]);
+        if id.is_empty() {
+            field(v, &["sessionId", "session_id"])
+        } else {
+            id
+        }
     };
     if !id.is_empty() {
         s.session_id = id.into()
+    }
+    if ty == "session_meta" {
+        if let Some(parent) = header
+            .get("parent_thread_id")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+        {
+            s.metadata = Some(json!({
+                "parent_session_id": parent,
+                "thread_source": header.get("thread_source").cloned().unwrap_or(Value::Null),
+            }));
+        }
     }
     let cwd = [
         field(header, &["cwd"]),
@@ -846,6 +870,39 @@ mod tests {
         let events = parse_record(&mut session, fallback.clone(), "next");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].metadata, fallback);
+    }
+    #[test]
+    fn codex_subagent_rollout_keeps_its_own_session_and_parent_link() {
+        let mut parent = SessionUpsert {
+            session_id: "parent".into(),
+            agent: "codex".into(),
+            ..Default::default()
+        };
+        parse_record(
+            &mut parent,
+            json!({"type":"session_meta","payload":{"id":"parent","session_id":"parent","cwd":"/work/app","thread_source":"user"}}),
+            "line",
+        );
+        assert_eq!(parent.session_id, "parent");
+        let mut child = SessionUpsert {
+            session_id: "placeholder".into(),
+            agent: "codex".into(),
+            ..Default::default()
+        };
+        parse_record(
+            &mut child,
+            json!({"type":"session_meta","payload":{"id":"child-thread","session_id":"parent","parent_thread_id":"parent","thread_source":"subagent","cwd":"/work/app"}}),
+            "line",
+        );
+        assert_eq!(child.session_id, "child-thread");
+        assert_eq!(
+            child.metadata.as_ref().unwrap()["parent_session_id"],
+            "parent"
+        );
+        assert_eq!(
+            child.metadata.as_ref().unwrap()["thread_source"],
+            "subagent"
+        );
     }
     #[test]
     fn codex_event_messages_keep_the_original_speaker_and_text() {
