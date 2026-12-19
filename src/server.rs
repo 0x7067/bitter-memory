@@ -3,7 +3,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::StatusCode,
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -23,6 +23,9 @@ fn err(e: anyhow::Error) -> (StatusCode, Json<Value>) {
         StatusCode::BAD_REQUEST,
         Json(json!({"error":e.to_string()})),
     )
+}
+async fn ui() -> Html<&'static str> {
+    Html(include_str!("../ui/index.html"))
 }
 async fn work(s: App, f: impl FnOnce(Db) -> anyhow::Result<Value> + Send + 'static) -> Api {
     tokio::task::spawn_blocking(move || f(s.db))
@@ -149,6 +152,9 @@ pub async fn serve(c: Config, bind: std::net::SocketAddr) -> anyhow::Result<()> 
         )
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
+        .route("/", get(ui))
+        .route("/ui", get(ui))
+        .route("/ui/", get(ui))
         .route("/health", get(|| async { Json(json!({"ok":true})) }))
         .with_state(app);
     tracing::info!(addr=%listener.local_addr()?,"serving bitter-memory");

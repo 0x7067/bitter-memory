@@ -1,0 +1,542 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bitter Memory · Agent Lake</title>
+<style>
+:root {
+  --bg: #0b0f14;
+  --panel: #111821;
+  --panel2: #16212d;
+  --line: #223142;
+  --text: #e6edf3;
+  --muted: #8b9bb0;
+  --faint: #5d6c7e;
+  --accent: #59a6ff;
+  --green: #56d68a;
+  --amber: #f2c14e;
+  --red: #ff7b72;
+  --purple: #c297ff;
+  --bluebg: #14283f;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body { background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+header.top { position: sticky; top: 0; z-index: 20; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; padding: 12px 20px; background: rgba(11,15,20,.94); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 15px; letter-spacing: .2px; }
+.brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px rgba(86,214,138,.6); }
+nav { display: flex; gap: 4px; }
+nav a { padding: 6px 11px; border-radius: 8px; color: var(--muted); font-weight: 500; }
+nav a:hover { background: var(--panel); color: var(--text); text-decoration: none; }
+nav a.active { background: var(--panel2); color: var(--text); }
+.spacer { flex: 1; }
+.header-meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.iconbtn { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px; color: var(--muted); }
+.iconbtn:hover { color: var(--text); border-color: var(--muted); }
+main { max-width: 1280px; margin: 0 auto; padding: 22px 20px 60px; }
+h1 { font-size: 19px; margin: 0 0 4px; }
+h2 { font-size: 14px; margin: 22px 0 10px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .07em; }
+.sub { color: var(--muted); font-size: 13px; margin: 0 0 18px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 15px; }
+.card .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+.card .value { font-size: 24px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.card .hint { color: var(--faint); font-size: 11px; margin-top: 2px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; margin-bottom: 18px; }
+.panel-head { display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
+.panel-body { padding: 12px 14px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(34,49,66,.55); vertical-align: top; }
+th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; font-weight: 600; }
+tr:last-child td { border-bottom: 0; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.badge { display: inline-block; padding: 2px 7px; border-radius: 20px; font-size: 11px; font-weight: 600; border: 1px solid var(--line); background: var(--panel2); color: var(--muted); white-space: nowrap; }
+.badge.agent-claude { color: #ffb38a; border-color: rgba(255,179,138,.3); }
+.badge.agent-codex { color: #9cd3ff; border-color: rgba(156,211,255,.3); }
+.badge.agent-pi { color: #b6e383; border-color: rgba(182,227,131,.3); }
+.badge.agent-opencode { color: #c297ff; border-color: rgba(194,151,255,.3); }
+.badge.agent-antigravity { color: #f2c14e; border-color: rgba(242,193,78,.3); }
+.badge.agent-grok { color: #8be9e0; border-color: rgba(139,233,224,.3); }
+.badge.agent-jcode { color: #ff9ccf; border-color: rgba(255,156,207,.3); }
+.badge.agent-cursor { color: #d0d0d0; }
+.badge.agent-devin { color: #ffadad; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+.toolbar input[type=text], .toolbar select, .loginbox input { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; outline: none; min-width: 0; }
+.toolbar input:focus, .toolbar select:focus, .loginbox input:focus { border-color: var(--accent); }
+.toolbar input[type=text] { flex: 1 1 180px; }
+.btn { background: var(--bluebg); border: 1px solid #2c5d91; color: #cfe7ff; border-radius: 8px; padding: 7px 12px; font-weight: 500; }
+.btn:hover { filter: brightness(1.15); }
+.btn.secondary { background: var(--panel); border-color: var(--line); color: var(--muted); }
+.btn.small { padding: 3px 8px; font-size: 12px; }
+.session-row { display: block; padding: 11px 14px; border-bottom: 1px solid rgba(34,49,66,.55); color: inherit; }
+.session-row:last-child { border-bottom: 0; }
+.session-row:hover { background: rgba(255,255,255,.025); text-decoration: none; }
+.session-row .title { font-weight: 600; margin: 4px 0 3px; color: var(--text); overflow-wrap: anywhere; }
+.session-row .meta { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; color: var(--muted); font-size: 12px; }
+.session-row .excerpt { color: var(--muted); font-size: 12px; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.mono { font-family: var(--mono); font-size: 12px; }
+.muted { color: var(--muted); }
+.faint { color: var(--faint); }
+.empty { padding: 28px 16px; text-align: center; color: var(--muted); }
+.pager { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-top: 1px solid var(--line); }
+.session-head { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 15px 16px; margin-bottom: 16px; }
+.session-head h1 { margin-bottom: 6px; word-break: break-word; }
+.kv { display: flex; flex-wrap: wrap; gap: 7px 14px; color: var(--muted); font-size: 12px; }
+.kv b { color: var(--text); font-weight: 500; }
+.summary { margin-top: 10px; padding: 10px 12px; background: var(--panel2); border-radius: 8px; color: var(--muted); font-size: 13px; white-space: pre-wrap; }
+.timeline { position: relative; }
+.ev { position: relative; margin-left: 18px; padding: 0 0 14px 18px; border-left: 2px solid var(--line); }
+.ev:before { content: ""; position: absolute; left: -6px; top: 10px; width: 10px; height: 10px; border-radius: 50%; background: var(--faint); border: 2px solid var(--bg); }
+.ev.user_message:before { background: var(--accent); }
+.ev.assistant_message:before { background: var(--green); }
+.ev.tool_call:before { background: var(--purple); }
+.ev.tool_result:before { background: var(--muted); }
+.ev.outcome:before { background: var(--amber); }
+.ev.error:before { background: var(--red); }
+.ev:last-child { padding-bottom: 0; border-left-color: transparent; }
+.ev-card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.ev-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 9px; padding: 7px 10px; font-size: 11px; color: var(--muted); border-bottom: 1px solid rgba(34,49,66,.55); }
+.ev-head .seq { font-family: var(--mono); color: var(--faint); }
+.ev-head .type { font-weight: 700; text-transform: uppercase; letter-spacing: .04em; font-size: 10px; color: var(--muted); }
+.ev-head .when { margin-left: auto; font-family: var(--mono); color: var(--faint); }
+.ev-body { padding: 9px 11px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; max-height: 460px; overflow: auto; }
+.ev-body.closed { max-height: 145px; overflow: hidden; mask-image: linear-gradient(#000 60%, transparent); }
+.ev-body pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--mono); }
+.ev-tools { padding: 0 10px 7px; display: flex; gap: 8px; }
+.ev-tools button { background: transparent; border: 0; padding: 0; color: var(--accent); font-size: 12px; }
+.search-hit { padding: 12px 14px; border-bottom: 1px solid rgba(34,49,66,.55); display: block; color: inherit; }
+.search-hit:last-child { border-bottom: 0; }
+.search-hit:hover { background: rgba(255,255,255,.025); text-decoration: none; }
+.search-hit .snippet { margin-top: 5px; color: var(--text); font-size: 13px; overflow-wrap: anywhere; }
+.search-hit mark { background: rgba(242,193,78,.25); color: #ffe9a8; padding: 0 2px; border-radius: 3px; }
+.usage-bar { height: 5px; border-radius: 3px; background: var(--panel2); overflow: hidden; margin-top: 4px; }
+.usage-bar > i { display: block; height: 100%; background: var(--accent); }
+.login { max-width: 420px; margin: 70px auto; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 24px; }
+.login h1 { margin-bottom: 8px; }
+.login p { color: var(--muted); font-size: 13px; }
+.loginbox { display: flex; gap: 8px; margin-top: 14px; }
+.loginbox input { flex: 1; }
+.error { color: var(--red); font-size: 13px; margin-top: 10px; white-space: pre-wrap; }
+.loading { color: var(--muted); padding: 25px; text-align: center; }
+.hidden { display: none !important; }
+@media (max-width: 720px) {
+  header.top { padding: 10px 12px; }
+  main { padding: 16px 12px 50px; }
+  .header-meta { display: none; }
+  .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .panel { overflow-x: auto; }
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="dot"></span> Bitter Memory <span class="muted" style="font-weight:400">/ Agent Lake</span></div>
+  <nav id="nav"></nav>
+  <div class="spacer"></div>
+  <span class="header-meta" id="headerMeta"></span>
+  <button class="iconbtn" id="refreshBtn" title="Refresh">↻</button>
+  <button class="iconbtn" id="logoutBtn" title="Change token">token</button>
+</header>
+<main id="main"><div class="loading">Loading…</div></main>
+
+<script>
+(function () {
+  "use strict";
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const main = $("#main");
+  const state = { token: "", view: "overview", meta: null };
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function fmtNum(n) {
+    if (n == null || n === "") return "–";
+    n = Number(n);
+    if (!isFinite(n)) return String(n);
+    if (Math.abs(n) >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(1) + "k";
+    return n.toLocaleString();
+  }
+  function fmtExact(n) { return n == null || n === "" ? "–" : Number(n).toLocaleString(); }
+  function fmtUsd(n) { return n == null || n === "" ? "–" : "$" + Number(n).toFixed(2); }
+  function parseTs(ms) {
+    if (ms == null) return null;
+    if (ms < 1e11) ms = ms * 1000;
+    const d = new Date(Number(ms));
+    return isNaN(d) ? null : d;
+  }
+  function fmtTime(ms) {
+    const d = parseTs(ms);
+    if (!d) return "–";
+    const now = Date.now();
+    const diff = now - d.getTime();
+    const full = d.toLocaleString(undefined, { year: "numeric", month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    if (diff >= 0 && diff < 86400000) return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" }) + " · " + d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    return full;
+  }
+  function fmtRel(ms) {
+    const d = parseTs(ms);
+    if (!d) return "–";
+    let s = Math.round((Date.now() - d.getTime()) / 1000);
+    if (s < 0) s = 0;
+    if (s < 60) return s + "s ago";
+    if (s < 3600) return Math.round(s / 60) + "m ago";
+    if (s < 86400) return Math.round(s / 3600) + "h ago";
+    if (s < 86400 * 30) return Math.round(s / 86400) + "d ago";
+    return d.toLocaleDateString();
+  }
+  function rowsAsObjects(res) {
+    const cols = res.columns || [];
+    return (res.rows || []).map(r => { const o = {}; cols.forEach((c, i) => o[c] = r[i]); return o; });
+  }
+  function agentBadge(a) { return '<span class="badge agent-' + esc(a) + '">' + esc(a || "?") + "</span>"; }
+  function sqlStr(s) { return "'" + String(s).replace(/'/g, "''") + "'"; }
+
+  async function api(path, options = {}) {
+    const headers = Object.assign({ Authorization: "Bearer " + state.token }, options.headers || {});
+    if (options.body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await fetch("/v1" + path, { method: options.method || (options.body !== undefined ? "POST" : "GET"), headers, body: options.body !== undefined ? JSON.stringify(options.body) : undefined });
+    if (res.status === 401) { logout("Token was rejected."); throw new Error("Unauthorized"); }
+    if (!res.ok) {
+      let msg = "HTTP " + res.status;
+      try { const j = await res.json(); if (j.error) msg = j.error; } catch (_) {}
+      throw new Error(msg);
+    }
+    return res.json();
+  }
+  const tool = (name, args) => api("/tools/" + name, { body: args || {} });
+
+  function saveToken(t) { state.token = t; try { localStorage.setItem("bm_token", t); } catch (_) {} }
+  function logout(msg) {
+    state.token = "";
+    try { localStorage.removeItem("bm_token"); } catch (_) {}
+    renderLogin(msg || "");
+  }
+  function setHash(h) { if (location.hash !== "#" + h) location.hash = h; }
+
+  function boot() {
+    const u = new URL(location.href);
+    let t = u.searchParams.get("token") || "";
+    if (t) {
+      saveToken(t);
+      u.searchParams.delete("token");
+      history.replaceState(null, "", u.pathname + (u.searchParams.toString() ? "?" + u.searchParams.toString() : "") + u.hash);
+    } else {
+      try { state.token = localStorage.getItem("bm_token") || ""; } catch (_) {}
+    }
+    if (!state.token) { renderLogin(""); return; }
+    route();
+  }
+
+  function renderLogin(message) {
+    $("#nav").innerHTML = "";
+    $("#headerMeta").textContent = "";
+    main.innerHTML = '<div class="login"><h1>Bitter Memory</h1><p>Fleet-wide coding-agent trace lake. Enter your <code>bm</code> bearer token to open the dashboard.</p><form class="loginbox" id="loginForm"><input type="password" id="tokenInput" placeholder="API token" autocomplete="off" autofocus><button class="btn" type="submit">Open lake</button></form><div class="error" id="loginError">' + esc(message || "") + "</div></div>";
+    $("#loginForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const v = $("#tokenInput").value.trim();
+      if (!v) return;
+      saveToken(v);
+      route();
+    });
+  }
+
+  function parseHash() {
+    let raw = location.hash.replace(/^#\/?/, "");
+    const qi = raw.indexOf("?");
+    let query = {};
+    if (qi >= 0) {
+      const sp = new URLSearchParams(raw.slice(qi + 1));
+      for (const [k, v] of sp.entries()) query[k] = v;
+      raw = raw.slice(0, qi);
+    }
+    const parts = raw.split("/").filter(Boolean).map(decodeURIComponent);
+    return { path: parts[0] || "overview", args: parts.slice(1), query };
+  }
+  function route() {
+    if (!state.token) { renderLogin(); return; }
+    const r = parseHash();
+    state.view = r.path;
+    renderNav(r.path);
+    window.scrollTo(0, 0);
+    if (r.path === "sessions") return renderSessions(r.query);
+    if (r.path === "session") return renderSession(r.args.join("/"), r.query);
+    if (r.path === "search") return renderSearch(r.query);
+    return renderOverview();
+  }
+  function renderNav(active) {
+    const items = [["overview", "Overview"], ["sessions", "Sessions"], ["search", "Search"]];
+    $("#nav").innerHTML = items.map(([k, label]) => '<a href="#/' + k + '" class="' + (active === k ? "active" : "") + '">' + label + "</a>").join("");
+  }
+  function setErr(err) {
+    main.innerHTML = '<div class="panel"><div class="panel-body"><div class="error">' + esc(err && err.message ? err.message : err) + '</div><p><button class="btn secondary" id="retry">Retry</button></p></div></div>';
+    const b = $("#retry"); if (b) b.addEventListener("click", route);
+  }
+  function loading(text) { main.innerHTML = '<div class="loading">' + esc(text || "Loading…") + "</div>"; }
+
+  async function renderOverview() {
+    loading();
+    try {
+      const [stats, covRes, usageRes, recentRes] = await Promise.all([
+        api("/stats"),
+        tool("sessions_query", { sql: "SELECT host,agent,count(*) sessions,sum(event_count>0) populated,sum(turn_count>0) with_user_turns,sum(event_count) events,max(last_event_at) FILTER (WHERE event_count>0) latest_ms FROM sessions GROUP BY host,agent ORDER BY events DESC", limit: 1000 }),
+        tool("sessions_query", { sql: "SELECT s.host,s.agent,count(*) reports,sum(u.input_tokens) input_tokens,sum(u.output_tokens) output_tokens,sum(u.cache_read_tokens) cache_read_tokens,sum(u.cache_write_tokens) cache_write_tokens,count(u.cost_usd) priced,sum(u.cost_usd) usd FROM event_usage u JOIN sessions s USING(session_id) WHERE u.ts_ms>=" + (Date.now() - 7 * 86400000) + " GROUP BY s.host,s.agent ORDER BY reports DESC", limit: 1000 }),
+        tool("sessions_query", { sql: "SELECT session_id,host,agent,project,title,branch,started_at,last_event_at,event_count,turn_count FROM sessions WHERE event_count>0 ORDER BY last_event_at DESC LIMIT 12", limit: 50 })
+      ]);
+      state.meta = stats;
+      $("#headerMeta").textContent = fmtExact(stats.events) + " events · " + fmtExact(stats.sessions) + " sessions";
+      const cov = rowsAsObjects(covRes);
+      const usage = rowsAsObjects(usageRes);
+      const recent = rowsAsObjects(recentRes);
+      const hosts = new Set(cov.map(r => r.host)), agents = new Set(cov.map(r => r.agent));
+      const totalSessions = cov.reduce((s, r) => s + Number(r.populated || 0), 0);
+      const totalEvents = cov.reduce((s, r) => s + Number(r.events || 0), 0);
+      const totalReports = usage.reduce((s, r) => s + Number(r.reports || 0), 0);
+      const totalUsd = usage.reduce((s, r) => s + Number(r.usd || 0), 0);
+      const maxEvents = Math.max(1, ...cov.map(r => Number(r.events || 0)));
+      const maxUsage = Math.max(1, ...usage.map(r => Number(r.reports || 0)));
+
+      main.innerHTML = '<h1>Agent Lake</h1><p class="sub">Every coding-agent session captured across the fleet — trajectories, tool calls, outcomes and reported usage.</p>' +
+        '<div class="cards">' +
+          card("Hosts", hosts.size, "machines reporting") +
+          card("Agents", agents.size, [...agents].sort().join(", ")) +
+          card("Sessions", fmtExact(totalSessions), fmtExact(stats.sessions) + " total rows") +
+          card("Events", fmtNum(totalEvents), fmtExact(stats.events) + " stored") +
+          card("Usage · 7d", fmtNum(totalReports), "reported token events") +
+          card("Reported spend · 7d", fmtUsd(totalUsd), "provider-reported USD") +
+        "</div>" +
+        '<h2>Coverage by host & agent</h2>' +
+        '<div class="panel"><div class="panel-body" style="padding:0"><table><thead><tr><th>Host</th><th>Agent</th><th class="num">Sessions</th><th class="num">Events</th><th>Share</th><th>Latest</th></tr></thead><tbody>' +
+          cov.map(r => '<tr><td><span class="mono">' + esc(r.host) + '</span></td><td>' + agentBadge(r.agent) + '</td><td class="num">' + fmtExact(r.populated) + ' <span class="faint">/ ' + fmtExact(r.sessions) + '</span></td><td class="num">' + fmtExact(r.events) + '</td><td style="min-width:110px"><div class="usage-bar"><i style="width:' + Math.max(2, Math.round(100 * Number(r.events || 0) / maxEvents)) + '%"></i></div></td><td title="' + esc(fmtTime(r.latest_ms)) + '">' + esc(fmtRel(r.latest_ms)) + '</td></tr>').join("") +
+        "</tbody></table></div></div>" +
+        '<h2>Reported usage · last 7 days</h2>' +
+        '<div class="panel"><div class="panel-body" style="padding:0"><table><thead><tr><th>Host</th><th>Agent</th><th class="num">Reports</th><th class="num">Input</th><th class="num">Output</th><th class="num">Cache read</th><th class="num">Priced</th><th class="num">USD</th></tr></thead><tbody>' +
+          (usage.length ? usage.map(r => '<tr><td><span class="mono">' + esc(r.host) + '</span></td><td>' + agentBadge(r.agent) + '</td><td class="num">' + fmtExact(r.reports) + '</td><td class="num">' + fmtExact(r.input_tokens) + '</td><td class="num">' + fmtExact(r.output_tokens) + '</td><td class="num">' + fmtExact(r.cache_read_tokens) + '</td><td class="num">' + fmtExact(r.priced) + '</td><td class="num">' + fmtUsd(r.usd) + '</td></tr>').join("") : '<tr><td colspan="8" class="empty">No reported usage yet.</td></tr>') +
+        "</tbody></table></div></div>" +
+        '<h2>Recent sessions</h2><div class="panel">' + (recent.length ? recent.map(sessionRow).join("") : '<div class="empty">No sessions yet.</div>') + "</div>";
+    } catch (e) { setErr(e); }
+  }
+  function card(label, value, hint) {
+    return '<div class="card"><div class="label">' + esc(label) + '</div><div class="value">' + esc(value) + '</div><div class="hint">' + esc(hint || "") + "</div></div>";
+  }
+  function sessionRow(s) {
+    const title = s.title || s.project || s.session_id;
+    const summary = s.summary ? String(s.summary).replace(/\s+/g, " ").slice(0, 220) : "";
+    return '<a class="session-row" href="#/session/' + encodeURIComponent(s.session_id) + '">' +
+      '<div class="meta">' + agentBadge(s.agent) + '<span class="mono">' + esc(s.host) + '</span>' +
+      (s.project ? '<span>· ' + esc(s.project) + "</span>" : "") +
+      (s.branch ? '<span>· <span class="mono">' + esc(s.branch) + "</span></span>" : "") +
+      '<span class="spacer"></span><span title="' + esc(fmtTime(s.last_event_at)) + '">' + esc(fmtRel(s.last_event_at)) + "</span></div>" +
+      '<div class="title">' + esc(title) + "</div>" +
+      '<div class="meta"><span>' + fmtExact(s.turn_count) + ' turns</span><span>' + fmtExact(s.event_count) + ' events</span><span>started ' + esc(fmtTime(s.started_at)) + '</span></div>' +
+      (summary ? '<div class="excerpt">' + esc(summary) + "</div>" : "") +
+      "</a>";
+  }
+
+  async function renderSessions(q) {
+    loading();
+    try {
+      const [covRes] = await Promise.all([
+        tool("sessions_query", { sql: "SELECT DISTINCT agent,host FROM sessions ORDER BY agent,host", limit: 1000 })
+      ]);
+      const cov = rowsAsObjects(covRes);
+      const agents = [...new Set(cov.map(r => r.agent))].sort();
+      const hosts = [...new Set(cov.map(r => r.host))].sort();
+      const offset = Math.max(0, Number(q.offset || 0));
+      const limit = 50;
+      let where = "event_count>0";
+      if (q.agent) where += " AND agent=" + sqlStr(q.agent);
+      if (q.host) where += " AND host=" + sqlStr(q.host);
+      if (q.project) where += " AND project LIKE " + sqlStr("%" + q.project + "%");
+      if (q.since === "1d") where += " AND last_event_at>=" + (Date.now() - 86400000);
+      if (q.since === "7d") where += " AND last_event_at>=" + (Date.now() - 7 * 86400000);
+      const [res, countRes] = await Promise.all([
+        tool("sessions_query", { sql: "SELECT session_id,host,agent,project,title,branch,started_at,last_event_at,event_count,turn_count,substr(summary,1,600) summary FROM sessions WHERE " + where + " ORDER BY last_event_at DESC, session_id LIMIT " + limit + " OFFSET " + offset, limit: 100 }),
+        tool("sessions_query", { sql: "SELECT count(*) n FROM sessions WHERE " + where, limit: 1 })
+      ]);
+      const rows = rowsAsObjects(res);
+      const total = Number((rowsAsObjects(countRes)[0] || {}).n || 0);
+      main.innerHTML = '<h1>Sessions</h1><p class="sub">Browse populated sessions across every machine and harness.</p>' +
+        '<form class="toolbar" id="filterForm">' +
+          '<select id="fAgent"><option value="">All agents</option>' + agents.map(a => '<option value="' + esc(a) + '"' + (a === q.agent ? " selected" : "") + '>' + esc(a) + "</option>").join("") + "</select>" +
+          '<select id="fHost"><option value="">All hosts</option>' + hosts.map(a => '<option value="' + esc(a) + '"' + (a === q.host ? " selected" : "") + '>' + esc(a) + "</option>").join("") + "</select>" +
+          '<select id="fSince"><option value="">Any time</option><option value="1d"' + (q.since === "1d" ? " selected" : "") + '>Last 24h</option><option value="7d"' + (q.since === "7d" ? " selected" : "") + '>Last 7 days</option></select>' +
+          '<input type="text" id="fProject" placeholder="Project contains…" value="' + esc(q.project || "") + '">' +
+          '<button class="btn" type="submit">Filter</button>' +
+          '<span class="muted" style="margin-left:auto">' + fmtExact(total) + ' sessions</span>' +
+        "</form>" +
+        '<div class="panel">' + (rows.length ? rows.map(sessionRow).join("") : '<div class="empty">No sessions match these filters.</div>') +
+          (total > limit || offset > 0 ? '<div class="pager"><button class="btn secondary" id="prevPage"' + (offset <= 0 ? " disabled" : "") + '>← Newer</button><span class="muted">' + (offset + 1) + "–" + Math.min(offset + limit, total) + " of " + fmtExact(total) + '</span><button class="btn secondary" id="nextPage"' + (offset + limit >= total ? " disabled" : "") + '>Older →</button></div>' : "") +
+        "</div>";
+      $("#filterForm").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const p = new URLSearchParams();
+        const a = $("#fAgent").value, h = $("#fHost").value, pr = $("#fProject").value.trim(), si = $("#fSince").value;
+        if (a) p.set("agent", a); if (h) p.set("host", h); if (pr) p.set("project", pr); if (si) p.set("since", si);
+        setHash("/sessions" + (p.toString() ? "?" + p.toString() : ""));
+      });
+      const nav = (delta) => {
+        const p = new URLSearchParams();
+        if (q.agent) p.set("agent", q.agent); if (q.host) p.set("host", q.host); if (q.project) p.set("project", q.project); if (q.since) p.set("since", q.since);
+        if (offset + delta > 0) p.set("offset", offset + delta);
+        setHash("/sessions" + (p.toString() ? "?" + p.toString() : ""));
+      };
+      if ($("#prevPage")) $("#prevPage").addEventListener("click", () => nav(-limit));
+      if ($("#nextPage")) $("#nextPage").addEventListener("click", () => nav(limit));
+    } catch (e) { setErr(e); }
+  }
+
+  async function renderSearch(q) {
+    const query = q.q || "";
+    main.innerHTML = '<h1>Search</h1><p class="sub">Full-text search across every captured event, episode summary and session.</p>' +
+      '<form class="toolbar" id="searchForm">' +
+        '<input type="text" id="searchInput" placeholder="Search traces… (e.g. database migration, GTA VI, error)" value="' + esc(query) + '" autofocus>' +
+        '<select id="searchLayer"><option value="events"' + ((q.layer || "events") === "events" ? " selected" : "") + '>Events</option><option value="episodes"' + (q.layer === "episodes" ? " selected" : "") + '>Episodes</option><option value="sessions"' + (q.layer === "sessions" ? " selected" : "") + '>Sessions</option></select>' +
+        '<button class="btn" type="submit">Search</button>' +
+      "</form><div id=\"results\"></div>";
+    $("#searchForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const val = $("#searchInput").value.trim();
+      if (!val) return;
+      const p = new URLSearchParams(); p.set("q", val); p.set("layer", $("#searchLayer").value);
+      setHash("/search?" + p.toString());
+    });
+    if (!query) { $("#results").innerHTML = '<div class="panel"><div class="empty">Type a query to search the lake.</div></div>'; return; }
+    loading("Searching…");
+    try {
+      const res = await tool("sessions_search", { query, layer: q.layer || "events", limit: 40 });
+      const hits = Array.isArray(res) ? res : [];
+      $("#results").innerHTML = '<div class="panel">' +
+        (hits.length ? hits.map(h => {
+          const snippet = esc(h.snippet || "").replace(/\[/g, '<mark>').replace(/\]/g, "</mark>");
+          const seq = h.seq != null ? "?seq=" + encodeURIComponent(h.seq) : "";
+          return '<a class="search-hit" href="#/session/' + encodeURIComponent(h.session_id) + seq + '">' +
+            '<div class="meta">' + agentBadge(h.agent) + '<span class="mono">' + esc(h.host || "") + '</span><span>· ' + esc(h.project || "") + '</span>' +
+            (h.event_type ? '<span class="badge">' + esc(h.event_type) + '</span>' : "") +
+            (h.seq != null ? '<span class="seq">#' + esc(h.seq) + '</span>' : "") +
+            '<span class="spacer"></span><span class="faint">' + esc(fmtRel(h.ts_ms || h.last_event_at || h.started_at)) + "</span></div>" +
+            '<div class="snippet">' + snippet + "</div></a>";
+        }).join("") : '<div class="empty">No hits for “' + esc(query) + '”.</div>') + "</div>";
+    } catch (e) { $("#results").innerHTML = '<div class="panel"><div class="error" style="padding:14px">' + esc(e.message) + "</div></div>"; }
+  }
+
+  function pretty(text) {
+    if (typeof text !== "string") return String(text == null ? "" : text);
+    const t = text.trim();
+    if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+      try { return JSON.stringify(JSON.parse(t), null, 2); } catch (_) {}
+    }
+    return text;
+  }
+  function eventLabel(ev) {
+    if (ev.event_type === "tool_call" || ev.event_type === "tool_result") return ev.tool_name ? ev.tool_name : "";
+    return "";
+  }
+  function renderEvent(ev, targetSeq) {
+    const body = pretty(ev.content || "");
+    const closed = body.length > 1600 ? " closed" : "";
+    const isTool = ev.event_type === "tool_call" || ev.event_type === "tool_result";
+    return '<div class="ev ' + esc(ev.event_type) + '" id="seq-' + esc(ev.seq) + '">' +
+      '<div class="ev-card">' +
+        '<div class="ev-head"><span class="seq">#' + esc(ev.seq) + '</span><span class="type">' + esc(ev.event_type.replace(/_/g, " ")) + "</span>" +
+        agentBadge(ev.role || "system") + (isTool && ev.tool_name ? '<span class="badge" style="color:var(--purple)">' + esc(ev.tool_name) + "</span>" : "") +
+        (String(ev.seq) === String(targetSeq) ? '<span class="badge" style="color:var(--amber)">hit</span>' : "") +
+        '<span class="when">' + esc(ev.ts_ms ? fmtTime(ev.ts_ms) : "") + "</span></div>" +
+        '<div class="ev-body mono' + closed + '">' + (body ? esc(body) : '<span class="faint">(empty)</span>') + "</div>" +
+        (body.length > 1600 ? '<div class="ev-tools"><button data-toggle="' + esc(ev.seq) + '">Show full content</button></div>' : "") +
+      "</div></div>";
+  }
+
+  async function renderSession(id, q) {
+    loading();
+    try {
+      const [sRes, uRes] = await Promise.all([
+        tool("sessions_query", { sql: "SELECT session_id,host,agent,project,cwd,branch,title,started_at,last_event_at,event_count,turn_count,tags_json,summary,metadata_json,summary_through_seq FROM sessions WHERE session_id=" + sqlStr(id) + " LIMIT 1", limit: 1 }),
+        tool("sessions_query", { sql: "SELECT count(*) reports,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cache_read_tokens) cache_read_tokens,sum(cache_write_tokens) cache_write_tokens,count(cost_usd) priced,sum(cost_usd) usd FROM event_usage WHERE session_id=" + sqlStr(id), limit: 1 })
+      ]);
+      const s = rowsAsObjects(sRes)[0];
+      if (!s) { main.innerHTML = '<div class="panel"><div class="empty">Session not found: ' + esc(id) + '</div></div>'; return; }
+      const usage = rowsAsObjects(uRes)[0] || {};
+      let meta = {}; try { meta = JSON.parse(s.metadata_json || "{}") || {}; } catch (_) {}
+      const targetSeq = q.seq ? Number(q.seq) : null;
+      const startSeq = targetSeq ? Math.max(1, targetSeq - 30) : 1;
+      const req = { session_id: id, from_seq: startSeq, limit: 250, max_chars: 220000 };
+      if (targetSeq) req.to_seq = targetSeq + 120;
+      const evRes = await tool("sessions_read", req);
+      let events = evRes.events || [];
+      let next = evRes.next || null;
+      const title = s.title || s.project || id;
+      main.innerHTML =
+        '<div class="session-head"><h1>' + esc(title) + '</h1>' +
+          '<div class="kv">' + agentBadge(s.agent) + '<span><b>host</b> <span class="mono">' + esc(s.host) + '</span></span>' +
+          (s.project ? '<span><b>project</b> ' + esc(s.project) + '</span>' : "") +
+          (s.branch ? '<span><b>branch</b> <span class="mono">' + esc(s.branch) + '</span></span>' : "") +
+          '<span><b>turns</b> ' + fmtExact(s.turn_count) + '</span><span><b>events</b> ' + fmtExact(s.event_count) + '</span>' +
+          '<span><b>started</b> ' + esc(fmtTime(s.started_at)) + '</span><span><b>updated</b> ' + esc(fmtTime(s.last_event_at)) + '</span>' +
+          (usage.reports ? '<span><b>tokens</b> ' + fmtExact(usage.input_tokens) + ' in / ' + fmtExact(usage.output_tokens) + ' out' + (usage.priced ? ' · <b>reported</b> ' + fmtUsd(usage.usd) : "") + '</span>' : "") +
+          (meta.parent_session_id ? '<span><b>parent</b> <a href="#/session/' + encodeURIComponent(meta.parent_session_id) + '"><span class="mono">' + esc(meta.parent_session_id) + "</span></a></span>" : "") +
+          '</div>' +
+          (s.summary ? '<div class="summary">' + esc(s.summary) + "</div>" : "") +
+          '<div class="kv" style="margin-top:9px"><span class="mono faint">' + esc(s.session_id) + '</span><span class="spacer"></span><button class="btn secondary small" id="copyId">Copy ID</button></div>' +
+        '</div>' +
+        '<div class="toolbar"><button class="btn secondary" id="backSessions">← Sessions</button>' +
+          (targetSeq ? '<span class="muted">Showing window around hit #' + esc(targetSeq) + '</span><button class="btn secondary" id="fullStart">Load from start</button>' : "") +
+          '<span class="muted" id="evCount"></span></div>' +
+        '<div class="timeline" id="timeline"></div>';
+      const timeline = $("#timeline");
+      function append(evs) {
+        timeline.insertAdjacentHTML("beforeend", evs.map(ev => renderEvent(ev, targetSeq)).join(""));
+        $("#evCount").textContent = timeline.children.length + " events loaded";
+      }
+      if (!events.length) timeline.innerHTML = '<div class="panel"><div class="empty">No events recorded.</div></div>';
+      append(events);
+      const loadMore = async () => {
+        if (!next) return;
+        const res2 = await tool("sessions_read", { session_id: id, from_seq: next.from_seq, content_offset: next.content_offset, limit: 250, max_chars: 220000 });
+        const evs = res2.events || [];
+        next = res2.next || null;
+        events = events.concat(evs);
+        append(evs);
+        if (!next) { const b = $("#moreBtn"); if (b) b.remove(); }
+      };
+      if (next) {
+        timeline.insertAdjacentHTML("afterend", '<div style="text-align:center;margin-top:14px"><button class="btn" id="moreBtn">Load more events</button></div>');
+        $("#moreBtn").addEventListener("click", async () => { const b = $("#moreBtn"); b.disabled = true; b.textContent = "Loading…"; await loadMore(); b.disabled = false; b.textContent = "Load more events"; });
+      }
+      timeline.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-toggle]");
+        if (!btn) return;
+        const seq = btn.getAttribute("data-toggle");
+        const ev = events.find(x => String(x.seq) === String(seq));
+        const body = $("#seq-" + CSS.escape(String(seq)) + " .ev-body");
+        if (!body || !ev) return;
+        if (body.classList.contains("closed")) { body.classList.remove("closed"); body.style.maxHeight = "none"; btn.textContent = "Collapse"; }
+        else { body.classList.add("closed"); body.style.maxHeight = ""; btn.textContent = "Show full content"; }
+      });
+      if (targetSeq) {
+        const t = document.getElementById("seq-" + targetSeq);
+        if (t) t.scrollIntoView({ block: "center" });
+      }
+      $("#backSessions").addEventListener("click", () => setHash("/sessions"));
+      $("#copyId").addEventListener("click", async () => { try { await navigator.clipboard.writeText(id); $("#copyId").textContent = "Copied"; } catch (_) {} });
+      const fs = $("#fullStart"); if (fs) fs.addEventListener("click", () => setHash("/session/" + encodeURIComponent(id)));
+    } catch (e) { setErr(e); }
+  }
+
+  $("#refreshBtn").addEventListener("click", route);
+  $("#logoutBtn").addEventListener("click", () => logout(""));
+  window.addEventListener("hashchange", route);
+  boot();
+})();
+</script>
+</body>
+</html>
