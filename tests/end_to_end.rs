@@ -112,6 +112,19 @@ async fn remote_api_spool_recovery_and_offline_context() {
     let ui = http.get(format!("{url}/ui")).send().await.unwrap();
     assert!(ui.status().is_success());
     assert!(ui.text().await.unwrap().contains("Bitter Memory"));
+    for (asset, kind) in [("app.js", "text/javascript"), ("app.css", "text/css")] {
+        let res = http.get(format!("{url}/ui/{asset}")).send().await.unwrap();
+        assert!(res.status().is_success());
+        assert_eq!(res.headers()["content-type"], kind);
+    }
+    for path in ["fleet", "sessions", "session?id=s", "find?q=x"] {
+        let res = http
+            .get(format!("{url}/v1/ui/{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 401, "{path} must require the token");
+    }
     assert_eq!(
         http.get(format!("{url}/ui/token"))
             .send()

@@ -9,6 +9,7 @@ mod mcp;
 mod models;
 mod redact;
 mod server;
+mod ui;
 mod usage;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
