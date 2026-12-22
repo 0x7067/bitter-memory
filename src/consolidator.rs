@@ -41,14 +41,25 @@ struct Contradiction {
     seq: i64,
     reason: String,
 }
+// Claude and Codex system notes are transcript bookkeeping: attachments, token
+// counts, request records and copies of messages stored under their own type.
+// Other agents keep tool output there.
+const USEFUL: &str = "NOT (event_type='system_note' AND EXISTS(
+    SELECT 1 FROM sessions s WHERE s.session_id=events.session_id AND s.agent IN ('claude','codex')))";
+const WINDOW_EVENTS: usize = 32;
+
 struct Window {
     session: String,
     through: i64,
+    first: i64,
+    last: i64,
     project: String,
     summary: String,
     events: Vec<Value>,
     facts: Vec<Value>,
 }
+/// The next stretch to summarize. A stretch holding only bookkeeping is marked
+/// as done without spending a model call.
 fn window(db: &Db, id: &str) -> Result<Option<Window>> {
     let c = db.conn()?;
     let (through, project, summary): (i64, String, String) = c.query_row(
@@ -56,14 +67,37 @@ fn window(db: &Db, id: &str) -> Result<Option<Window>> {
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let events=objects(&c,"SELECT seq,id,ts_ms,event_type,tool_name,substr(content,1,12000) content,length(content)>12000 excerpt FROM events WHERE session_id=? AND seq>? ORDER BY seq LIMIT 32",params![id,through])?;
-    if events.is_empty() {
+    // Fix the end first, so events arriving meanwhile wait for the next window.
+    let end: i64 = c.query_row(
+        "SELECT coalesce(max(seq),0) FROM events WHERE session_id=?",
+        [id],
+        |r| r.get(0),
+    )?;
+    if end <= through {
         return Ok(None);
     }
+    let events=objects(&c,&format!("SELECT seq,id,ts_ms,event_type,tool_name,substr(content,1,12000) content,length(content)>12000 excerpt FROM events WHERE session_id=? AND seq>? AND seq<=? AND {USEFUL} ORDER BY seq LIMIT {WINDOW_EVENTS}"),params![id,through,end])?;
+    if events.is_empty() {
+        c.execute(
+            "UPDATE sessions SET summary_through_seq=? WHERE session_id=? AND summary_through_seq=?",
+            params![end, id, through],
+        )?;
+        return Ok(None);
+    }
+    let first = events[0]["seq"].as_i64().context("missing seq")?;
+    let last = if events.len() < WINDOW_EVENTS {
+        end
+    } else {
+        events[events.len() - 1]["seq"]
+            .as_i64()
+            .context("missing seq")?
+    };
     let facts=objects(&c,"SELECT id,scope,key,value,evidence_at,source FROM hot_cache WHERE scope IN ('global',?) AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND length(CAST(value AS BLOB))<=2048 ORDER BY (scope=?1 AND source='consolidator') DESC,(source='agent') DESC,evidence_at DESC,id DESC LIMIT 16",params![format!("project:{project}"),now()])?;
     Ok(Some(Window {
         session: id.into(),
         through,
+        first,
+        last,
         summary,
         project,
         events,
@@ -71,10 +105,7 @@ fn window(db: &Db, id: &str) -> Result<Option<Window>> {
     }))
 }
 fn apply(db: &Db, w: Window, d: Derived) -> Result<bool> {
-    let first = w.events[0]["seq"].as_i64().context("missing seq")?;
-    let last = w.events.last().unwrap()["seq"]
-        .as_i64()
-        .context("missing seq")?;
+    let (first, last) = (w.first, w.last);
     let e = d.episode;
     // The episode range is owned by the window (first..=last), not by the
     // model's echoed from_seq/to_seq, so only the human-authored text must be
@@ -363,12 +394,15 @@ pub async fn run_before(
             "SELECT session_id FROM sessions s
             WHERE (?1 IS NULL OR session_id=?1) AND last_event_at<=?3 AND EXISTS (
                 SELECT 1 FROM events e WHERE e.session_id=s.session_id AND seq>s.summary_through_seq
-            ) ORDER BY last_event_at DESC,session_id LIMIT ?2",
+            ) ORDER BY coalesce(json_extract(metadata_json,'$.parent_session_id'),session_id)<>session_id,
+                last_event_at DESC,session_id LIMIT ?2",
         )?;
         let ids = st
-            .query_map(params![session, limit.min(1000) as i64, idle_before], |r| {
-                r.get(0)
-            })?
+            // Bookkeeping-only sessions are free, so look past them.
+            .query_map(
+                params![session, limit.saturating_mul(16).min(1000) as i64, idle_before],
+                |r| r.get(0),
+            )?
             .collect::<rusqlite::Result<_>>()?;
         Ok(ids)
     })
@@ -388,6 +422,9 @@ pub async fn run_before(
     let mut processed = 0;
     let mut failed = 0;
     for id in ids {
+        if processed + failed >= limit {
+            break;
+        }
         let session_id = id.clone();
         match consolidate_one(&http, &url, c, db.clone(), id).await {
             Ok(true) => processed += 1,
@@ -452,6 +489,56 @@ mod tests {
         assert!(db.l0_entries("demo", 6000).unwrap().is_empty());
         assert!(apply(&db, run("later"), proposal("later")).unwrap());
         assert_eq!(db.l0_entries("demo", 6000).unwrap().len(), 1);
+    }
+
+    fn note_session(db: &Db, id: &str, agent: &str, notes: usize, messages: usize) {
+        let mut events =
+            vec![json!({"session_id":id,"event_type":"system_note","content":"n"}); notes];
+        events.extend(vec![
+            json!({"session_id":id,"event_type":"user_message","content":"hi"});
+            messages
+        ]);
+        events.push(json!({"session_id":id,"event_type":"system_note","content":"n"}));
+        db.ingest(
+            serde_json::from_value(
+                json!({"sessions":[{"session_id":id,"agent":agent}],"events":events}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn bookkeeping_is_skipped_without_a_model_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("test.db")).unwrap();
+        let through = |id: &str| -> i64 {
+            db.conn()
+                .unwrap()
+                .query_row(
+                    "SELECT summary_through_seq FROM sessions WHERE session_id=?",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        // A mixed session shows the model only real events but covers the rest.
+        note_session(&db, "mixed", "claude", 40, 2);
+        let w = window(&db, "mixed").unwrap().unwrap();
+        assert_eq!((w.events.len(), w.first, w.last), (2, 41, 43));
+        assert!(apply(&db, w, proposal("mixed")).unwrap());
+        assert_eq!(through("mixed"), 43);
+        // A full window stops at its last event so the remainder is not lost.
+        note_session(&db, "long", "codex", 1, 40);
+        let w = window(&db, "long").unwrap().unwrap();
+        assert_eq!((w.events.len(), w.first, w.last), (32, 2, 33));
+        // Nothing worth summarizing: finished, and no window to send.
+        note_session(&db, "notes", "codex", 5, 0);
+        assert!(window(&db, "notes").unwrap().is_none());
+        assert_eq!(through("notes"), 6);
+        // Antigravity stores tool output as system notes.
+        note_session(&db, "tools", "antigravity", 5, 0);
+        assert_eq!(window(&db, "tools").unwrap().unwrap().events.len(), 6);
     }
 
     #[test]

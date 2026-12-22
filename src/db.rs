@@ -40,6 +40,13 @@ fn event_time_ms(ts: i64) -> i64 {
     }
 }
 
+// BB probes each provider every minute or two from this scratch directory.
+// The probes hold no work, so they never become sessions.
+fn is_probe(cwd: &str) -> bool {
+    cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next()
+        == Some("provider-maintenance-workspace")
+}
+
 #[derive(Clone)]
 pub struct Db(pub PathBuf);
 impl Db {
@@ -159,7 +166,17 @@ impl Db {
         tx.commit()?;
         Ok(changed)
     }
-    pub fn ingest(&self, b: Batch) -> Result<Value> {
+    pub fn ingest(&self, mut b: Batch) -> Result<Value> {
+        let probes: std::collections::HashSet<String> = b
+            .sessions
+            .iter()
+            .filter(|s| is_probe(&s.cwd))
+            .map(|s| s.session_id.clone())
+            .collect();
+        if !probes.is_empty() {
+            b.sessions.retain(|s| !probes.contains(&s.session_id));
+            b.events.retain(|e| !probes.contains(&e.session_id));
+        }
         let mut c = self.conn()?;
         // The client may discard its only spool copy immediately after this commit.
         c.pragma_update(None, "synchronous", "FULL")?;
@@ -850,6 +867,33 @@ mod tests {
     }
     fn event(key: &str, ts: i64) -> Value {
         json!({"session_id":"s","event_type":"user_message","content":"Running migrations","dedupe_key":key,"ts_ms":ts})
+    }
+    #[test]
+    fn provider_probes_are_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("probe.db")).unwrap();
+        let reply = db
+            .ingest(
+                serde_json::from_value(json!({
+                    "sessions":[
+                        {"session_id":"probe","cwd":"/Users/x/.bb/provider-maintenance-workspace"},
+                        {"session_id":"windows","cwd":"C:\\bb\\provider-maintenance-workspace\\"},
+                        {"session_id":"real","cwd":"/work/provider-maintenance-workspace-docs"}],
+                    "events":[
+                        {"session_id":"probe","event_type":"user_message","content":"ping"},
+                        {"session_id":"real","event_type":"user_message","content":"hi"}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(reply["inserted"], 1);
+        let c = db.conn().unwrap();
+        let ids: String = c
+            .query_row("SELECT group_concat(session_id) FROM sessions", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(ids, "real");
     }
     #[test]
     fn historical_replay_preserves_current_metadata_and_counts() {

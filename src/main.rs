@@ -326,7 +326,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Usage {days} => {
             let stats=client.stats().await?;
             let since=now().saturating_sub(i64::from(days)*86400000);
-            let sql=format!("SELECT host,agent,count(*) reports,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cache_read_tokens) cache_read_tokens,sum(cache_write_tokens) cache_write_tokens,sum(reasoning_tokens) reasoning_tokens,count(cost_usd) priced_reports,sum(cost_usd) reported_usd FROM event_usage JOIN sessions USING(session_id) WHERE ts_ms >= {since} GROUP BY host,agent ORDER BY reported_usd DESC");
+            let sql=format!("SELECT host,agent,count(*) reports,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cache_read_tokens) cache_read_tokens,sum(cache_write_tokens) cache_write_tokens,sum(reasoning_tokens) reasoning_tokens,count(cost_usd) priced_reports,sum(cost_usd) reported_usd,sum(CASE WHEN agent='codex' THEN max(coalesce(input_tokens,0)-coalesce(cache_read_tokens,0),0) ELSE input_tokens END) uncached_input_tokens FROM event_usage JOIN sessions USING(session_id) WHERE ts_ms >= {since} AND coalesce(model,'')<>'<synthetic>' GROUP BY host,agent ORDER BY reported_usd DESC");
             let mut result=client.tool("sessions_query",json!({"sql":sql})).await?;
             result["historical_index_complete"]=json!(stats["usage_through_id"]==stats["usage_target_id"]);
             result

@@ -36,6 +36,9 @@ No transcript scan or JSON extraction is required for the totals.
 - Missing fields are NULL. The table records reported numbers, including
   provider estimates and zero costs, without applying a price list. Reports
   with no token or cost data produce no row. Unrecognized data remains in L2.
+- Codex counts cached tokens inside input_tokens; Claude does not. `bm usage`
+  adds uncached_input_tokens, which is comparable across agents. Messages with
+  the `<synthetic>` model are generated locally and are not counted.
 - Input, cache, and reasoning fields may overlap depending on provider.
   Only explicit totals populate total_tokens. Do not add every column
   together or treat the reported cost as an invoice.
