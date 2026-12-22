@@ -1194,6 +1194,7 @@ async function start() {
 addEventListener("hashchange", open);
 // On a phone, a link to the session already open changes no hash but must leave the list.
 addEventListener("click", (e) => {
+  if (e.defaultPrevented) return; // the subagent toggle sits inside the row's link
   const a = e.target.closest?.("a[href^='#/session/']");
   if (a && a.getAttribute("href") === location.hash) $("#app").dataset.view = "main";
 });
