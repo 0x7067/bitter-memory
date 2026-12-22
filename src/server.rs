@@ -100,7 +100,7 @@ pub async fn serve(c: Config, bind: std::net::SocketAddr) -> anyhow::Result<()> 
                     &s.c,
                     s.db.clone(),
                     None,
-                    8,
+                    s.c.consolidate_batch,
                     now().saturating_sub(
                         i64::try_from(s.c.consolidate_interval_secs.saturating_mul(1000))
                             .unwrap_or(i64::MAX),
