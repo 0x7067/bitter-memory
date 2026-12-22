@@ -19,7 +19,11 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
 
 - `bm serve [--bind 0.0.0.0:8420] [--db PATH] [--token TOKEN]`
   - Runs the central HTTP/JSON API server + background idle consolidator (L1 summaries + L0 cache maintenance).
-  - Serves the built-in web trace browser at `/ui` (static page; talks to the bearer-protected API). It includes an overview/coverage and usage dashboard, session filters, full-text search, and a per-session event timeline with tool calls/results and parent links. Tailnet clients (`100.64.0.0/10`) fetch the token automatically from `/ui/token`; other clients enter it in the page or pass `?token=` once, stored in browser local storage.
+  - Serves the built-in web trace browser at `/ui`, a page with no build step or external assets (`ui/index.html`, `ui/app.js`, `ui/app.css`, embedded in the binary).
+    - The home view draws every session as a bar in its host's lane, with token use by model and any source that has gone quiet.
+    - A session view pairs each call with its result, folds routine calls, and draws model, tool, subagent and waiting time on one timeline. Search results open the exact event.
+    - The browser reads view models from `GET /v1/ui/{fleet,sessions,session,find}` (`src/ui.rs`), which are read-only and need the bearer token. They exist for this page and can change with it; other clients should use the tools API.
+    - Tailnet clients (`100.64.0.0/10`) fetch the token automatically from `/ui/token`; other clients enter it in the page or pass `?token=` once, stored in browser local storage.
 - `bm mcp`
   - Runs the stdio JSON-RPC 2.0 MCP server exposing the 9 closed-loop memory tools.
 - `bm hook <agent> <event>`

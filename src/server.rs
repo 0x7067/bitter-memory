@@ -1,7 +1,10 @@
-use crate::{config::Config, db::Db, models::*};
+use crate::{config::Config, db::Db, models::*, ui};
 use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
-    http::StatusCode,
+    http::{
+        header::{CACHE_CONTROL, CONTENT_TYPE},
+        StatusCode,
+    },
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -24,8 +27,17 @@ fn err(e: anyhow::Error) -> (StatusCode, Json<Value>) {
         Json(json!({"error":e.to_string()})),
     )
 }
-async fn ui() -> Html<&'static str> {
+async fn page() -> Html<&'static str> {
     Html(include_str!("../ui/index.html"))
+}
+async fn asset(Path(name): Path<String>) -> Response {
+    let (kind, body) = match name.as_str() {
+        "app.js" => ("text/javascript", include_str!("../ui/app.js")),
+        "app.css" => ("text/css", include_str!("../ui/app.css")),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    // The page and its assets ship in one binary, so never mix versions.
+    ([(CONTENT_TYPE, kind), (CACHE_CONTROL, "no-cache")], body).into_response()
 }
 fn is_tailnet_peer(addr: SocketAddr) -> bool {
     match addr.ip() {
@@ -113,6 +125,19 @@ pub async fn serve(c: Config, bind: std::net::SocketAddr) -> anyhow::Result<()> 
             }
         });
     }
+    // The UI's week view reads index pages spread over a large file, which takes
+    // many seconds from a cold disk. Reading them now and then keeps them cached.
+    let db = app.db.clone();
+    tokio::spawn(async move {
+        loop {
+            let db = db.clone();
+            let week = move || crate::ui::fleet(&db, crate::ui::Fleet { hours: Some(168) });
+            if let Ok(Err(err)) = tokio::task::spawn_blocking(week).await {
+                tracing::warn!(%err,"reading recent activity for the UI failed")
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+    });
     let routes = Router::new()
         .route(
             "/v1/stats",
@@ -160,6 +185,30 @@ pub async fn serve(c: Config, bind: std::net::SocketAddr) -> anyhow::Result<()> 
             ),
         )
         .route(
+            "/v1/ui/sessions",
+            get(|State(s): State<App>, Query(p): Query<ui::Sessions>| {
+                work(s, move |db| ui::sessions(&db, p))
+            }),
+        )
+        .route(
+            "/v1/ui/session",
+            get(|State(s): State<App>, Query(p): Query<ui::Session>| {
+                work(s, move |db| ui::session(&db, p))
+            }),
+        )
+        .route(
+            "/v1/ui/fleet",
+            get(|State(s): State<App>, Query(p): Query<ui::Fleet>| {
+                work(s, move |db| ui::fleet(&db, p))
+            }),
+        )
+        .route(
+            "/v1/ui/find",
+            get(|State(s): State<App>, Query(p): Query<ui::Find>| {
+                work(s, move |db| ui::find(&db, p))
+            }),
+        )
+        .route(
             "/v1/consolidate",
             post(
                 |State(s): State<App>, Json(p): Json<Consolidate>| async move {
@@ -172,10 +221,11 @@ pub async fn serve(c: Config, bind: std::net::SocketAddr) -> anyhow::Result<()> 
         )
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
-        .route("/", get(ui))
-        .route("/ui", get(ui))
-        .route("/ui/", get(ui))
+        .route("/", get(page))
+        .route("/ui", get(page))
+        .route("/ui/", get(page))
         .route("/ui/token", get(ui_token))
+        .route("/ui/{asset}", get(asset))
         .route("/health", get(|| async { Json(json!({"ok":true})) }))
         .with_state(app);
     tracing::info!(addr=%listener.local_addr()?,"serving bitter-memory");
