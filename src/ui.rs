@@ -93,10 +93,13 @@ fn unwrap_prompt(text: &str) -> Option<String> {
         return Some(format!("{} {args}", tag("command-name")?).trim().to_owned());
     }
     if let Some(rest) = text.strip_prefix("The user sent a new message while you were working:") {
-        let end = ["\n\nThis is how Claude Code surfaces", "\n\nIMPORTANT:"]
-            .iter()
-            .filter_map(|m| rest.find(m))
-            .min();
+        // The footer comes last. A person can type "IMPORTANT:" too.
+        let end = [
+            "\n\nThis is how Claude Code surfaces",
+            "\n\nIMPORTANT: After completing your current task",
+        ]
+        .iter()
+        .find_map(|m| rest.rfind(m));
         return Some(rest[..end.unwrap_or(rest.len())].trim().to_owned());
     }
     if let Some(rest) = text.strip_prefix("# Files mentioned by the user:") {
@@ -774,6 +777,14 @@ pub fn sessions(db: &Db, p: Sessions) -> Result<Value> {
     };
     Ok(json!({"now":now(),"sessions":found,"next":next}))
 }
+/// Read the newest sessions once, which leaves their titles in memory.
+pub fn recent(db: &Db) -> Result<()> {
+    let newest = Sessions {
+        limit: Some(200),
+        ..Sessions::default()
+    };
+    sessions(db, newest).map(drop)
+}
 fn session_page(
     c: &Connection,
     p: &Sessions,
@@ -1007,8 +1018,8 @@ mod tests {
                 "/doctor now",
             ),
             (
-                "The user sent a new message while you were working:\nfaster\n\nplease\n\nThis is how Claude Code surfaces messages",
-                "faster\n\nplease",
+                "The user sent a new message while you were working:\nfaster\n\nIMPORTANT: keep the index\n\nThis is how Claude Code surfaces messages",
+                "faster\n\nIMPORTANT: keep the index",
             ),
             (
                 "# Files mentioned by the user:\n\n## a.png: /tmp/a.png\n\n## My request for Codex:\ncrop it",

@@ -232,7 +232,7 @@ function home() {
   $("#fProject").onclick = () => filter({ project: "" });
   $("#list").onclick = (e) => {
     const p = e.target.closest("[data-project]");
-    if (p) { e.preventDefault(); return filter({ project: p.dataset.project }); }
+    if (p) return filter({ project: p.dataset.project });
     const b = e.target.closest("[data-day]");
     if (!b) return;
     if (!list.open.delete(b.dataset.day)) list.open.add(b.dataset.day);
@@ -266,6 +266,7 @@ function drawFilters() {
 async function loadList(append = false) {
   const asked = `${list.agent}|${list.host}|${list.project}`;
   list.busy = true;
+  let loaded = false;
   try {
     const limit = append ? 100 : Math.min(200, Math.max(100, list.next || 0));
     const r = await get("sessions", { agent: list.agent, host: list.host, project: list.project, offset: append ? list.next : 0, limit });
@@ -276,11 +277,13 @@ async function loadList(append = false) {
     else list.rows = [...r.sessions, ...(list.next > limit ? rest : [])];
     if (append || !(list.next > limit)) list.next = r.next;
     drawList();
+    loaded = true;
   } catch (e) {
     if (!list.rows.length && $("#list")) $("#list").innerHTML = `<p class="empty">Sessions did not load. ${esc(e.message)}.</p>`;
   } finally {
     list.busy = false;
-    more();
+    // Only a page that loaded asks for the next one, so a failure does not loop.
+    if (loaded) more();
   }
 }
 function more() {
@@ -288,10 +291,10 @@ function more() {
 }
 function rowHtml(s) {
   const live = isLive(s);
-  return `<a class="row" href="${link(s.session_id)}"><span class="t clip" title="${esc(titleOf(s))}">${esc(titleOf(s))}</span>
-    <span class="p clip"><span data-project="${esc(s.project)}" title="Show only ${esc(s.project)}">${esc(s.project)}</span></span>
+  return `<div class="row"><a class="t clip" href="${link(s.session_id)}" title="${esc(titleOf(s))}">${esc(titleOf(s))}</a>
+    <span class="p clip">${s.project ? `<button data-project="${esc(s.project)}" data-key="p${esc(s.session_id)}" title="Show only ${esc(s.project)}">${esc(s.project)}</button>` : ""}</span>
     <span class="a clip">${esc(agentName(s.agent))} on ${esc(s.host)}</span>
-    <time title="${full.format(s.last_event_at)}">${live ? '<span class="live"></span>Working' : clock.format(s.last_event_at)}</time></a>`;
+    <time title="${full.format(s.last_event_at)}">${live ? '<span class="live"></span>Working' : clock.format(s.last_event_at)}</time></div>`;
 }
 function drawList() {
   const el = $("#list");
@@ -351,9 +354,10 @@ const IDLE = 15 * 60000;
 const NOTES = /^(Background task finished|Message from another agent|Hook message|Turn interrupted|Context summarized|Output without a saved call)$/;
 
 /* A session reads as turns: a prompt, the work it caused, and the replies. */
-function analyse(d) {
+function analyse(d, asked) {
   const live = isLive(d.session);
-  const items = d.items.filter((i) => i.kind !== "note" || NOTES.test(i.label));
+  const items = d.items.filter((i) => i.kind !== "note" || NOTES.test(i.label) || asked.has(i.seq));
+  for (const i of items) delete i.child;
   const turns = [];
   const lastTool = items.findLast((i) => i.kind === "tool");
   let end = items[0]?.ts ?? 0;
@@ -409,6 +413,7 @@ class SessionView {
     this.opened = new Set(); // work and steps the reader opened, by sequence number
     this.whole = new Map(); // full text of messages that were cut
     this.detail = new Map(); // loaded step details
+    this.asked = new Set(); // records left out by default that a link points at
     this.set(d);
     $("main").innerHTML = `<div class="session"><nav class="rail" aria-label="Prompts"></nav><article><div class="about"></div><div class="talk"></div></article></div>
       <button class="btn jump" hidden>${icon("down")}Latest</button>`;
@@ -423,7 +428,7 @@ class SessionView {
   }
   set(d) {
     this.d = d;
-    this.turns = analyse(d);
+    this.turns = analyse(d, this.asked);
     this.bySeq = new Map();
     for (const i of d.items) for (const seq of [i.seq, i.result, ...(i.rest || [])]) if (seq) this.bySeq.set(seq, i);
   }
@@ -491,7 +496,9 @@ class SessionView {
       else if (b.it.kind === "assistant") html += `<div class="say" data-seq="${b.it.seq}"><div class="by">${esc(agentName(this.d.session.agent))}${this.when(b.it)}</div>${this.prose(b.it)}</div>`;
       else {
         const said = [...(b.it.out || "").matchAll(/"="([^"]*)"/g)].map((m) => m[1]).join(", ") || b.it.out;
-        html += `<div class="say" data-seq="${b.it.seq}"><div class="by">${esc(agentName(this.d.session.agent))} asked${this.when(b.it)}</div><div class="prose"><p>${esc(b.it.text)}</p></div>${said ? `<div class="ask"><div class="by">You answered</div><div class="prose">${esc(said)}</div></div>` : ""}</div>`;
+        html += `<div class="say" data-seq="${b.it.seq}"><div class="by">${esc(agentName(this.d.session.agent))} asked${this.when(b.it)}</div><div class="prose"><p>${esc(b.it.text)}</p></div>${said ? `<div class="ask"><div class="by">You answered</div><div class="prose">${esc(said)}</div></div>` : ""}
+          <button class="more" data-step="${b.it.seq}" data-key="s${b.it.seq}" aria-expanded="${this.opened.has(b.it.seq)}">${this.opened.has(b.it.seq) ? "Hide" : "Show"} the full question and answer</button>
+          ${this.opened.has(b.it.seq) ? `<div class="detail">${this.detail.get(b.it.seq)?.html || '<div class="sk"></div>'}</div>` : ""}</div>`;
       }
     });
     if (t.over && t.blocks.at(-1)?.work?.some((i) => i.kind === "tool")) html += '<p class="faint">The session ends here, without a reply.</p>';
@@ -525,7 +532,12 @@ class SessionView {
   refresh(it) { const { i } = this.find(it); if (i >= 0) this.drawTurn(this.turns[i], i); }
   go(seq, flash = true) {
     let it = this.bySeq.get(seq);
-    // Records the page leaves out resolve to the item before them.
+    if (it && this.find(it).i < 0) {
+      this.asked.add(it.seq);
+      this.set(this.d);
+      this.draw();
+    }
+    // Copies the server drops resolve to the item before them.
     if (!it || this.find(it).i < 0) it = this.d.items.findLast((i) => i.seq <= seq && this.find(i).i >= 0) || this.turns[0]?.ask;
     if (!it) return;
     const { work } = this.find(it);

@@ -125,6 +125,13 @@ pub async fn serve(c: Config, bind: std::net::SocketAddr) -> anyhow::Result<()> 
             }
         });
     }
+    // Working out titles takes seconds the first time, so do it before anyone looks.
+    let db = app.db.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = ui::recent(&db) {
+            tracing::warn!(%err,"preparing the session list failed")
+        }
+    });
     let routes = Router::new()
         .route(
             "/v1/stats",
