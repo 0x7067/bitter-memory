@@ -117,7 +117,7 @@ async fn remote_api_spool_recovery_and_offline_context() {
         assert!(res.status().is_success());
         assert_eq!(res.headers()["content-type"], kind);
     }
-    for path in ["fleet", "sessions", "session?id=s", "find?q=x"] {
+    for path in ["usage", "sessions", "session?id=s", "find?q=x"] {
         let res = http
             .get(format!("{url}/v1/ui/{path}"))
             .send()
