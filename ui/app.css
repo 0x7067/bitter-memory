@@ -151,7 +151,7 @@ th button:hover, th[aria-sort] button { color: var(--text); }
 .when { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
 .when:hover { color: var(--accent); }
 .ask .long { max-height: 300px; overflow: hidden; mask-image: linear-gradient(#000 78%, transparent); }
-.ask .from { color: var(--sub); font-size: 12px; margin-bottom: 2px; }
+.ask .from { color: var(--faint); font-size: 12px; margin-bottom: 2px; }
 .say { margin: 12px 0; }
 .prose { font-size: 14.5px; line-height: 1.6; max-width: 75ch; overflow-wrap: anywhere; }
 .prose > :first-child { margin-top: 0; }

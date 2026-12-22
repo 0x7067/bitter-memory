@@ -336,7 +336,7 @@ async function fleet(quiet) {
     <div class="head"><h1>Fleet</h1><div class="seg" role="group" aria-label="Time range">
       ${[[6, "6 hours"], [24, "24 hours"], [168, "7 days"]].map(([h, l]) => `<button data-h="${h}" aria-pressed="${h === hours}">${l}</button>`).join("")}</div>
       <button class="btn only-small" id="toList">Sessions</button></div>
-    <p class="lead">${n(lanes.reduce((sum, [, s]) => sum + s.length, 0), "session")}${f.sessions.length === 600 ? " or more" : ""} on ${n(hosts.size, "host")}. ${live.length ? `${nf.format(live.length)} active now.` : "Nothing is running right now."}</p>
+    <p class="lead">${n(lanes.reduce((sum, [, s]) => sum + s.length, 0), "session")}${f.sessions.length === 600 ? " or more" : ""} on ${n(hosts.size, "host")}. ${live.length ? nf.format(live.length) : "None"} active in the last 3 minutes.</p>
     ${live.length ? `<div class="now">${live.map((s) => rowHtml({ ...s, children: 0, parent: null })).join("")}</div>` : ""}
     <div class="lanes">${lanes.map(([host, sessions]) => lane(host, sessions)).join("")}
       <div class="axis"><div></div><div>${ticks.map((t, i) => `<span style="left:${(i / gaps) * 100}%">${i === gaps ? "Now" : hours > 24 ? day.format(t) : clock.format(t)}</span>`).join("")}</div></div></div>
@@ -645,7 +645,13 @@ class Strip {
       const u = h.usage.findLast((x) => x.ts <= t) || h.usage[0];
       html = `<b>${compact.format(u.context)} tokens in context</b>${esc(u.model || "")}`;
     } else if (h.s.c) html = `<b>${esc(titleOf(h.s.c))}</b>Subagent, ${dur(h.s.b - h.s.a)}`;
-    else if (h.s.kind === "wait") html = `<b>${h.s.it.kind !== "user" ? "Idle" : h.s.it.label ? "Waiting for the next prompt" : "Waiting for you"} for ${dur(h.s.b - h.s.a)}</b>${full.format(h.s.a)}`;
+    else if (h.s.kind === "wait") {
+      const { it, a, b } = h.s;
+      // An idle gap can also end in a question. Only the question's own time starts with it.
+      const asked = ASKS.test(it.label) && a === it.ts;
+      const why = asked || (it.kind === "user" && !it.label) ? "Waiting for you" : it.kind === "user" ? "Waiting for the next prompt" : "Idle";
+      html = `<b>${why} for ${dur(b - a)}</b>${full.format(a)}`;
+    }
     else if (h.s.kind === "model") html = `<b>Model worked for ${dur(h.s.b - h.s.a)}</b>${clock.format(h.s.a)}`;
     else html = `<b>${esc(h.s.it.label)}, ${h.s.it.took == null ? untimed(h.s.it) : dur(h.s.it.took)}${h.s.it.failed ? ", failed" : ""}</b>${esc(h.s.it.text.slice(0, 180))}`;
     tip(html, e.clientX, e.clientY);
