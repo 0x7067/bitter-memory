@@ -109,3 +109,84 @@ fn operational_commands_on_an_existing_log() {
         "a"
     );
 }
+
+fn import(home: &std::path::Path, source: &str) -> rusqlite::Connection {
+    let out = Command::new(env!("CARGO_BIN_EXE_bm"))
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .args(["backfill", "--source", source])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    rusqlite::Connection::open(home.join("data/bitter-memory/memory.db")).unwrap()
+}
+
+fn sessions(db: &rusqlite::Connection) -> Vec<(String, i64, Option<String>, String)> {
+    db.prepare(
+        "SELECT session_id,event_count,json_extract(metadata_json,'$.parent_session_id'),project
+         FROM sessions ORDER BY session_id",
+    )
+    .unwrap()
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+#[test]
+fn claude_subagents_import_as_linked_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join(".claude/projects/demo");
+    let subagents = project.join("main/subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    let line = |side: bool, text: &str| {
+        let mut v = json!({"type":"user","sessionId":"main","cwd":"/work/demo","isSidechain":side,
+            "timestamp":"2026-01-02T00:00:00Z","message":{"role":"user","content":text}});
+        if side {
+            v["agentId"] = json!("a1");
+        }
+        format!("{v}\n")
+    };
+    fs::write(project.join("main.jsonl"), line(false, "parent prompt")).unwrap();
+    fs::write(
+        subagents.join("agent-a1.jsonl"),
+        line(true, "task") + &line(true, "more"),
+    )
+    .unwrap();
+    assert_eq!(
+        sessions(&import(home.path(), "claude")),
+        [
+            ("main".into(), 1, None, "demo".into()),
+            (
+                "main:agent-a1".into(),
+                2,
+                Some("main".into()),
+                "demo".into()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn forked_codex_rollout_keeps_its_own_identity() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".codex/sessions/2026/01/02");
+    fs::create_dir_all(&dir).unwrap();
+    let lines = [
+        json!({"type":"session_meta","payload":{"id":"child","session_id":"parent","cwd":"/work/child",
+            "parent_thread_id":"parent","thread_source":"subagent"}}),
+        json!({"type":"session_meta","payload":{"id":"parent","cwd":"/work/parent"}}),
+        json!({"type":"event_msg","payload":{"type":"agent_message","message":"done"}}),
+    ];
+    let text: String = lines.iter().map(|v| format!("{v}\n")).collect();
+    fs::write(dir.join("rollout-2026-01-02T00-00-00-child.jsonl"), text).unwrap();
+    assert_eq!(
+        sessions(&import(home.path(), "codex")),
+        [("child".into(), 3, Some("parent".into()), "child".into())]
+    );
+}

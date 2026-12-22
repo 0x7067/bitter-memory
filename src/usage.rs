@@ -157,6 +157,10 @@ pub fn record(c: &Connection, id: i64, session: &str, ts: i64, v: &Value) -> Res
         .or_else(|| msg["modelID"].as_str())
         .or_else(|| msg["model"]["modelID"].as_str())
         .or_else(|| v["model"].as_str());
+    // Claude Code writes locally generated messages with zeroed usage.
+    if model == Some("<synthetic>") {
+        return Ok(());
+    }
     c.prepare_cached(
         "INSERT INTO event_usage(event_id,session_id,ts_ms,model,input_tokens,output_tokens,
          cache_read_tokens,cache_write_tokens,reasoning_tokens,total_tokens,cost_usd,source_key)
@@ -290,6 +294,7 @@ mod tests {
             json!({"message":{"usage":{"input":3,"cacheRead":8,"cost":{"total":0.125}}}}),
             json!({"token_usage":{"input_tokens":7,"output_tokens":4}}),
             json!({"tokens":{"input":11,"cache":{"write":50}},"cost":0}),
+            json!({"message":{"id":"local","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}),
             json!({"usage":{"input":-5}}),
             json!({"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":999}}}}),
         ];

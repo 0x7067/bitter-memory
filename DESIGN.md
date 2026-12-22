@@ -123,6 +123,8 @@ See [Operations](OPERATIONS.md) for coverage, host reconciliation, reindexing an
 
 ## L0 promotion and rollout
 
+The consolidator reads up to 32 events per window and handles at most eight windows per interval, main sessions before subagents and newest first. It skips Claude and Codex `system_note` rows, which are transcript bookkeeping, and marks stretches holding nothing else as done without a model call.
+
 The consolidator writes L1 summaries even when none of its proposed L0 facts qualify. Automatic L0 promotion is project-only: cite an explicit standing user rule, a local file read, or an observed outcome that establishes durable repo state. Transient work and generic documentation belong in L1/L2. Use explicit cache_set for fleet-wide facts. The consolidator cannot retire or replace a pin, adds at most two facts per window, retains at most eight active automatic facts per project (newest first), and expires each 90 days after its cited evidence. Session-start rendering fits whole cited lines into l0_max_chars, prioritizing pins over automatic facts and project over global within each tier.
 
 Existing remote bm clients receive bounded responses immediately after the server upgrade. Upgrade clients and reload their MCP servers or Pi extensions to advertise the new schema and filters or to bound local databases. Scripts that parse the old array must read the entries field instead. Cached session-start text can remain stale until a refresh succeeds.

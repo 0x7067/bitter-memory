@@ -301,7 +301,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
       const [stats, covRes, usageRes, recentRes] = await Promise.all([
         api("/stats"),
         tool("sessions_query", { sql: "SELECT host,agent,count(*) sessions,sum(event_count>0) populated,sum(turn_count>0) with_user_turns,sum(event_count) events,max(last_event_at) FILTER (WHERE event_count>0) latest_ms FROM sessions GROUP BY host,agent ORDER BY events DESC", limit: 1000 }),
-        tool("sessions_query", { sql: "SELECT s.host,s.agent,count(*) reports,sum(u.input_tokens) input_tokens,sum(u.output_tokens) output_tokens,sum(u.cache_read_tokens) cache_read_tokens,sum(u.cache_write_tokens) cache_write_tokens,count(u.cost_usd) priced,sum(u.cost_usd) usd FROM event_usage u JOIN sessions s USING(session_id) WHERE u.ts_ms>=" + (Date.now() - 7 * 86400000) + " GROUP BY s.host,s.agent ORDER BY reports DESC", limit: 1000 }),
+        tool("sessions_query", { sql: "SELECT s.host,s.agent,count(*) reports,sum(CASE WHEN s.agent='codex' THEN max(coalesce(u.input_tokens,0)-coalesce(u.cache_read_tokens,0),0) ELSE u.input_tokens END) uncached_input_tokens,sum(u.output_tokens) output_tokens,sum(u.cache_read_tokens) cache_read_tokens,sum(u.cache_write_tokens) cache_write_tokens,count(u.cost_usd) priced,sum(u.cost_usd) usd FROM event_usage u JOIN sessions s USING(session_id) WHERE u.ts_ms>=" + (Date.now() - 7 * 86400000) + " AND coalesce(u.model,'')<>'<synthetic>' GROUP BY s.host,s.agent ORDER BY reports DESC", limit: 1000 }),
         tool("sessions_query", { sql: "SELECT session_id,host,agent,project,title,branch,started_at,last_event_at,event_count,turn_count FROM sessions WHERE event_count>0 ORDER BY last_event_at DESC LIMIT 12", limit: 50 })
       ]);
       state.meta = stats;
@@ -324,15 +324,15 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
           card("Sessions", fmtExact(totalSessions), fmtExact(stats.sessions) + " total rows") +
           card("Events", fmtNum(totalEvents), fmtExact(stats.events) + " stored") +
           card("Usage · 7d", fmtNum(totalReports), "reported token events") +
-          card("Reported spend · 7d", fmtUsd(totalUsd), "provider-reported USD") +
+          card("Reported spend · 7d", fmtUsd(totalUsd), "only " + fmtExact(usage.reduce((s, r) => s + Number(r.priced || 0), 0)) + " of " + fmtExact(totalReports) + " reports carry a price") +
         "</div>" +
         '<h2>Coverage by host & agent</h2>' +
         '<div class="panel"><div class="panel-body" style="padding:0"><table><thead><tr><th>Host</th><th>Agent</th><th class="num">Sessions</th><th class="num">Events</th><th>Share</th><th>Latest</th></tr></thead><tbody>' +
           cov.map(r => '<tr><td><span class="mono">' + esc(r.host) + '</span></td><td>' + agentBadge(r.agent) + '</td><td class="num">' + fmtExact(r.populated) + ' <span class="faint">/ ' + fmtExact(r.sessions) + '</span></td><td class="num">' + fmtExact(r.events) + '</td><td style="min-width:110px"><div class="usage-bar"><i style="width:' + Math.max(2, Math.round(100 * Number(r.events || 0) / maxEvents)) + '%"></i></div></td><td title="' + esc(fmtTime(r.latest_ms)) + '">' + esc(fmtRel(r.latest_ms)) + '</td></tr>').join("") +
         "</tbody></table></div></div>" +
         '<h2>Reported usage · last 7 days</h2>' +
-        '<div class="panel"><div class="panel-body" style="padding:0"><table><thead><tr><th>Host</th><th>Agent</th><th class="num">Reports</th><th class="num">Input</th><th class="num">Output</th><th class="num">Cache read</th><th class="num">Priced</th><th class="num">USD</th></tr></thead><tbody>' +
-          (usage.length ? usage.map(r => '<tr><td><span class="mono">' + esc(r.host) + '</span></td><td>' + agentBadge(r.agent) + '</td><td class="num">' + fmtExact(r.reports) + '</td><td class="num">' + fmtExact(r.input_tokens) + '</td><td class="num">' + fmtExact(r.output_tokens) + '</td><td class="num">' + fmtExact(r.cache_read_tokens) + '</td><td class="num">' + fmtExact(r.priced) + '</td><td class="num">' + fmtUsd(r.usd) + '</td></tr>').join("") : '<tr><td colspan="8" class="empty">No reported usage yet.</td></tr>') +
+        '<div class="panel"><div class="panel-body" style="padding:0"><table><thead><tr><th>Host</th><th>Agent</th><th class="num">Reports</th><th class="num">Uncached input</th><th class="num">Output</th><th class="num">Cache read</th><th class="num">Priced</th><th class="num">USD</th></tr></thead><tbody>' +
+          (usage.length ? usage.map(r => '<tr><td><span class="mono">' + esc(r.host) + '</span></td><td>' + agentBadge(r.agent) + '</td><td class="num">' + fmtExact(r.reports) + '</td><td class="num">' + fmtExact(r.uncached_input_tokens) + '</td><td class="num">' + fmtExact(r.output_tokens) + '</td><td class="num">' + fmtExact(r.cache_read_tokens) + '</td><td class="num">' + fmtExact(r.priced) + '</td><td class="num">' + fmtUsd(r.usd) + '</td></tr>').join("") : '<tr><td colspan="8" class="empty">No reported usage yet.</td></tr>') +
         "</tbody></table></div></div>" +
         '<h2>Recent sessions</h2><div class="panel">' + (recent.length ? recent.map(sessionRow).join("") : '<div class="empty">No sessions yet.</div>') + "</div>";
     } catch (e) { setErr(e); }

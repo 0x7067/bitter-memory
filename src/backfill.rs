@@ -59,6 +59,17 @@ fn role_type(role: &str) -> &'static str {
     }
 }
 pub fn parse_record(s: &mut SessionUpsert, record: Value, origin: &str) -> Vec<EventInput> {
+    parse_line(s, record, origin, false)
+}
+// `inherited` marks a session header copied from an ancestor. A forked Codex
+// rollout repeats its parent's header after its own, which must not move the
+// rest of the file into the parent session.
+fn parse_line(
+    s: &mut SessionUpsert,
+    record: Value,
+    origin: &str,
+    inherited: bool,
+) -> Vec<EventInput> {
     let v = &record;
     let ty = field(v, &["type"]);
     let payload = &v["payload"];
@@ -85,10 +96,15 @@ pub fn parse_record(s: &mut SessionUpsert, record: Value, origin: &str) -> Vec<E
             id
         }
     };
-    if !id.is_empty() {
+    // Claude subagent transcripts carry the parent's sessionId on every record.
+    let sidechain = field(v, &["agentId"]);
+    if v["isSidechain"] == true && !sidechain.is_empty() && !id.is_empty() {
+        s.session_id = format!("{id}:agent-{sidechain}");
+        s.metadata = Some(json!({"parent_session_id": id, "thread_source": "subagent"}));
+    } else if !id.is_empty() && !inherited {
         s.session_id = id.into()
     }
-    if ty == "session_meta" {
+    if ty == "session_meta" && !inherited {
         if let Some(parent) = header
             .get("parent_thread_id")
             .and_then(Value::as_str)
@@ -106,7 +122,8 @@ pub fn parse_record(s: &mut SessionUpsert, record: Value, origin: &str) -> Vec<E
         field(payload, &["cwd"]),
     ]
     .into_iter()
-    .find(|s| !s.is_empty());
+    .find(|s| !s.is_empty())
+    .filter(|_| !inherited);
     if let Some(cwd) = cwd {
         s.cwd = cwd.into();
         s.project = project(cwd)
@@ -114,6 +131,7 @@ pub fn parse_record(s: &mut SessionUpsert, record: Value, origin: &str) -> Vec<E
     if let Some(branch) = v["gitBranch"]
         .as_str()
         .or_else(|| header.pointer("/git/branch").and_then(Value::as_str))
+        .filter(|_| !inherited)
     {
         s.branch = branch.into()
     }
@@ -411,7 +429,8 @@ pub fn tail(
             let v: Value = serde_json::from_str(raw)
                 .unwrap_or_else(|_| json!({"type":"unparsed","content":raw}));
             let origin = format!("{}:{offset}", original.display());
-            let mut events = parse_record(&mut session, v, &origin);
+            let inherited = src == "codex" && offset > 0 && v["type"] == "session_meta";
+            let mut events = parse_line(&mut session, v, &origin, inherited);
             apply_timestamps(&mut session, &mut events, &mut last_ts, fallback_ts);
             if batch
                 .sessions
