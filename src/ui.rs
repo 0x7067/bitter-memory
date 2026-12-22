@@ -232,10 +232,7 @@ fn output_text(raw: &str) -> String {
     }
     raw.to_owned()
 }
-fn failed(output: &str, metadata: &str) -> bool {
-    if metadata.contains("\"is_error\":true") || metadata.contains("\"isError\":true") {
-        return true;
-    }
+fn failed(output: &str) -> bool {
     // Harnesses that only print a status put it on the first lines.
     let head: String = output.trim_start().chars().take(160).collect();
     head.starts_with("Script failed")
@@ -260,6 +257,9 @@ pub struct Item {
     end: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<i64>,
+    /// Further events that hold parts of the same result.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rest: Vec<i64>,
     #[serde(skip_serializing_if = "String::is_empty")]
     out: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -273,6 +273,56 @@ struct Row {
     tool: String,
     content: String,
     metadata: String,
+    /// Sent live by a prompt hook, which fires once per prompt.
+    hook: bool,
+}
+
+/// What a record says about one tool result before the result itself is read.
+struct Answer {
+    /// None when the record names a call that was never saved.
+    call: Option<usize>,
+    failed: bool,
+    /// The harness's own completion time, when results share the call's timestamp.
+    end: Option<i64>,
+    /// The record holds both call and result, so equal timestamps measure nothing.
+    joint: bool,
+}
+
+/// A tool part as OpenCode saves it: live as each state changes, and once more
+/// with its final state when the session is backfilled.
+struct Part {
+    id: Option<String>,
+    backfilled: bool,
+    done: bool,
+    end: Option<i64>,
+}
+fn opencode_part(metadata: &str) -> Option<Part> {
+    let backfilled = metadata.contains("\"bm_opencode_kind\":\"part\"");
+    if !backfilled
+        && !metadata.contains("\"status\":\"completed\"")
+        && !metadata.contains("\"status\":\"error\"")
+    {
+        return None;
+    }
+    let v: Value = serde_json::from_str(metadata).ok()?;
+    let part = if v["original"].is_object() {
+        &v["original"]
+    } else {
+        &v
+    };
+    let status = part["state"]["status"].as_str()?;
+    let id = part["callID"].as_str();
+    Some(Part {
+        // A live part's own ID names the update, not the call.
+        id: id
+            .or(part["id"].as_str().filter(|_| backfilled))
+            .map(str::to_owned),
+        backfilled,
+        done: matches!(status, "completed" | "error"),
+        end: part["time"]["completed"]
+            .as_i64()
+            .or(part["state"]["time"]["end"].as_i64()),
+    })
 }
 
 #[derive(Default)]
@@ -283,19 +333,61 @@ struct Outline {
     calls: HashMap<String, usize>,
     /// Calls still waiting for a result, oldest first.
     open: VecDeque<usize>,
-    /// Result IDs from a record whose remaining parts carry no metadata.
-    spare_ids: VecDeque<String>,
+    /// Calls saved without an ID, by tool and arguments.
+    unnamed: HashMap<u64, Vec<usize>>,
+    /// The call the previous event answered. One result can span several events.
+    answered: Option<usize>,
+    /// Results the last full record announced. Its later parts carry no metadata.
+    answers: VecDeque<Answer>,
+}
+fn digest(parts: (&str, &str)) -> u64 {
+    let mut h = DefaultHasher::new();
+    parts.hash(&mut h);
+    h.finish()
 }
 impl Outline {
-    fn repeated(&mut self, kind: &str, text: &str, ts: i64) -> bool {
-        let mut h = DefaultHasher::new();
-        (kind, text.trim()).hash(&mut h);
+    /// Harnesses replay history and save a prompt in several places, so the same
+    /// text soon after is a copy, unless a hook reports that it was sent again.
+    fn repeated(&mut self, kind: &str, text: &str, r: &Row) -> bool {
         self.seen
-            .insert(h.finish(), ts)
-            .is_some_and(|last| (ts - last).abs() < DUPLICATE_MS)
+            .insert(digest((kind, text.trim())), r.ts)
+            .is_some_and(|last| (r.ts - last).abs() < DUPLICATE_MS && !r.hook)
+    }
+    /// List the results a record holds, in order.
+    fn announce(&mut self, metadata: &str) {
+        let mut found = VecDeque::new();
+        if metadata.contains("\"type\":\"tool_result\"") {
+            let v: Value = serde_json::from_str(metadata).unwrap_or_default();
+            for part in v["message"]["content"].as_array().into_iter().flatten() {
+                if part["type"] == "tool_result" {
+                    found.push_back(Answer {
+                        call: part["tool_use_id"]
+                            .as_str()
+                            .and_then(|id| self.calls.get(id).copied()),
+                        failed: part["is_error"] == true,
+                        end: None,
+                        joint: false,
+                    });
+                }
+            }
+        }
+        if found.is_empty() {
+            let part = opencode_part(metadata);
+            let failed =
+                metadata.contains("\"is_error\":true") || metadata.contains("\"isError\":true");
+            found.extend(call_ids(metadata).iter().map(|id| Answer {
+                call: self.calls.get(id).copied(),
+                failed,
+                end: part.as_ref().and_then(|p| p.end),
+                joint: part.is_some(),
+            }));
+        }
+        if !found.is_empty() {
+            self.answers = found;
+        }
     }
     fn message(&mut self, r: &Row, kind: &'static str, label: &str, text: &str) {
-        if text.trim().is_empty() || self.repeated(kind, text, r.ts) {
+        if text.trim().is_empty() || self.repeated(kind, text, r) {
             self.hidden += 1;
             return;
         }
@@ -312,25 +404,49 @@ impl Outline {
     }
     fn call(&mut self, r: &Row) {
         let call = serde_json::from_str(&r.content).unwrap_or_else(|_| json!({"input":r.content}));
+        let part = opencode_part(&r.metadata);
         let id = ["call_id", "id"]
             .iter()
             .find_map(|k| call[*k].as_str())
             .map(str::to_owned)
+            .or_else(|| part.as_ref().and_then(|p| p.id.clone()))
             .or_else(|| call_ids(&r.metadata).into_iter().next())
             .unwrap_or_default();
-        // OpenCode saves one call as it starts, runs and completes.
-        let repeated = if id.is_empty() {
-            self.repeated("tool", &format!("{}{}", r.tool, r.content), r.ts)
+        let args = arguments(&call);
+        let same = digest((&r.tool, &args.to_string()));
+        let mut earlier = self.calls.get(&id).copied();
+        if let (None, Some(part), Some(copies)) = (earlier, &part, self.unnamed.get_mut(&same)) {
+            let items = &self.items;
+            if part.backfilled {
+                let gap = |i: usize| (items[i].ts - r.ts).abs();
+                let near = (0..copies.len()).min_by_key(|n| gap(copies[*n]));
+                earlier = near
+                    .filter(|n| gap(copies[*n]) < 2 * DUPLICATE_MS)
+                    .map(|n| copies.remove(n));
+            } else if part.done && id.is_empty() {
+                earlier = copies.iter().copied().find(|i| items[*i].result.is_none());
+            }
+        }
+        // The completed copy comes right before its result, which names no call.
+        if let Some(part) = part.filter(|p| p.done) {
+            self.answers = VecDeque::from([Answer {
+                call: Some(earlier.unwrap_or(self.items.len())),
+                failed: false,
+                end: part.end,
+                joint: true,
+            }]);
+        }
+        let index = earlier.unwrap_or(self.items.len());
+        if id.is_empty() {
+            if earlier.is_none() {
+                self.unnamed.entry(same).or_default().push(index);
+            }
         } else {
-            self.calls.contains_key(&id)
-        };
-        if repeated {
+            self.calls.insert(id, index);
+        }
+        if earlier.is_some() {
             self.hidden += 1;
             return;
-        }
-        let args = arguments(&call);
-        if !id.is_empty() {
-            self.calls.insert(id, self.items.len());
         }
         self.open.push_back(self.items.len());
         let name = if r.tool.is_empty() {
@@ -348,26 +464,39 @@ impl Outline {
         });
     }
     fn result(&mut self, r: &Row) {
-        let mut ids: VecDeque<_> = call_ids(&r.metadata).into();
-        let id = if ids.is_empty() {
-            self.spare_ids.pop_front()
-        } else {
-            let first = ids.pop_front();
-            self.spare_ids = ids;
-            first
-        };
-        let known = id.and_then(|id| self.calls.get(&id).copied());
-        let index = known.or_else(|| self.open.front().copied());
-        let Some(index) = index else {
-            self.hidden += 1;
+        self.announce(&r.metadata);
+        let answer = self.answers.pop_front();
+        if let (None, Some(index), true) = (
+            &answer,
+            self.answered,
+            r.metadata.starts_with("{\"origin\":"),
+        ) {
+            let item = &mut self.items[index];
+            item.rest.push(r.seq);
+            if item.out.is_empty() {
+                item.out = one_line(&output_text(&r.content), PREVIEW_CHARS);
+            }
             return;
+        }
+        let index = match &answer {
+            Some(a) => a.call,
+            None => self.open.front().copied(),
+        };
+        let text = output_text(&r.content);
+        let Some(index) = index else {
+            return self.message(r, "note", "Output without a saved call", &text);
         };
         self.open.retain(|i| *i != index);
-        let text = output_text(&r.content);
+        self.answered = Some(index);
         let item = &mut self.items[index];
-        item.end = Some(r.ts.max(item.ts));
+        item.rest.clear();
+        item.end = match &answer {
+            Some(a) if a.joint => a.end.or((r.ts > item.ts).then_some(r.ts)),
+            _ => Some(r.ts),
+        }
+        .map(|end| end.max(item.ts));
         item.result = Some(r.seq);
-        item.failed = failed(&text, &r.metadata);
+        item.failed = answer.is_some_and(|a| a.failed) || failed(&text);
         // Codex prefixes script output with its own status lines.
         let body = text
             .strip_prefix("Script ")
@@ -376,6 +505,12 @@ impl Outline {
         item.out = one_line(body, PREVIEW_CHARS);
     }
     fn push(&mut self, r: Row) {
+        if r.kind == "user_message" && !r.metadata.is_empty() {
+            self.announce(&r.metadata);
+        }
+        if r.kind != "tool_result" {
+            self.answered = None;
+        }
         match r.kind.as_str() {
             "user_message" => match classify_prompt(&r.content) {
                 Prompt::Typed(text) => self.message(&r, "user", "", &text),
@@ -426,11 +561,15 @@ impl Outline {
 
 fn outline(c: &Connection, id: &str) -> Result<(Vec<Item>, usize)> {
     // Harness notes are the bulk of a session and never render, so skip their text.
+    // A prompt's metadata matters only when tool results follow in the same record.
     let mut st = c.prepare_cached(
-        "SELECT seq,ts_ms,event_type,tool_name,
+        r#"SELECT seq,ts_ms,event_type,tool_name,
             CASE WHEN event_type='system_note' THEN '' ELSE content END,
-            CASE WHEN event_type IN ('tool_call','tool_result') THEN metadata_json ELSE '' END
-         FROM events WHERE session_id=? ORDER BY seq",
+            CASE WHEN event_type IN ('tool_call','tool_result') OR (event_type='user_message'
+                AND instr(metadata_json,'"type":"tool_result"')>0) THEN metadata_json ELSE '' END,
+            event_type='user_message'
+                AND instr(substr(metadata_json,1,4000),'"hook_event_name":')>0
+         FROM events WHERE session_id=? ORDER BY seq"#,
     )?;
     let mut rows = st.query([id])?;
     let mut out = Outline::default();
@@ -442,6 +581,7 @@ fn outline(c: &Connection, id: &str) -> Result<(Vec<Item>, usize)> {
             tool: r.get(3)?,
             content: r.get(4)?,
             metadata: r.get(5)?,
+            hook: r.get(6)?,
         });
     }
     Ok(out.finish())
@@ -557,8 +697,30 @@ fn given(v: &Option<String>) -> Option<&str> {
 pub fn sessions(db: &Db, p: Sessions) -> Result<Value> {
     let c = db.conn()?;
     let limit = p.limit.unwrap_or(60).clamp(1, 200);
+    let mut offset = p.offset.unwrap_or(0).max(0);
+    let mut found = vec![];
+    // A page can be all probes. Keep reading until there is something to show.
+    let next = loop {
+        let (rows, more) = session_page(&c, &p, limit, offset)?;
+        offset += limit;
+        found.extend(rows);
+        if !more {
+            break None;
+        }
+        if found.len() as i64 * 2 >= limit {
+            break Some(offset);
+        }
+    };
+    Ok(json!({"now":now(),"sessions":found,"next":next}))
+}
+fn session_page(
+    c: &Connection,
+    p: &Sessions,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<Value>, bool)> {
     let mut rows = objects(
-        &c,
+        c,
         &format!(
             "WITH links AS MATERIALIZED (
                 SELECT {PARENT} parent,count(*) n FROM sessions
@@ -584,27 +746,26 @@ pub fn sessions(db: &Db, p: Sessions) -> Result<Value> {
             given(&p.project),
             given(&p.parent),
             limit + 1,
-            p.offset.unwrap_or(0).max(0),
+            offset,
             p.all.unwrap_or(false)
         ],
     )?;
-    let offset = p.offset.unwrap_or(0).max(0);
-    let next = (rows.len() as i64 > limit).then_some(offset + limit);
+    let more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
-    add_titles(&c, &mut rows)?;
+    add_titles(c, &mut rows)?;
     if let Some(parent) = given(&p.parent) {
-        name_children(&c, parent, &mut rows)?;
+        name_children(c, parent, &mut rows)?;
     } else if !p.all.unwrap_or(false) {
         rows.retain(|r| r["title"] != "" || r["event_count"].as_i64() > Some(PROBE_EVENTS));
     }
-    Ok(json!({"now":now(),"sessions":rows,"next":next}))
+    Ok((rows, more))
 }
 
 #[derive(Deserialize)]
 pub struct Session {
     id: String,
-    /// Event count the caller already has. An unchanged session returns early.
-    known: Option<i64>,
+    /// The `version` the caller already has. An unchanged session returns early.
+    known: Option<String>,
 }
 pub fn session(db: &Db, p: Session) -> Result<Value> {
     let c = db.conn()?;
@@ -620,8 +781,20 @@ pub fn session(db: &Db, p: Session) -> Result<Value> {
         ),
         [&p.id],
     )?;
-    let count = found.first().context("session not found")?["event_count"].as_i64();
-    if p.known.is_some() && p.known == count {
+    found.first().context("session not found")?;
+    // Summaries and subagents arrive without adding events to this session.
+    let version: String = tx.query_row(
+        &format!(
+            "SELECT s.event_count||'.'||length(s.title)||'.'||coalesce(s.summary_through_seq,0)
+                ||'.'||(SELECT count(*) FROM episodes e WHERE e.session_id=s.session_id)
+                ||'.'||(SELECT count(*)||'.'||coalesce(sum(event_count),0) FROM sessions
+                    WHERE event_count>0 AND {PARENT}=?1)
+             FROM sessions s WHERE s.session_id=?1"
+        ),
+        [&p.id],
+        |r| r.get(0),
+    )?;
+    if p.known.as_ref() == Some(&version) {
         return Ok(json!({"now":now(),"unchanged":true}));
     }
     add_titles(&tx, &mut found)?;
@@ -659,7 +832,7 @@ pub fn session(db: &Db, p: Session) -> Result<Value> {
     )?;
     let (items, hidden) = outline(&tx, &p.id)?;
     Ok(
-        json!({"now":now(),"session":found[0],"children":children,"usage":usage,
+        json!({"now":now(),"version":version,"session":found[0],"children":children,"usage":usage,
         "episodes":episodes,"items":items,"hidden":hidden}),
     )
 }
@@ -841,8 +1014,8 @@ mod tests {
             classify_prompt("<USER_REQUEST>\nbuild it\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"),
             Prompt::Typed("build it".into())
         );
-        assert!(failed("Exit code: 2\nWall time: 1s", "") && failed("Script failed\n", ""));
-        assert!(!failed("Exit code: 0\n", "") && !failed("the docs mention exit codes", ""));
+        assert!(failed("Exit code: 2\nWall time: 1s") && failed("Script failed\n"));
+        assert!(!failed("Exit code: 0\n") && !failed("the docs mention exit codes"));
         assert_eq!(
             classify_prompt("[bb message from thread:thr_1]\nreview it"),
             Prompt::Relayed("From another agent", "review it".into())
@@ -882,6 +1055,208 @@ mod tests {
         );
         assert_eq!(items[1]["failed"], true);
         assert!(items[0].get("failed").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn results_that_follow_text_in_one_record_keep_their_calls() -> Result<()> {
+        let call = |id: &str| json!({"id":id,"name":"Bash","input":{"command":id}}).to_string();
+        let (_dir, db) = lake(
+            json!([{"session_id":"s","host":"h","agent":"claude"}]),
+            json!([
+                {"session_id":"s","event_type":"tool_call","tool_name":"Bash","ts_ms":1000,"content":call("a")},
+                {"session_id":"s","event_type":"tool_call","tool_name":"Bash","ts_ms":1000,"content":call("b")},
+                {"session_id":"s","event_type":"user_message","ts_ms":2000,"content":"both are back",
+                 "metadata":{"message":{"content":[{"type":"text","text":"both are back"},
+                    {"type":"tool_result","tool_use_id":"b","is_error":true},
+                    {"type":"tool_result","tool_use_id":"a"}]}}},
+                {"session_id":"s","event_type":"tool_result","ts_ms":2000,"content":"from b","metadata":{"origin":"r"}},
+                {"session_id":"s","event_type":"tool_result","ts_ms":2000,"content":"from a","metadata":{"origin":"r"}},
+                {"session_id":"s","event_type":"tool_result","ts_ms":3000,"content":"from nowhere",
+                 "metadata":{"message":{"content":[{"type":"tool_result","tool_use_id":"z"}]}}}
+            ]),
+        )?;
+        let v = open(&db, "s")?;
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(
+            (&items[0]["out"], items[0].get("failed")),
+            (&json!("from a"), None)
+        );
+        assert_eq!(
+            (&items[1]["out"], &items[1]["failed"]),
+            (&json!("from b"), &json!(true))
+        );
+        // An output whose call was never saved still has a row to link to.
+        assert_eq!(
+            (&items[3]["kind"], &items[3]["text"]),
+            (&json!("note"), &json!("from nowhere"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_results_follow_their_completed_call() -> Result<()> {
+        let part = |cmd: &str, status: &str| {
+            json!({"session_id":"s","event_type":"tool_call","tool_name":"shell",
+                "content":json!({"input":{"command":cmd}}).to_string(),
+                "metadata":{"original":{"type":"tool","state":{"status":status}}}})
+        };
+        let at = |mut event: Value, ts: i64| {
+            event["ts_ms"] = json!(ts);
+            event
+        };
+        let output = |text: &str| json!({"session_id":"s","event_type":"tool_result","content":text,"metadata":{"origin":"r"}});
+        let (_dir, db) = lake(
+            json!([{"session_id":"s","host":"h","agent":"opencode"}]),
+            json!([
+                at(part("slow", "running"), 1000),
+                at(part("fast", "running"), 1000),
+                at(part("fast", "completed"), 2000),
+                at(output("fast out"), 2000),
+                at(part("slow", "completed"), 90000),
+                at(output("slow out"), 90000),
+                at(part("saved once", "completed"), 95000),
+                at(output("no timing"), 95000)
+            ]),
+        )?;
+        let v = open(&db, "s")?;
+        let got: Vec<_> = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["text"].as_str().unwrap(),
+                    i["out"].as_str().unwrap(),
+                    i["end"].as_i64(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("slow", "slow out", Some(90000)),
+                ("fast", "fast out", Some(2000)),
+                ("saved once", "no timing", None)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_backfilled_copy_joins_the_live_call() -> Result<()> {
+        let live = |status: &str, ts: i64, id: Option<&str>| {
+            json!({"session_id":"s","event_type":"tool_call","tool_name":"shell","ts_ms":ts,
+                "content":json!({"input":{"command":"ls"}}).to_string(),
+                "metadata":{"original":{"type":"tool","callID":id,"id":"evt","state":{"status":status}}}})
+        };
+        let copy = |kind: &str, content: &str, ts: i64, id: &str| {
+            json!({"session_id":"s","event_type":kind,"tool_name":"shell","ts_ms":ts,"content":content,
+                "metadata":{"bm_opencode_kind":"part","type":"tool","id":id,
+                    "time":{"completed":ts + 700},"state":{"status":"completed"}}})
+        };
+        let ls = json!({"command":"ls"}).to_string();
+        let (_dir, db) = lake(
+            json!([{"session_id":"s","host":"h","agent":"opencode"}]),
+            json!([
+                live("running", 1000, None),
+                live("completed", 2000, None),
+                live("running", 30000, None),
+                live("completed", 31000, None),
+                live("running", 60000, Some("named")),
+                copy("tool_call", &ls, 900, "one"),
+                copy("tool_result", "first", 900, "one"),
+                copy("tool_call", &ls, 29900, "two"),
+                copy("tool_result", "second", 29900, "two"),
+                copy("tool_call", &ls, 59900, "named"),
+                copy("tool_result", "third", 59900, "named")
+            ]),
+        )?;
+        let v = open(&db, "s")?;
+        let got: Vec<_> = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["seq"].as_i64(), i["out"].as_str(), i["end"].as_i64()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some(1), Some("first"), Some(1600)),
+                (Some(3), Some("second"), Some(30600)),
+                (Some(5), Some("third"), Some(60600))
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parts_of_one_result_stay_with_their_call() -> Result<()> {
+        let call = |id: &str| json!({"id":id,"name":"exec","arguments":{"code":id}}).to_string();
+        let (_dir, db) = lake(
+            json!([{"session_id":"s","host":"h","agent":"pi"}]),
+            json!([
+                {"session_id":"s","event_type":"tool_call","tool_name":"exec","ts_ms":1000,"content":call("a")},
+                {"session_id":"s","event_type":"tool_call","tool_name":"exec","ts_ms":1000,"content":call("b")},
+                {"session_id":"s","event_type":"tool_result","ts_ms":2000,"content":"one","metadata":{"message":{"toolCallId":"b"}}},
+                {"session_id":"s","event_type":"tool_result","ts_ms":2000,"content":"two","metadata":{"origin":"r"}}
+            ]),
+        )?;
+        let v = open(&db, "s")?;
+        assert!(v["items"][0].get("result").is_none());
+        assert_eq!(
+            (&v["items"][1]["result"], &v["items"][1]["rest"]),
+            (&json!(3), &json!([4]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_prompt_sent_twice_shows_twice() -> Result<()> {
+        let hook = json!({"cwd":"/x","hook_event_name":"UserPromptSubmit"});
+        let (_dir, db) = lake(
+            json!([{"session_id":"s","host":"h","agent":"claude"}]),
+            json!([
+                {"session_id":"s","event_type":"user_message","ts_ms":1000,"content":"continue","metadata":hook},
+                {"session_id":"s","event_type":"user_message","ts_ms":1001,"content":"continue"},
+                {"session_id":"s","event_type":"assistant_message","ts_ms":5000,"content":"ok"},
+                {"session_id":"s","event_type":"user_message","ts_ms":20000,"content":"continue","metadata":hook},
+                {"session_id":"s","event_type":"user_message","ts_ms":20001,"content":"continue"}
+            ]),
+        )?;
+        let v = open(&db, "s")?;
+        let seqs: Vec<_> = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["seq"].as_i64())
+            .collect();
+        assert_eq!(seqs, [Some(1), Some(3), Some(4)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_of_probes_does_not_hide_older_sessions() -> Result<()> {
+        let mut sessions =
+            vec![json!({"session_id":"real","host":"h","agent":"claude","title":"Real"})];
+        let mut events = vec![
+            json!({"session_id":"real","event_type":"user_message","ts_ms":1000,"content":"hello"}),
+        ];
+        for i in 0..5 {
+            let id = format!("probe{i}");
+            sessions.push(json!({"session_id":id,"host":"h","agent":"claude"}));
+            events.push(json!({"session_id":id,"event_type":"user_message","ts_ms":5000 + i,"content":"<system-reminder>x</system-reminder>"}));
+        }
+        let (_dir, db) = lake(json!(sessions), json!(events))?;
+        let v = super::sessions(
+            &db,
+            Sessions {
+                limit: Some(2),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(v["sessions"][0]["session_id"], "real");
+        assert_eq!(v["next"], Value::Null);
         Ok(())
     }
 
@@ -975,14 +1350,24 @@ mod tests {
             json!([{"session_id":"s","host":"h","agent":"pi"}]),
             json!([{"session_id":"s","event_type":"user_message","ts_ms":1000,"content":"tune the llama-swap [cache]"}]),
         )?;
-        let v = session(
-            &db,
-            Session {
-                id: "s".into(),
-                known: Some(1),
-            },
+        let version = open(&db, "s")?["version"].as_str().map(str::to_owned);
+        let again = || {
+            let known = version.clone();
+            session(
+                &db,
+                Session {
+                    id: "s".into(),
+                    known,
+                },
+            )
+        };
+        assert_eq!(again()?["unchanged"], true);
+        // A summary adds no event, but the page has something new to show.
+        db.conn()?.execute(
+            "UPDATE sessions SET summary='tuned',summary_through_seq=1",
+            [],
         )?;
-        assert_eq!(v["unchanged"], true);
+        assert_eq!(again()?["session"]["summary"], "tuned");
         assert_eq!(match_query("llama-swap ca"), "\"llama\" \"swap\" \"ca\"");
         let hits = find(
             &db,

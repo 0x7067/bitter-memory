@@ -38,6 +38,7 @@ const isLive = (s) => now() - s.last_event_at < 180000;
 const agentTag = (a) => `<span class="agent" data-agent="${esc(a)}">${esc(a)}</span>`;
 const titleOf = (s) => s.title || (s.source === "guardian_review" ? "Approval review" : s.parent ? "Subagent" : "Untitled session");
 const link = (id, seq) => `#/session/${encodeURIComponent(id)}${seq ? `?seq=${seq}` : ""}`;
+const untimed = (it) => (it.result ? "duration not saved" : "no result saved");
 const short = (tool) => tool.replace(/^mcp__(.+)__/, "");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -415,7 +416,7 @@ function analyse(d) {
     }
     end = Math.max(end, it.ts);
     if (it.kind === "tool") {
-      it.running = !it.end && live && it === lastTool;
+      it.running = !it.end && !it.result && live && it === lastTool;
       const stop = it.end ?? (it.running ? now() : it.ts);
       it.took = it.end || it.running ? stop - it.ts : null;
       segments.push({ a: it.ts, b: stop, kind: ASKS.test(it.label) ? "wait" : "tool", it });
@@ -646,7 +647,7 @@ class Strip {
     } else if (h.s.c) html = `<b>${esc(titleOf(h.s.c))}</b>Subagent, ${dur(h.s.b - h.s.a)}`;
     else if (h.s.kind === "wait") html = `<b>${h.s.it.kind !== "user" ? "Idle" : h.s.it.label ? "Waiting for the next prompt" : "Waiting for you"} for ${dur(h.s.b - h.s.a)}</b>${full.format(h.s.a)}`;
     else if (h.s.kind === "model") html = `<b>Model worked for ${dur(h.s.b - h.s.a)}</b>${clock.format(h.s.a)}`;
-    else html = `<b>${esc(h.s.it.label)}, ${h.s.it.took == null ? "no result saved" : dur(h.s.it.took)}${h.s.it.failed ? ", failed" : ""}</b>${esc(h.s.it.text.slice(0, 180))}`;
+    else html = `<b>${esc(h.s.it.label)}, ${h.s.it.took == null ? untimed(h.s.it) : dur(h.s.it.took)}${h.s.it.failed ? ", failed" : ""}</b>${esc(h.s.it.text.slice(0, 180))}`;
     tip(html, e.clientX, e.clientY);
   }
   up(e) {
@@ -693,7 +694,7 @@ class SessionView {
     this.bySeq = new Map();
     for (const i of d.items) {
       this.bySeq.set(i.seq, i);
-      if (i.result) this.bySeq.set(i.result, i);
+      for (const seq of [i.result, ...(i.rest || [])]) if (seq) this.bySeq.set(seq, i);
     }
   }
   mount() {
@@ -723,8 +724,10 @@ class SessionView {
     const peak = Math.max(0, ...usage.map((u) => u.context || 0));
     const priced = usage.filter((u) => u.cost != null);
     const models = [...new Set(usage.map((u) => u.model).filter(Boolean))];
+    // This text gets pasted into a shell, so refuse IDs and paths that are not plain.
     const quote = (p) => `'${p.replace(/'/g, "'\\''")}'`;
-    const resume = !s.parent && { claude: `claude --resume ${s.session_id}`, codex: `codex resume ${s.session_id}` }[s.agent];
+    const plain = /^\w[\w.:-]*$/.test(s.session_id) && !/[\x00-\x1f\x7f-\x9f]/.test(s.cwd || "");
+    const resume = !s.parent && plain && { claude: `claude --resume ${s.session_id}`, codex: `codex resume ${s.session_id}` }[s.agent];
     const subs = children.filter((c) => c.source !== "guardian_review").length;
     const old = $("#strip");
     const head = $(".shead");
@@ -750,7 +753,7 @@ class SessionView {
     this.strip.zoom = zoom;
     $("#back").onclick = () => { $("#app").dataset.view = "list"; };
     $(".cite", head).onclick = () => copy(s.session_id, "Session ID");
-    if (resume) $(".resume", head).onclick = () => copy(`cd ${quote(s.cwd)} && ${resume}`, `Command for ${s.host}`);
+    if (resume) $(".resume", head).onclick = () => copy(`${s.cwd ? `cd ${quote(s.cwd)} && ` : ""}${resume}`, `Command for ${s.host}`);
     $(".project", head).onclick = () => { filter({ project: s.project }); if (innerWidth <= 860) $("#app").dataset.view = "list"; };
   }
   /* Built once and updated in place, so a redraw never swallows a click. */
@@ -799,10 +802,11 @@ class SessionView {
     this.scroller.innerHTML = `<div class="top">${this.brief()}</div>${this.m.turns.map((t, i) => this.turn(t, i)).join("")}`;
     this.marks = this.m.turns.map((t) => this.mark(t));
   }
-  mark(t) { return `${t.items.length}:${t.items.at(-1)?.seq}:${t.items.filter((i) => i.result).length}:${this.mode}`; }
+  mark(t) { return `${t.items.length}:${t.items.at(-1)?.seq}:${t.items.filter((i) => i.result).length}:${t.items.map((i) => i.child ? i.child.session_id + i.child.event_count : "").join("")}:${this.mode}`; }
   /* Rebuild only the turns that changed, so reading position and focus hold. */
   update(d) {
     const pinned = this.nearEnd();
+    const was = this.brief();
     this.set(d);
     this.drawHead();
     if (this.mode === "calls" || !this.marks) {
@@ -810,6 +814,8 @@ class SessionView {
       this.drawBody();
       this.scroller.scrollTop = top;
     } else {
+      const brief = this.brief();
+      if (brief !== was) $(".top", this.scroller).innerHTML = brief;
       this.m.turns.forEach((t, i) => {
         const mark = this.mark(t);
         if (this.marks[i] === mark) return;
@@ -1018,9 +1024,9 @@ class SessionView {
     try {
       if (it.kind !== "tool") it.html = `<div class="prose">${markdown(it.more ? (await readEvent(this.id, it.seq)).text : it.text)}</div>`;
       else {
-        const [call, result] = await Promise.all([readEvent(this.id, it.seq), it.result ? readEvent(this.id, it.result) : null]);
+        const [call, results] = await Promise.all([readEvent(this.id, it.seq), Promise.all(it.result ? [it.result, ...(it.rest || [])].map((seq) => readEvent(this.id, seq)) : [])]);
         const child = it.child ? `<a href="${link(it.child.session_id)}">Open this subagent's session</a>` : "";
-        it.html = child + callHtml(it, call.text) + (result ? outputHtml(result) : `<p class="faint">${it.running ? "Still running." : "The harness saved no result for this call."}</p>`);
+        it.html = child + callHtml(it, call.text) + (results.length ? results.map(outputHtml).join("") : `<p class="faint">${it.running ? "Still running." : "The harness saved no result for this call."}</p>`);
       }
       it.filled = it.result;
     } catch (e) {
@@ -1132,6 +1138,7 @@ async function open() {
   const id = path.startsWith("session/") ? decodeURIComponent(path.slice(8)) : "";
   const seq = Number(q.get("seq")) || 0;
   tip();
+  $("#app").dataset.view = "main";
   if (id && id === route.id && current) { if (seq) current.go(seq); return; }
   route = { id };
   if (current) {
@@ -1139,7 +1146,6 @@ async function open() {
     current.strip.ro.disconnect();
   }
   current = null;
-  $("#app").dataset.view = "main";
   drawList();
   if (!id) {
     document.title = "Agent Lake · Bitter Memory";
@@ -1167,7 +1173,7 @@ async function poll() {
     const view = current;
     if (view && (isLive(view.d.session) || i % 6 === 0)) {
       try {
-        const d = await get("session", { id: view.id, known: view.d.session.event_count });
+        const d = await get("session", { id: view.id, known: view.d.version });
         if (view === current && !d.unchanged && !view.strip.drag) view.update(d);
       } catch { /* the next poll retries */ }
     }
@@ -1186,6 +1192,11 @@ async function start() {
   } else drawFilters();
 }
 addEventListener("hashchange", open);
+// On a phone, a link to the session already open changes no hash but must leave the list.
+addEventListener("click", (e) => {
+  const a = e.target.closest?.("a[href^='#/session/']");
+  if (a && a.getAttribute("href") === location.hash) $("#app").dataset.view = "main";
+});
 addEventListener("keydown", (e) => {
   if (e.key === "k" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); return palette(); }
   if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || $("#palette").open || !token) return;
@@ -1201,7 +1212,7 @@ addEventListener("keydown", (e) => {
     u.searchParams.delete("token");
     history.replaceState(null, "", u);
   }
+  poll();
   if (!token && !(await tailnetToken())) return login();
   start();
-  poll();
 })();
