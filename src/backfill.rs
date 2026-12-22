@@ -249,6 +249,17 @@ pub fn parse_record(s: &mut SessionUpsert, record: Value, origin: &str) -> Vec<E
             metadata: Value::Null,
         })
     }
+    // Codex sends its approval reviewer a replayed transcript as user input.
+    if s.metadata
+        .as_ref()
+        .is_some_and(|m| m["thread_source"] == "guardian_review")
+    {
+        for event in &mut events {
+            if event.event_type == "user_message" {
+                event.event_type = "system_note".into();
+            }
+        }
+    }
     // The fallback above guarantees a first event. Only it carries the full record.
     events[0].metadata = record;
     events
@@ -903,6 +914,30 @@ mod tests {
             child.metadata.as_ref().unwrap()["thread_source"],
             "subagent"
         );
+    }
+    #[test]
+    fn codex_guardian_review_input_is_not_a_user_turn() {
+        let mut session = SessionUpsert {
+            agent: "codex".into(),
+            ..Default::default()
+        };
+        let message = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":">>> APPROVAL REQUEST START"},
+            {"type":"input_text","text":"[1] user: ship it"}]}});
+        for (source, expected) in [
+            ("guardian_review", "system_note"),
+            ("subagent", "user_message"),
+        ] {
+            parse_record(
+                &mut session,
+                json!({"type":"session_meta","payload":{"id":source,"session_id":"parent","parent_thread_id":"parent","thread_source":source}}),
+                "meta",
+            );
+            let events = parse_record(&mut session, message.clone(), "line");
+            assert_eq!(events.len(), 2);
+            assert!(events.iter().all(|e| e.event_type == expected), "{source}");
+            assert_eq!(events[1].content, "[1] user: ship it");
+        }
     }
     #[test]
     fn codex_event_messages_keep_the_original_speaker_and_text() {
