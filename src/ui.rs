@@ -83,6 +83,40 @@ const WRAPPERS: &[&str] = &[
     "user_instructions",
     "ADDITIONAL_METADATA",
 ];
+fn unwrap_prompt(text: &str) -> Option<String> {
+    let tag = |name: &str| {
+        let (_, rest) = text.split_once(&format!("<{name}>"))?;
+        Some(rest.split_once(&format!("</{name}>"))?.0.trim())
+    };
+    if text.starts_with("<command-") {
+        let args = tag("command-args").unwrap_or("");
+        return Some(format!("{} {args}", tag("command-name")?).trim().to_owned());
+    }
+    if let Some(rest) = text.strip_prefix("The user sent a new message while you were working:") {
+        // The footer comes last. A person can type "IMPORTANT:" too.
+        let end = [
+            "\n\nThis is how Claude Code surfaces",
+            "\n\nIMPORTANT: After completing your current task",
+        ]
+        .iter()
+        .find_map(|m| rest.rfind(m));
+        return Some(rest[..end.unwrap_or(rest.len())].trim().to_owned());
+    }
+    if let Some(rest) = text.strip_prefix("# Files mentioned by the user:") {
+        let (files, request) = rest.split_once("\n## My request")?;
+        let (_, request) = request.split_once('\n')?;
+        let names: Vec<_> = files
+            .lines()
+            .filter_map(|l| Some(l.strip_prefix("## ")?.split_once(": ")?.0))
+            .collect();
+        return Some(format!(
+            "{}\n\nAttached: {}",
+            request.trim(),
+            names.join(", ")
+        ));
+    }
+    None
+}
 fn classify_prompt(raw: &str) -> Prompt {
     let mut text = raw.to_owned();
     for tag in WRAPPERS {
@@ -96,6 +130,10 @@ fn classify_prompt(raw: &str) -> Prompt {
     }
     if text.is_empty() {
         return Prompt::Empty;
+    }
+    // Harnesses wrap what a person typed. Show it as they typed it.
+    if let Some(typed) = unwrap_prompt(text) {
+        return Prompt::Typed(typed);
     }
     for (prefix, label) in [
         ("[bb message from", "From another agent"),
@@ -120,7 +158,6 @@ fn classify_prompt(raw: &str) -> Prompt {
         ("Stop hook feedback:", "Hook message"),
         ("[SYSTEM NOTIFICATION", "Background task finished"),
         ("<local-command", "Local command"),
-        ("<command-", "Slash command"),
         ("<turn_aborted", "Turn interrupted"),
         ("[Request interrupted", "Turn interrupted"),
         ("[Image:", "Image attached"),
@@ -128,8 +165,8 @@ fn classify_prompt(raw: &str) -> Prompt {
         ("<bitter-memory-l0", "Memory context"),
         ("Tool loaded.", "Tools loaded"),
         (
-            "The user sent a new message while you were working",
-            "Prompt delivered mid-turn",
+            "This session is being continued from a previous conversation",
+            "Context summarized",
         ),
     ];
     for (prefix, label) in MARKERS {
@@ -181,6 +218,15 @@ fn arguments(call: &Value) -> Value {
     call.clone()
 }
 fn headline(args: &Value) -> String {
+    if let Some(questions) = args["questions"].as_array() {
+        let asked: Vec<_> = questions
+            .iter()
+            .filter_map(|q| q["question"].as_str())
+            .collect();
+        if !asked.is_empty() {
+            return one_line(&asked.join(" "), 600);
+        }
+    }
     const KEYS: &[&str] = &[
         "command",
         "cmd",
@@ -587,11 +633,32 @@ fn outline(c: &Connection, id: &str) -> Result<(Vec<Item>, usize)> {
     Ok(out.finish())
 }
 
+/// A prompt as a title: one line, without Markdown marks or link targets.
+fn prompt_title(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text.trim_start_matches(['#', ' ', '\n']);
+    while let Some(i) = rest.find("](") {
+        let Some(end) = rest[i..].find(')') else {
+            break;
+        };
+        match rest[..i].rfind('[') {
+            Some(open) => {
+                out.push_str(&rest[..open]);
+                out.push_str(&rest[open + 1..i]);
+            }
+            None => out.push_str(&rest[..i + end + 1]),
+        }
+        rest = &rest[i + end + 1..];
+    }
+    out.push_str(rest);
+    one_line(&out, 140)
+}
+
 /// Titles only change as a session grows, so remember them by event count.
 static TITLES: LazyLock<Mutex<HashMap<String, (i64, String)>>> = LazyLock::new(Mutex::default);
 fn title(c: &Connection, id: &str, stored: &str, events: i64) -> Result<String> {
     if !stored.trim().is_empty() {
-        return Ok(one_line(stored, 140));
+        return Ok(prompt_title(stored));
     }
     if let Some((n, t)) = TITLES.lock().unwrap().get(id) {
         // A title from the first prompt is final; a generated one may improve.
@@ -620,11 +687,11 @@ fn title(c: &Connection, id: &str, stored: &str, events: i64) -> Result<String> 
             while let Some(r) = rows.next()? {
                 match classify_prompt(&r.get::<_, String>(0)?) {
                     Prompt::Typed(t) => {
-                        found = one_line(&t, 140);
+                        found = prompt_title(&t);
                         break;
                     }
                     // Without a typed prompt, name the session by its relayed task.
-                    Prompt::Relayed(_, t) if found.is_empty() => found = one_line(&t, 140),
+                    Prompt::Relayed(_, t) if found.is_empty() => found = prompt_title(&t),
                     _ => {}
                 }
             }
@@ -685,9 +752,6 @@ pub struct Sessions {
     agent: Option<String>,
     host: Option<String>,
     project: Option<String>,
-    parent: Option<String>,
-    /// Include sessions nobody prompted, such as harness probes.
-    all: Option<bool>,
     offset: Option<i64>,
     limit: Option<i64>,
 }
@@ -713,6 +777,14 @@ pub fn sessions(db: &Db, p: Sessions) -> Result<Value> {
     };
     Ok(json!({"now":now(),"sessions":found,"next":next}))
 }
+/// Read the newest sessions once, which leaves their titles in memory.
+pub fn recent(db: &Db) -> Result<()> {
+    let newest = Sessions {
+        limit: Some(200),
+        ..Sessions::default()
+    };
+    sessions(db, newest).map(drop)
+}
 fn session_page(
     c: &Connection,
     p: &Sessions,
@@ -721,43 +793,28 @@ fn session_page(
 ) -> Result<(Vec<Value>, bool)> {
     let mut rows = objects(
         c,
-        &format!(
-            "WITH links AS MATERIALIZED (
-                SELECT {PARENT} parent,count(*) n FROM sessions
-                WHERE event_count>0 AND {PARENT} IS NOT NULL GROUP BY 1)
-             SELECT s.session_id,s.host,s.agent,s.project,s.branch,s.title,s.started_at,
-                s.last_event_at,s.event_count,s.turn_count,coalesce(l.n,0) children,
-                json_extract(s.metadata_json,'$.thread_source') source
-             FROM sessions s LEFT JOIN links l ON l.parent=s.session_id
+        "SELECT s.session_id,s.host,s.agent,s.project,s.title,s.started_at,s.last_event_at,
+                s.event_count,json_extract(s.metadata_json,'$.thread_source') source
+             FROM sessions s
              WHERE s.event_count>0 AND (?1 IS NULL OR s.agent=?1) AND (?2 IS NULL OR s.host=?2)
                 AND (?3 IS NULL OR s.project=?3)
-                AND (?7 OR ?4 IS NOT NULL
-                    OR (s.turn_count>0 AND s.project<>'provider-maintenance-workspace'))
-                AND CASE WHEN ?4 IS NULL THEN
-                    json_extract(s.metadata_json,'$.parent_session_id') IS NULL OR NOT EXISTS(
-                        SELECT 1 FROM sessions p WHERE p.event_count>0
-                        AND p.session_id=json_extract(s.metadata_json,'$.parent_session_id'))
-                    ELSE json_extract(s.metadata_json,'$.parent_session_id')=?4 END
-             ORDER BY s.last_event_at DESC,s.session_id LIMIT ?5 OFFSET ?6"
-        ),
+                AND s.turn_count>0 AND s.project<>'provider-maintenance-workspace'
+                AND (json_extract(s.metadata_json,'$.parent_session_id') IS NULL OR NOT EXISTS(
+                    SELECT 1 FROM sessions p WHERE p.event_count>0
+                    AND p.session_id=json_extract(s.metadata_json,'$.parent_session_id')))
+             ORDER BY s.last_event_at DESC,s.session_id LIMIT ?4 OFFSET ?5",
         params![
             given(&p.agent),
             given(&p.host),
             given(&p.project),
-            given(&p.parent),
             limit + 1,
-            offset,
-            p.all.unwrap_or(false)
+            offset
         ],
     )?;
     let more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
     add_titles(c, &mut rows)?;
-    if let Some(parent) = given(&p.parent) {
-        name_children(c, parent, &mut rows)?;
-    } else if !p.all.unwrap_or(false) {
-        rows.retain(|r| r["title"] != "" || r["event_count"].as_i64() > Some(PROBE_EVENTS));
-    }
+    rows.retain(|r| r["title"] != "" || r["event_count"].as_i64() > Some(PROBE_EVENTS));
     Ok((rows, more))
 }
 
@@ -786,7 +843,6 @@ pub fn session(db: &Db, p: Session) -> Result<Value> {
     let version: String = tx.query_row(
         &format!(
             "SELECT s.event_count||'.'||length(s.title)||'.'||coalesce(s.summary_through_seq,0)
-                ||'.'||(SELECT count(*) FROM episodes e WHERE e.session_id=s.session_id)
                 ||'.'||(SELECT count(*)||'.'||coalesce(sum(event_count),0) FROM sessions
                     WHERE event_count>0 AND {PARENT}=?1)
              FROM sessions s WHERE s.session_id=?1"
@@ -809,72 +865,20 @@ pub fn session(db: &Db, p: Session) -> Result<Value> {
     )?;
     add_titles(&tx, &mut children)?;
     name_children(&tx, &p.id, &mut children)?;
-    // Codex counts cached tokens as input; the other harnesses report them apart.
-    let codex = found[0]["agent"] == "codex";
-    let context = if codex {
-        "coalesce(input_tokens,0)"
-    } else {
-        "coalesce(input_tokens,0)+coalesce(cache_read_tokens,0)+coalesce(cache_write_tokens,0)"
-    };
-    let usage = objects(
-        &tx,
-        &format!(
-            "SELECT ts_ms ts,model,{context} context,output_tokens output,cost_usd cost
-             FROM event_usage WHERE session_id=? AND coalesce(model,'')<>'<synthetic>'
-             ORDER BY ts_ms"
-        ),
-        [&p.id],
-    )?;
-    let episodes = objects(
-        &tx,
-        "SELECT from_seq,to_seq,topic,summary FROM episodes WHERE session_id=? ORDER BY from_seq",
-        [&p.id],
-    )?;
     let (items, hidden) = outline(&tx, &p.id)?;
     Ok(
-        json!({"now":now(),"version":version,"session":found[0],"children":children,"usage":usage,
-        "episodes":episodes,"items":items,"hidden":hidden}),
+        json!({"now":now(),"version":version,"session":found[0],"children":children,
+        "items":items,"hidden":hidden}),
     )
 }
 
 #[derive(Deserialize)]
-pub struct Fleet {
-    pub hours: Option<i64>,
+pub struct Usage {
+    hours: Option<i64>,
 }
-pub fn fleet(db: &Db, p: Fleet) -> Result<Value> {
+pub fn usage(db: &Db, p: Usage) -> Result<Value> {
     let c = db.conn()?;
-    let hours = p.hours.unwrap_or(24).clamp(1, 24 * 7);
-    let bin = hours * 3_600_000 / 144;
-    let to = now();
-    let from = to - hours * 3_600_000;
-    let mut active = objects(
-        &c,
-        &format!(
-            "SELECT session_id,host,agent,project,title,started_at,last_event_at,event_count,
-             turn_count,{PARENT} parent FROM sessions
-             WHERE last_event_at>=? AND turn_count>0 AND project<>'provider-maintenance-workspace'
-             ORDER BY last_event_at DESC LIMIT 600"
-        ),
-        [from],
-    )?;
-    add_titles(&c, &mut active)?;
-    active.retain(|r| {
-        r["title"] != "" || !r["parent"].is_null() || r["event_count"].as_i64() > Some(PROBE_EVENTS)
-    });
-    let mut bins: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
-    let mut st = c.prepare(
-        "SELECT session_id,(ts_ms-?1)/?2,count(*) FROM events INDEXED BY events_dimensions
-         WHERE ts_ms>=?1 AND ts_ms<=?3 AND event_type<>'system_note' GROUP BY 1,2 ORDER BY 2",
-    )?;
-    let mut rows = st.query(params![from, bin, to])?;
-    while let Some(r) = rows.next()? {
-        bins.entry(r.get(0)?)
-            .or_default()
-            .push((r.get(1)?, r.get(2)?));
-    }
-    for s in &mut active {
-        s["bins"] = json!(bins.get(s["session_id"].as_str().unwrap_or("")));
-    }
+    let from = now() - p.hours.unwrap_or(24).clamp(1, 24 * 7) * 3_600_000;
     let usage = objects(
         &c,
         "SELECT s.agent,u.model,count(*) calls,
@@ -895,15 +899,12 @@ pub fn fleet(db: &Db, p: Fleet) -> Result<Value> {
          FROM sessions GROUP BY 1,2 HAVING sessions>0 ORDER BY host,latest DESC",
         [],
     )?;
-    Ok(json!({"now":to,"from":from,"bin":bin,"sessions":active,"usage":usage,"sources":sources}))
+    Ok(json!({"now":now(),"usage":usage,"sources":sources}))
 }
 
 #[derive(Deserialize)]
 pub struct Find {
     q: String,
-    agent: Option<String>,
-    host: Option<String>,
-    project: Option<String>,
 }
 /// Plain words match as typed, with the last one as a prefix. Quotes and FTS
 /// operators pass through.
@@ -936,7 +937,6 @@ pub fn find(db: &Db, p: Find) -> Result<Value> {
         return Ok(json!({"sessions":[],"events":[]}));
     }
     let c = db.conn()?;
-    let args = params![query, given(&p.agent), given(&p.host), given(&p.project)];
     // People look for what was said, and recently. Rank is negative, so scale it:
     // prompts and replies weigh more, and 90 days halves a match.
     // Control characters mark matches, since code is full of brackets.
@@ -945,30 +945,22 @@ pub fn find(db: &Db, p: Find) -> Result<Value> {
         "SELECT s.session_id,s.agent,s.host,s.project,s.title,s.last_event_at,s.event_count,
             snippet(sessions_fts,-1,char(1),char(2),'…',18) snippet
          FROM sessions_fts JOIN sessions s ON s.rowid=sessions_fts.rowid
-         WHERE sessions_fts MATCH ?1 AND s.event_count>0 AND (?2 IS NULL OR s.agent=?2)
-            AND (?3 IS NULL OR s.host=?3) AND (?4 IS NULL OR s.project=?4)
+         WHERE sessions_fts MATCH ?1 AND s.event_count>0
          ORDER BY sessions_fts.rank LIMIT 8",
-        args,
+        [&query],
     )?;
     let mut events = objects(
         &c,
         "SELECT e.session_id,e.seq,e.event_type,e.tool_name,e.ts_ms,s.agent,s.host,s.project,
             s.title,s.event_count,snippet(events_fts,0,char(1),char(2),'…',22) snippet
          FROM events_fts JOIN events e ON e.id=events_fts.rowid JOIN sessions s USING(session_id)
-         WHERE events_fts MATCH ?1 AND e.event_type<>'system_note' AND (?2 IS NULL OR s.agent=?2)
-            AND (?3 IS NULL OR s.host=?3) AND (?4 IS NULL OR s.project=?4)
+         WHERE events_fts MATCH ?1 AND e.event_type<>'system_note'
          ORDER BY events_fts.rank
             * CASE e.event_type WHEN 'user_message' THEN 2.0 WHEN 'assistant_message' THEN 1.6
                 WHEN 'tool_call' THEN 1.1 ELSE 1.0 END
-            / (1.0+max(0,?5-e.ts_ms)/7776000000.0)
+            / (1.0+max(0,?2-e.ts_ms)/7776000000.0)
          LIMIT 80",
-        params![
-            query,
-            given(&p.agent),
-            given(&p.host),
-            given(&p.project),
-            now()
-        ],
+        params![query, now()],
     )?;
     let mut seen = std::collections::HashSet::new();
     events.retain(|e| seen.insert(format!("{}{}", e["session_id"], e["snippet"])));
@@ -1019,6 +1011,30 @@ mod tests {
         assert_eq!(
             classify_prompt("[bb message from thread:thr_1]\nreview it"),
             Prompt::Relayed("From another agent", "review it".into())
+        );
+        for (raw, typed) in [
+            (
+                "<command-message>doctor</command-message>\n<command-name>/doctor</command-name>\n<command-args>now</command-args>",
+                "/doctor now",
+            ),
+            (
+                "The user sent a new message while you were working:\nfaster\n\nIMPORTANT: keep the index\n\nThis is how Claude Code surfaces messages",
+                "faster\n\nIMPORTANT: keep the index",
+            ),
+            (
+                "# Files mentioned by the user:\n\n## a.png: /tmp/a.png\n\n## My request for Codex:\ncrop it",
+                "crop it\n\nAttached: a.png",
+            ),
+        ] {
+            assert_eq!(classify_prompt(raw), Prompt::Typed(typed.into()));
+        }
+        assert_eq!(
+            prompt_title("# Run [$core:tidy](/x/SKILL.md) on (a) [b] and [docs](https://d)"),
+            "Run $core:tidy on (a) [b] and docs"
+        );
+        assert_eq!(
+            headline(&json!({"questions":[{"question":"Ship it?"}]})),
+            "Ship it?"
         );
         assert!(matches!(
             classify_prompt("<task-notification>\n<task-id>1"),
@@ -1331,15 +1347,7 @@ mod tests {
         };
         let roots = sessions(&db, Sessions::default())?;
         assert_eq!(ids(&roots), ["p", "o"]);
-        assert_eq!(roots["sessions"][0]["children"], 1);
-        let nested = sessions(
-            &db,
-            Sessions {
-                parent: Some("p".into()),
-                ..Default::default()
-            },
-        )?;
-        assert_eq!(ids(&nested), ["c"]);
+        assert_eq!(open(&db, "p")?["children"][0]["session_id"], "c");
         assert_eq!(open(&db, "p")?["children"][0]["title"], "check locks");
         Ok(())
     }
@@ -1373,9 +1381,6 @@ mod tests {
             &db,
             Find {
                 q: "llama-sw cach".into(),
-                agent: None,
-                host: None,
-                project: None,
             },
         );
         assert!(hits?["events"].as_array().unwrap().is_empty());
@@ -1383,9 +1388,6 @@ mod tests {
             &db,
             Find {
                 q: "llama-swap cach".into(),
-                agent: None,
-                host: None,
-                project: None,
             },
         )?;
         assert_eq!(hits["events"][0]["seq"], 1);
@@ -1394,7 +1396,7 @@ mod tests {
             .unwrap()
             .contains("[\u{1}cache\u{2}]"));
         assert_eq!(
-            fleet(&db, Fleet { hours: None })?["sources"][0]["host"],
+            usage(&db, Usage { hours: None })?["sources"][0]["host"],
             "h"
         );
         Ok(())

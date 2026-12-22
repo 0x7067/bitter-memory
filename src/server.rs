@@ -125,17 +125,11 @@ pub async fn serve(c: Config, bind: std::net::SocketAddr) -> anyhow::Result<()> 
             }
         });
     }
-    // The UI's week view reads index pages spread over a large file, which takes
-    // many seconds from a cold disk. Reading them now and then keeps them cached.
+    // Working out titles takes seconds the first time, so do it before anyone looks.
     let db = app.db.clone();
-    tokio::spawn(async move {
-        loop {
-            let db = db.clone();
-            let week = move || crate::ui::fleet(&db, crate::ui::Fleet { hours: Some(168) });
-            if let Ok(Err(err)) = tokio::task::spawn_blocking(week).await {
-                tracing::warn!(%err,"reading recent activity for the UI failed")
-            }
-            tokio::time::sleep(Duration::from_secs(300)).await;
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = ui::recent(&db) {
+            tracing::warn!(%err,"preparing the session list failed")
         }
     });
     let routes = Router::new()
@@ -197,9 +191,9 @@ pub async fn serve(c: Config, bind: std::net::SocketAddr) -> anyhow::Result<()> 
             }),
         )
         .route(
-            "/v1/ui/fleet",
-            get(|State(s): State<App>, Query(p): Query<ui::Fleet>| {
-                work(s, move |db| ui::fleet(&db, p))
+            "/v1/ui/usage",
+            get(|State(s): State<App>, Query(p): Query<ui::Usage>| {
+                work(s, move |db| ui::usage(&db, p))
             }),
         )
         .route(

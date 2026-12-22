@@ -20,9 +20,10 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
 - `bm serve [--bind 0.0.0.0:8420] [--db PATH] [--token TOKEN]`
   - Runs the central HTTP/JSON API server + background idle consolidator (L1 summaries + L0 cache maintenance).
   - Serves the built-in web trace browser at `/ui`, a page with no build step or external assets (`ui/index.html`, `ui/app.js`, `ui/app.css`, embedded in the binary).
-    - The home view draws every session as a bar in its host's lane, with token use by model and any source that has gone quiet.
-    - A session view pairs each call with its result, folds routine calls, and draws model, tool, subagent and waiting time on one timeline. Search results open the exact event.
-    - The browser reads view models from `GET /v1/ui/{fleet,sessions,session,find}` (`src/ui.rs`), which are read-only and need the bearer token. They exist for this page and can change with it; other clients should use the tools API.
+    - The home page is one list of sessions: those working now, then each day. Runs under 2 minutes, mostly tests and app-generated requests, fold into one line per day.
+    - A session reads as a conversation: each prompt, one line for the work it caused, then the reply. The line opens to the commentary, thoughts and calls, each call paired with its result. Search results open the exact event.
+    - The usage page lists tokens by model and when each agent on each machine was last heard from.
+    - The browser reads view models from `GET /v1/ui/{sessions,session,usage,find}` (`src/ui.rs`), which are read-only and need the bearer token. They exist for this page and can change with it; other clients should use the tools API.
     - Tailnet clients (`100.64.0.0/10`) fetch the token automatically from `/ui/token`; other clients enter it in the page or pass `?token=` once, stored in browser local storage.
 - `bm mcp`
   - Runs the stdio JSON-RPC 2.0 MCP server exposing the 9 closed-loop memory tools.
