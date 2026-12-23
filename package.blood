@@ -7,7 +7,7 @@ Package {
     ffi: Ffi {
         symbols: ["sqlite3_*", "bm_sqlite_*", "memcpy", "strlen"]
         common: Link {
-            c_sources: ["vendor/sqlite/sqlite3.c"]
+            c_sources: ["vendor/sqlite/build.c"]
             c_flags: [
                 "-O2",
                 "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",

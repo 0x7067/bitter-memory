@@ -4,18 +4,19 @@ namespace bm
 
 pub struct Client { pub config: Config }
 
-pub bundle Remote = { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
-pub bundle Host = { Remote, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, sqlite.Lib }
+pub bundle Host = { web.Ways, std.sys.Stdio, std.sys.Env, sqlite.Lib }
 
 const REQUEST_MS: u64 = 120_000
 
 priv fn Client.is_local(c: Client) -> bool { c.config.server_url.is_empty() }
 
-priv fn Client.request(c: Client, path: str, body: Option<str>, timeout_ms: u64) -> std.json.Value needs { Remote } fails { Error } {
+priv fn Client.request(c: Client, path: str, body: Option<str>, timeout_ms: u64) -> std.json.Value needs { web.Ways } fails { Error } {
     let base = c.config.server_url.clone()
     while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
     let small = path == "/v1/tools/cache_get"
-    let got = web.send(web.Call { url: "$base$path", json: body.clone(), bearer: c.config.token.clone(), timeout_ms })?
+    let got = web.send(web.Call {
+        url: "$base$path", json: body.clone(), bearer: c.config.token.clone(), timeout_ms, proxy: c.config.proxy.clone(), scratch: c.config.cache_dir.clone(),
+    })?
     if got.status < 200 || got.status > 299 {
         let code = got.status
         let status = "$code ${http.reason(code)}"

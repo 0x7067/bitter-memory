@@ -39,6 +39,8 @@ pub const MAX_BODY: u64 = 134_217_728
 const READ_MS: u64 = 60_000
 /// Connections answered at once; more wait their turn.
 const WORKERS: u64 = 48
+/// Give memory back after a request or an answer of more bytes than this.
+const LARGE: u64 = 262_144
 const LISTENER: std.sys.Token = std.sys.Token { raw: 1 }
 const SIGNAL: std.sys.Token = std.sys.Token { raw: 2 }
 
@@ -99,11 +101,14 @@ priv fn answer_all(conns: std.sync.Channel<i32>) needs { Routes, Sockets } {
 }
 
 priv fn serve_one(move conn: std.os.Fd) needs { Routes, Sockets } {
-    let _ = try exchange(conn)
+    let bytes = try { exchange(conn)? } catch { _ => 0 }
     std.sys.Net.close_quiet(move conn)
+    // Each worker keeps what its largest answer needed, which adds up over all of them.
+    if bytes > LARGE { let _ = std.mem.trim_heap() }
 }
 
-priv fn exchange(conn: std.os.Fd) needs { Routes, Sockets } fails { std.sys.IoError } {
+/// Answers one request, and says how many bytes went either way.
+priv fn exchange(conn: std.os.Fd) -> u64 needs { Routes, Sockets } fails { std.sys.IoError } {
     let peer: Option<u32> = try { .Some(std.os.peer_addr(conn)?) } catch { _ => .None }
     std.sys.Net.set_nonblocking(conn, true)?
     let ready = std.sys.Poll.open()?
@@ -111,14 +116,17 @@ priv fn exchange(conn: std.os.Fd) needs { Routes, Sockets } fails { std.sys.IoEr
     std.sys.Poll.register_fd(mut ready, conn.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
     let line = Line { rx: std.bytes.Bytes.new(), until: std.sys.Clock.now() + READ_MS * 1_000_000 }
     let head_only = false
-    let res = try { 
+    let bytes: u64 = 0
+    let res = try {
         let req = read(conn, mut ready, mut line, peer, mut head_only)?
+        bytes += req.body.len()
         Routes.answer(req)
     } catch {
-        Stop.Gone => return,
+        Stop.Gone => return 0,
         Stop.Refuse { status } => empty(status),
         Stop.Io { e } => fail e,
     }
+    bytes += res.body.len()
     std.sys.Net.set_nonblocking(conn, false)?
     std.sys.Net.send(conn, render(res, head_only).view_of())?
     std.sys.Net.shutdown_write(conn)?
@@ -126,6 +134,7 @@ priv fn exchange(conn: std.os.Fd) needs { Routes, Sockets } fails { std.sys.IoEr
     std.sys.Net.set_nonblocking(conn, true)?
     line.until = std.sys.Clock.now() + 2_000_000_000
     let _ = try drain(conn, mut ready, mut line)
+    bytes
 }
 
 priv fn drain(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line) needs { Sockets } fails { Stop } {
@@ -188,8 +197,8 @@ priv fn read(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, peer: O
         while line.rx.len() < end + head.content_length { more(conn, mut ready, mut line)? }
         body.push_bytes(line.rx.view_range(end, end + head.content_length))
     }
-    let target = span_text(line.rx, head.target)
-    let path_len = head.path_len.to_u64()
+    let target = origin_form(span_text(line.rx, head.target))
+    let path_len = std.text.find(target, "?") ?? target.len()
     Request {
         method: match head.method { .Get | .Head => "GET", .Post => "POST", _ => "other" },
         path: target[0..path_len].clone(),
@@ -199,6 +208,15 @@ priv fn read(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, peer: O
         peer,
         body: try { std.text.from_utf8_slice(body.view_of())? } catch { _ => fail Stop.Refuse { status: 400 } },
     }
+}
+
+/// `target` without the scheme and host that a proxy may leave in front of the path.
+priv fn origin_form(target: str) -> str {
+    let scheme: str = target[0..std.num.min(target.len(), 7)].clone()
+    if std.text.ascii_lower_str(scheme) != "http://" { return target.clone() }
+    let slash = bm.text.find(target, "/", 7) ?? target.len()
+    let query = bm.text.find(target, "?", 7) ?? target.len()
+    if slash < query { target[slash..target.len()].clone() } else { "/${target[query..target.len()]}" }
 }
 
 priv fn header(rx: std.bytes.Bytes, head: http.RequestHead, name: str) -> str {

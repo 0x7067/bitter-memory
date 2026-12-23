@@ -42,6 +42,8 @@ pub fn remote_api_spool_recovery_and_offline_context(h: Home) needs { World } fa
         let got = h.run_env(["tool", "cache_get"], "{\"project\":\"demo\",\"key\":\"build\"}", vars)?
         same(at(got, ["entries", "0", "value"])?, "\"release\"", "value")?
         same(at(got, ["truncated"])?, "false", "truncated")?
+        // Agents in a sandbox may reach the server only through a proxy.
+        same(at(h.run_env(["status"], "", ["BM_SERVER_URL=http://memory.invalid", "BM_TOKEN=test", "http_proxy=${s.url}"])?, ["events"])?, "1", "events through a proxy")?
         let first = h.run_env(START, hook, vars)?
         holds(text_at(first, FACTS)?, "release [s:1-1]")?
         live = .Some(first)

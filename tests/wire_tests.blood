@@ -9,3 +9,10 @@ pub fn answer_next(listener: std.os.Fd) needs { Routes, Sockets } fails { std.sy
     let _ = std.sys.Poll.wait(mut ready, mut events, .None)?
     serve_one(std.sys.Net.accept_nonblocking(listener)?)
 }
+
+test "a full URL as the request target means its path" {
+    let cases: Vec<(str, str)> = [
+        ("/ui?x=http://a/b", "/ui?x=http://a/b"), ("http://memory:8420/v1/stats?a=/b", "/v1/stats?a=/b"), ("HTTP://memory", "/"), ("http://memory?a=/b", "/?a=/b"),
+    ]
+    for c in cases { assert origin_form(c.0) == c.1 }
+}

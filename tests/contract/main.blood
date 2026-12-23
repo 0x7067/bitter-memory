@@ -47,14 +47,18 @@ const NAMES: [str; 18] = [
 ]
 
 fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, bm.sqlite.C } {
+    provide { std.sys.Host, std.os.Libc, bm.sqlite.C, bench.Usage } {
         let args = std.os.args()
+        if !args.is_empty() && args[0] == "bench" { return bench.main(args[1..args.len()].to_vec()) }
+        if args.len() == 2 && args[0] == "receive" {
+            provide { std.tasks.PoolTasks, bench.Receiver(args[1].clone()) } { return serve_routes() }
+        }
         if args.len() == 3 && args[0] == "model" {
             let kind = if args[1] == "dated" { Model.Dated } else { Model.Checked }
-            provide { std.tasks.PoolTasks, FakeModel(kind, args[2].clone()) } { return serve_model() }
+            provide { std.tasks.PoolTasks, FakeModel(kind, args[2].clone()) } { return serve_routes() }
         }
         if args.is_empty() {
-            std.sys.Stdio.eprintln("usage: contract <path to bm> [name filter]")
+            std.sys.Stdio.eprintln("usage: contract <path to bm> [name filter] | bench")
             return 2
         }
         let filter = if args.len() > 1 { args[1].clone() } else { "" }
@@ -88,13 +92,14 @@ fn main() -> u8 {
     }
 }
 
-priv fn temp_dir() -> str needs { World } fails { bm.Error } {
+pub fn temp_dir() -> str needs { World } fails { bm.Error } {
     let dir = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/bm-contract-${bm.files.unique()?}"
     try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail bm.Error.io(e) }
     dir
 }
 
-priv fn serve_model() -> u8 needs { World, bm.wire.Routes, std.sys.Signals, std.tasks.Tasks } {
+/// Serves the layer's `Routes` until told to stop, after printing the address.
+pub fn serve_routes() -> u8 needs { World, bm.wire.Routes, std.sys.Signals, std.tasks.Tasks } {
     try {
         let signals = bm.wire.stop_signals()?
         defer { let _ = try signals.close() }

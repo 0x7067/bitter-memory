@@ -70,6 +70,9 @@ pub fn config_overrides_and_hook_adapters(h: Home) needs { World } fails { bm.Er
     same(h.rows("SELECT count(*) FROM events WHERE tool_name='build' AND event_type='tool_result' AND content='OK'")?, "[[6]]", "results")?
     same(at(h.run_env(["status"], "", ["BM_DB_PATH=${h.dir}/override.sqlite"])?, ["events"])?, "0", "events")?
     bm.ensure(h.has("override.sqlite"), "BM_DB_PATH was not used")?
+    // A bare name means the current directory.
+    same(at(h.run_env(["status"], "", ["BM_DB_PATH=bare.sqlite"])?, ["events"])?, "0", "events")?
+    bm.ensure(h.has("bare.sqlite"), "a bare BM_DB_PATH was not created in the current directory")?
 }
 
 pub fn verbatim_unicode_paging(h: Home) needs { World } fails { bm.Error } {

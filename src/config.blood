@@ -18,6 +18,8 @@ pub struct Config {
     pub l0_cache_ttl_secs: u64 = 60
     pub l0_cache_max_stale_secs: u64 = 3600
     pub hook_timeout_ms: u64 = 1500
+    /// The proxy for `http://` requests, from the environment only.
+    pub proxy: str = ""
 }
 
 /// The directory an XDG variable names, or its default under the home directory.
@@ -61,6 +63,9 @@ pub fn Config.load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Error }
         if std.sys.Env.var("BM_${std.text.ascii_upper_str(name)}") is .Some(value) {
             c.set(name, if Config.is_count(name) { count(value) } else { .Text { v: value } }, "BM_${std.text.ascii_upper_str(name)}")?
         }
+    }
+    for name in ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
+        if c.proxy.is_empty() { c.proxy = std.sys.Env.var(name) ?? "" }
     }
     c.db_path = files.expand(c.db_path)?
     c.spool_dir = files.expand(c.spool_dir)?

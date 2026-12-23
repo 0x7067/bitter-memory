@@ -33,6 +33,12 @@ pub fn name(path: str) -> str {
 
 pub fn parent(path: str) -> str { std.path.parent(path) ?? "" }
 
+/// The directory that holds `path`, which for a bare name is the current one.
+pub fn folder(path: str) -> str {
+    let dir = parent(path)
+    if dir.is_empty() { "." } else { dir }
+}
+
 /// `name(path)` up to its last dot, keeping a leading dot.
 pub fn stem(path: str) -> str {
     let base = name(path)
@@ -74,13 +80,13 @@ pub fn read(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { b
 /// Replaces `path` with `bytes`, readable only by the user, and returns once both the file and its
 /// name are on disk.
 pub fn replace(path: str, bytes: [u8]) needs { Disk } fails { bm.Error } {
-    let temp = join(parent(path), ".tmp-${unique()?}")
+    let temp = join(folder(path), ".tmp-${unique()?}")
     try { publish(path, temp, bytes, true)? } catch { e => fail bm.Error.io(e) }
 }
 
 /// Like `replace`, but fails if `path` exists.
 pub fn create(path: str, bytes: [u8]) needs { Disk } fails { bm.Error } {
-    let temp = join(parent(path), ".tmp-${unique()?}")
+    let temp = join(folder(path), ".tmp-${unique()?}")
     try { publish(path, temp, bytes, false)? } catch { e => fail bm.Error.io(e) }
 }
 
@@ -90,7 +96,7 @@ pub fn unique() -> str needs { std.sys.Random } fails { bm.Error } {
 }
 
 priv fn publish(path: str, temp: str, bytes: [u8], over: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let dir = parent(path)
+    let dir = folder(path)
     std.sys.Fs.make_dir_all(dir)?
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
     let failed: Option<std.sys.IoError> = try {
@@ -122,7 +128,7 @@ pub linear struct Lock { priv fd: std.os.Fd }
 /// process holds it.
 pub fn lock(path: str, wait: bool) -> Option<Lock> needs { std.sys.Fs } fails { bm.Error } {
     try {
-        std.sys.Fs.make_dir_all(parent(path))?
+        std.sys.Fs.make_dir_all(folder(path))?
         let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
         errdefer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.lock(fd, if wait { .Exclusive } else { .ExclusiveNonBlocking })?

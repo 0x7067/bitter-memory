@@ -2,7 +2,7 @@
 /// model behind an OpenAI-style chat endpoint.
 namespace bm.summarizer
 
-pub bundle Work = { bm.db.Store, bm.Remote, std.sys.Process, std.sys.Stdio }
+pub bundle Work = { bm.db.Store, bm.web.Ways, std.sys.Stdio }
 
 /// Most live automatic facts per project, and most proposals looked at per reply.
 const SCOPE_LIMIT: u64 = 8
@@ -275,8 +275,8 @@ priv fn one(c: bm.Config, url: str, id: str) -> bool needs { Work } fails { bm.E
         ("messages", bm.json.list([message("system", SYSTEM), message("user", bm.json.text(evidence))])),
         ("response_format", bm.json.obj([("type", bm.json.s("json_object"))])),
     ]))
-    let call = bm.web.Call { url: url.clone(), json: .Some(body), bearer: c.llm_api_key.clone(), timeout_ms: REPLY_MS }
-    let got = if url.starts_with("https://") { bm.web.send_tls(call, bm.files.parent(c.db_path))? } else { bm.web.send(call)? }
+    let call = bm.web.Call { url: url.clone(), json: .Some(body), bearer: c.llm_api_key.clone(), timeout_ms: REPLY_MS, proxy: c.proxy.clone(), scratch: bm.files.folder(c.db_path) }
+    let got = bm.web.send(call)?
     bm.ensure(got.status < 400, "$url answered ${got.status} ${http.reason(got.status)}")?
     let reply = bm.json.parse(got.body)?
     let text: Option<str> = if reply.get_view("choices") is .Some(all) && all.at_view(0) is .Some(first) && bm.json.path(first, ["message", "content"]) is .Some(x) { x.as_str() } else { .None }

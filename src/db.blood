@@ -14,7 +14,7 @@ const VERSION: i64 = 3
 /// Creates the database at `path`, or brings an older one up to date.
 pub fn open(path: str) needs { Store } fails { bm.Error } {
     try {
-        std.sys.Fs.make_dir_all(bm.files.parent(path))?
+        std.sys.Fs.make_dir_all(bm.files.folder(path))?
         std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)?)
     } catch { e => fail bm.Error.io(e) }
     with(path) { d =>

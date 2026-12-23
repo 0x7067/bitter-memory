@@ -31,10 +31,13 @@ priv fn override(mut env: Vec<str>, extra: [str]) {
     }
 }
 
+/// Starts `bin` in the directory its `HOME` names.
 pub fn spawn(bin: str, args: [str], env: Vec<str>) -> std.sys.IoChild needs { World } fails { bm.Error } {
     let list: Vec<str> = []
     for a in args { list.push(a.clone()) }
-    let cmd = std.sys.Command { program: bin.clone(), args: list, cwd: "", env: .Some(env.clone()), stdout: .Capture, stderr: .Capture, timeout_ns: 60_000_000_000 }
+    let cwd: str = ""
+    for e in env { if e.starts_with("HOME=") { cwd = e[5..e.len()].clone() } }
+    let cmd = std.sys.Command { program: bin.clone(), args: list, cwd, env: .Some(env.clone()), stdout: .Capture, stderr: .Capture, timeout_ns: 60_000_000_000 }
     try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { e => fail bm.Error.io(e) }
 }
 
