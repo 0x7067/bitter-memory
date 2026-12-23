@@ -249,16 +249,13 @@ fn headline(args: std.json.Value) -> str {
     one_line(bm.json.text(args), PREVIEW_CHARS)
 }
 
-/// A tool's output, which is plain text or a JSON list of text parts.
-priv fn output_text(raw: str) -> str {
-    if raw.starts_with("[") {
-        let v: Option<std.json.Value> = try bm.json.parse(raw)
-        if v is .Some(parts) {
-            let texts = strings(parts, "text")
-            if !texts.is_empty() { return std.text.join(texts, "") }
-        }
-    }
-    raw.clone()
+/// A tool's output when it is a JSON list of text parts. Any other output is plain text.
+priv fn joined_parts(raw: str) -> Option<str> {
+    if !raw.starts_with("[") { return .None }
+    let v: Option<std.json.Value> = try bm.json.parse(raw)
+    let .Some(parts) = v else { return .None }
+    let texts = strings(parts, "text")
+    if texts.is_empty() { .None } else { .Some(std.text.join(texts, "")) }
 }
 
 /// Whether the output itself says that the call failed. Harnesses that only print a status put it
@@ -295,9 +292,9 @@ struct Item {
     failed: bool = false
 }
 
-priv fn Item.json(x: Item) -> std.json.Value {
+priv fn Item.into_json(move x: Item) -> std.json.Value {
     let f: Vec<(str, std.json.Value)> = [
-        ("seq", bm.json.int(x.seq)), ("ts", bm.json.int(x.ts)), ("kind", bm.json.s(x.kind)), ("text", bm.json.s(x.text)), ("label", bm.json.s(x.label)),
+        ("seq", bm.json.int(x.seq)), ("ts", bm.json.int(x.ts)), ("kind", bm.json.s(x.kind)), ("text", .Str { value: move x.text }), ("label", .Str { value: move x.label }),
     ]
     if x.more { f.push(("more", bm.json.bool(true))) }
     if x.end is .Some(n) { f.push(("end", bm.json.int(n))) }
@@ -307,7 +304,7 @@ priv fn Item.json(x: Item) -> std.json.Value {
         for n in x.rest { all.push(bm.json.int(n)) }
         f.push(("rest", bm.json.list(move all)))
     }
-    if !x.out.is_empty() { f.push(("out", bm.json.s(x.out))) }
+    if !x.out.is_empty() { f.push(("out", .Str { value: move x.out })) }
     if x.failed { f.push(("failed", bm.json.bool(true))) }
     bm.json.obj(move f)
 }
@@ -377,7 +374,7 @@ priv fn Outline.new() -> Outline needs { std.sys.Random } fails { bm.Error } {
     try { Outline { seen: std.SecureMap.new()?, calls: std.SecureMap.new()?, unnamed: std.SecureMap.new()? } } catch { e => fail bm.Error.io(e) }
 }
 
-priv fn digest(a: str, b: str) -> u64 { std.crypto.siphash13(a.len(), 0, "$a$b") }
+priv fn digest(a: str, b: str) -> u64 { std.crypto.siphash13(std.crypto.siphash13(0, 0, a), 0, b) }
 
 /// How far apart two times are. Sessions can hold any number as a time, so this must not overflow.
 @overflow(wrap)
@@ -420,8 +417,9 @@ priv fn Outline.message(mut o: Outline, r: Row, kind: str, label: str, text: str
         o.hidden += 1
         return
     }
+    let shown = clip(bm.text.trim(text).to_owned(), MESSAGE_CHARS)
     o.items.push(Item {
-        seq: r.seq, ts: r.ts, kind: kind.clone(), text: clip(bm.text.trim(text).to_owned(), MESSAGE_CHARS),
+        seq: r.seq, ts: r.ts, kind: kind.clone(), text: move shown,
         more: bm.char_offset(text, 0, MESSAGE_CHARS) < text.len(), label: label.clone(),
     })
 }
@@ -442,7 +440,7 @@ priv fn Outline.earlier(o: Outline, copies: Vec<u64>, part: Part, named: bool, r
 
 priv fn Outline.call(mut o: Outline, r: Row) {
     let parsed: Option<std.json.Value> = try bm.json.parse(r.content)
-    let call = if parsed is .Some(v) { v.clone() } else { bm.json.obj([("input", bm.json.s(r.content))]) }
+    let call = move parsed ?? bm.json.obj([("input", bm.json.s(r.content))])
     let part = opencode_part(r.metadata)
     let id: Option<str> = .None
     for k in ["call_id", "id"] { if id is .None && bm.json.at(call, k) is .Some(x) { id = x.as_str() } }
@@ -487,11 +485,11 @@ priv fn Outline.result(mut o: Outline, r: Row) {
     let answer: Option<Answer> = if o.answers.is_empty() { .None } else { try o.answers.remove(0) }
     if answer is .None && o.answered is .Some(at) && r.metadata.starts_with("{\"origin\":") {
         o.items[at].rest.push(r.seq)
-        if o.items[at].out.is_empty() { o.items[at].out = one_line(output_text(r.content), PREVIEW_CHARS) }
+        if o.items[at].out.is_empty() { o.items[at].out = one_line(joined_parts(r.content) ?? r.content, PREVIEW_CHARS) }
         return
     }
     let index: Option<u64> = if answer is .Some(a) { a.call } else if o.open.is_empty() { .None } else { .Some(o.open[0]) }
-    let text = output_text(r.content)
+    let text = joined_parts(r.content) ?? r.content.clone()
     let .Some(at) = index else {
         o.message(r, "note", "Output without a saved call", text)
         return
@@ -561,19 +559,19 @@ priv fn outline(d: bm.sqlite.Conn, id: str) -> (std.json.Value, u64) needs { bm.
     let o = Outline.new()?
     while st.next()? {
         o.push(Row {
-            seq: st.cell(0).as_int(), ts: st.cell(1).as_int(), kind: st.cell(2).as_text(), tool: st.cell(3).as_text(),
-            content: st.cell(4).as_text(), metadata: st.cell(5).as_text(), hook: st.cell(6).as_int() != 0,
+            seq: st.cell(0).as_int(), ts: st.cell(1).as_int(), kind: st.text(2), tool: st.text(3),
+            content: st.text(4), metadata: st.text(5), hook: st.cell(6).as_int() != 0,
         })
     }
-    let order: Vec<u64> = []
-    for i in 0..o.items.len() { order.push(i) }
-    order.sort_by { (a: u64, b: u64) -> Ordering =>
-        let c = o.items[a].ts.cmp(o.items[b].ts)
-        if c is .Equal { a.cmp(b) } else { c }
+    let hidden = o.hidden
+    let items = std.mem.replace(mut o.items, [])
+    items.sort_by { (a: Item, b: Item) -> Ordering =>
+        let c = a.ts.cmp(b.ts)
+        if c is .Equal { a.seq.cmp(b.seq) } else { c }
     }
-    let out: Vec<std.json.Value> = Vec.with_capacity(order.len())
-    for i in order { out.push(o.items[i].json()) }
-    (bm.json.list(move out), o.hidden)
+    let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+    for x in move items { out.push(x.into_json()) }
+    (bm.json.list(move out), hidden)
 }
 
 // ---- titles

@@ -6,7 +6,7 @@ priv fn lake(sessions: str, events: str, body: |str| -> () from { body } fails E
     defer { let _ = try std.r#test.TempDir.close(move dir) }
     let path = dir.join("db")?
     bm.db.open(path)?
-    let _ = bm.db.ingest(path, bm.Batch.decode(bm.json.parse("{\"sessions\":$sessions,\"events\":$events}")?)?)?
+    let _ = bm.db.ingest(path, bm.Batch.decode(move bm.json.parse("{\"sessions\":$sessions,\"events\":$events}")?)?)?
     body(path)?
 }
 

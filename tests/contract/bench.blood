@@ -16,14 +16,15 @@ const USAGE: str = "usage: bench <what>
   backfill OLD NEW            time to read 20,000 Codex records in a dry run
   flush OLD NEW               client CPU to send 20 batches of 500 events to a stub
   scan OLD NEW [sessions]     queries before and after an upgrade; 2000 sessions make about 16 GB
+  memory OLD NEW              peak memory of a server with six clients at once (Linux)
   append                      latency of one append to the spool, without a process
   stress BM                   hooks offline, a server killed mid-upload, and every upload repeated
   search BM [--natural]       how well search finds the evidence for 25 synthetic topics
   trial BM                    leaves a log for testing an agent's recall, and prints how to read it"
 
-pub fn main(args: Vec<str>) -> u8 needs { bm.contract.World, Usage } {
+pub fn main(args: Vec<str>) -> u8 needs { bm.contract.World, Usage, std.tasks.Tasks } {
     let what = if args.is_empty() { "" } else { args[0].clone() }
-    let two = ["hooks", "backfill", "flush", "scan"].to_vec().contains(what)
+    let two = ["hooks", "backfill", "flush", "scan", "memory"].to_vec().contains(what)
     let one = ["stress", "search", "trial"].to_vec().contains(what)
     if !(what == "append" || one && args.len() > 1 || two && args.len() > 2) {
         std.sys.Stdio.eprintln(USAGE)
@@ -42,6 +43,7 @@ pub fn main(args: Vec<str>) -> u8 needs { bm.contract.World, Usage } {
             "backfill" => backfill(dir, bins)?,
             "flush" => flush(dir, bins)?,
             "scan" => scan(dir, bins, sessions ?? 10)?,
+            "memory" => memory(dir, bins)?,
             "append" => append(dir)?,
             "stress" => stress(dir, bins[0])?,
             "search" => search(dir, bins[0], more == "--natural")?,
@@ -140,7 +142,7 @@ priv fn backfill(dir: str, bins: Vec<str>) needs { bm.contract.World } fails { b
 
 /// Accepts the one batch whose canonical JSON has the digest `want`.
 pub layer Receiver(want: str): bm.wire.Routes {
-    fn answer(req: bm.wire.Request) -> bm.wire.Response {
+    fn answer(move req: bm.wire.Request) -> bm.wire.Response {
         try {
             let v = bm.json.parse(req.body)?
             if bm.files.sha256(bm.json.text(v)) != want { return bm.wire.empty(400) }
@@ -185,7 +187,7 @@ priv fn flush(dir: str, bins: Vec<str>) needs { bm.contract.World, Usage } fails
 
 priv fn append(dir: str) needs { bm.contract.World } fails { bm.Error } {
     let c = bm.Client { config: bm.Config { server_url: "", token: "", host: "fixture", db_path: "", spool_dir: bm.files.join(dir, "spool"), cache_dir: "" } }
-    let batch = bm.Batch.decode(bm.json.parse("{\"sessions\":[{\"session_id\":\"s\",\"agent\":\"codex\",\"project\":\"fixture\"}],\"events\":[{\"session_id\":\"s\",\"event_type\":\"user_message\",\"content\":\"Find the last decision.\",\"metadata\":{\"prompt\":\"Find the last decision.\"}}]}")?)?
+    let batch = bm.Batch.decode(move bm.json.parse("{\"sessions\":[{\"session_id\":\"s\",\"agent\":\"codex\",\"project\":\"fixture\"}],\"events\":[{\"session_id\":\"s\",\"event_type\":\"user_message\",\"content\":\"Find the last decision.\",\"metadata\":{\"prompt\":\"Find the last decision.\"}}]}")?)?
     let took: Vec<u64> = []
     for _ in 0..1000 { took.push(timed() { c.spool(batch.clone())? }?) }
     bm.ensure(c.queued()?.len() == 1000, "expected 1000 queued files")?
@@ -259,6 +261,65 @@ priv fn measure(h: bm.contract.Home, vars: Vec<str>, sessions: u64, cost: str, u
         }
         say("  $name: median ${ms(at_percent(took, 50))} ms, $stopped of 5 hit the time limit; ${bm.json.text(bm.contract.at(plan, ["rows"])?)}")
     }
+}
+
+// --- Server memory ----------------------------------------------------------------------------
+
+const CLIENTS: u64 = 6
+
+/// Runs each kind of request against a fresh server, over the log that the first kind stored.
+priv fn memory(dir: str, bins: Vec<str>) needs { bm.contract.World, std.tasks.Tasks } fails { bm.Error } {
+    let words = std.text.repeat("alpha beta gamma delta ", 180)
+    let bodies: Vec<str> = []
+    for k in 0..CLIENTS * 3 {
+        let events: Vec<str> = []
+        for i in 0..1500 {
+            events.push("{\"session_id\":\"s${k % CLIENTS}\",\"event_type\":\"tool_result\",\"dedupe_key\":\"$k-$i\",\"ts_ms\":${1_750_000_000_000 + k * 10_000 + i},\"content\":\"$k $i $words\",\"metadata\":{\"output\":\"${words[0..1400]}\"}}")
+        }
+        bodies.push("{\"sessions\":[],\"events\":[${std.text.join(events, ",")}]}")
+    }
+    let uploads: Vec<(str, Option<str>)> = []
+    for b in move bodies { uploads.push(("/v1/events/batch", .Some(move b))) }
+    let pages: Vec<(str, Option<str>)> = []
+    let searches: Vec<(str, Option<str>)> = []
+    for k in 0..CLIENTS * 3 {
+        pages.push(("/v1/ui/session?id=s${k % CLIENTS}", .None))
+        searches.push(("/v1/ui/find?q=gamma", .None))
+    }
+    let kinds = [("uploads", move uploads), ("conversations", move pages), ("searches", move searches)]
+    for i in 0..bins.len() {
+        let h = home(bins[i], dir, if i == 0 { "old" } else { "new" })?
+        let line = if i == 0 { "old:" } else { "new:" }
+        for (name, calls) in kinds {
+            let s = h.serve()?
+            defer s.stop()
+            let url = s.url.clone()
+            let bad = std.tasks.run_workers(CLIENTS, { me => failures(url, calls, me) })
+            for n in bad { bm.ensure(n == 0, "$n $name failed")? }
+            line.push("  $name ${peak_mb(s.child.pid())?} MB")
+        }
+        say(line)
+    }
+}
+
+/// Sends every call that is `me`'s turn, and answers how many failed.
+priv fn failures(url: str, calls: Vec<(str, Option<str>)>, me: u64) -> u64 needs { bm.web.Ways } {
+    let bad: u64 = 0
+    for i in 0..calls.len() {
+        if i % CLIENTS != me { continue }
+        let status = try { bm.web.send(bm.web.Call { url: "$url${calls[i].0}", json: calls[i].1.clone(), bearer: "test", timeout_ms: 60_000 })?.status } catch { _ => 0 }
+        if status != 200 { bad += 1 }
+    }
+    bad
+}
+
+/// The most memory that process `pid` ever had resident.
+priv fn peak_mb(pid: u32) -> u64 needs { std.sys.Fs } fails { bm.Error } {
+    let text = if bm.files.read("/proc/$pid/status")? is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+    for line in std.text.lines(text) {
+        if line.starts_with("VmHWM:") { return (std.num.parse_u64(bm.text.trim(line[6..line.len() - 3])) ?? 0) / 1024 }
+    }
+    fail bm.refused("this benchmark needs Linux")
 }
 
 // --- Loss and replay --------------------------------------------------------------------------

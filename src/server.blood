@@ -5,11 +5,19 @@ pub bundle Api = { bm.summarizer.Work, bm.ui.Titles }
 
 /// Answers requests with settings `c`.
 pub layer Site(c: bm.Config): bm.wire.Routes needs { Api } {
-    fn answer(req: bm.wire.Request) -> bm.wire.Response { answer(c, req) }
+    /// Held while a large body is parsed and stored.
+    let turn: std.sync.Shared<std.sync.Mutex<Turn>> = std.sync.Shared.new_mutex<Turn>(Turn {})
+
+    fn answer(move req: bm.wire.Request) -> bm.wire.Response { answer(c, turn, move req) }
 }
 
+struct Turn {}
+
+/// Requests with a body above this size take turns.
+const LARGE: u64 = 262_144
+
 /// Serves until SIGTERM or SIGINT.
-pub fn serve(c: bm.Config, bind: str) needs { bm.summarizer.Work, bm.wire.Sockets, std.sys.Signals, std.tasks.Tasks } fails { bm.Error } {
+pub fn serve(c: bm.Config, bind: str) needs { bm.memory.Malloc, bm.summarizer.Work, bm.wire.Sockets, std.sys.Signals, std.tasks.Tasks } fails { bm.Error } {
     let addr = try { std.sys.SocketAddr.parse(bind)? } catch { _ => fail bm.refused("invalid address '$bind'") }
     bm.ensure(is_loopback(addr) || !c.token.is_empty(), "a token is required for a non-loopback listener")?
     bm.db.open(c.db_path)?
@@ -26,7 +34,11 @@ pub fn serve(c: bm.Config, bind: str) needs { bm.summarizer.Work, bm.wire.Socket
         scope {
             let background = fork { summarize_forever(c) }
             // Working out titles takes seconds the first time, so do it before anyone looks.
-            let warm = fork { try { bm.ui.recent(c.db_path)? } catch { e => bm.warn("preparing the session list failed: ${e.msg}") } }
+            let warm = fork {
+                try { bm.ui.recent(c.db_path)? } catch { e => bm.warn("preparing the session list failed: ${e.msg}") }
+                let _ = std.mem.trim_heap()
+            }
+            bm.memory.give_back()
             let failed: Option<bm.Error> = provide { Site(c.clone()) } {
                 try { bm.wire.run(move listener, signals)?; .None } catch { e => .Some(e) }
             }
@@ -69,8 +81,8 @@ priv fn asset(kind: str, body: str) -> bm.wire.Response {
     bm.wire.Response { status: 200, content_type: kind.clone(), body: body.clone(), no_cache: true }
 }
 
-fn answer(c: bm.Config, req: bm.wire.Request) -> bm.wire.Response needs { Api } {
-    if req.path.starts_with("/v1/") { return api(c, req) }
+fn answer(c: bm.Config, turn: std.sync.Shared<std.sync.Mutex<Turn>>, move req: bm.wire.Request) -> bm.wire.Response needs { Api } {
+    if req.path.starts_with("/v1/") { return api(c, turn, move req) }
     let answer: Option<bm.wire.Response> = match req.path {
         "/" | "/ui" | "/ui/" => .Some(bm.wire.Response { status: 200, content_type: "text/html; charset=utf-8", body: bm.assets.PAGE }),
         "/ui/app.js" => .Some(asset("text/javascript", bm.assets.SCRIPT)),
@@ -100,19 +112,26 @@ priv fn turned(status: u16, why: str) -> Turned { Turned { status, why: why.clon
 priv const READS: [str; 6] = ["stats", "l0/context", "ui/sessions", "ui/session", "ui/usage", "ui/find"]
 priv const WRITES: [str; 3] = ["events/batch", "sessions/upsert", "consolidate"]
 
-priv fn api(c: bm.Config, req: bm.wire.Request) -> bm.wire.Response needs { Api } {
+priv fn api(c: bm.Config, turn: std.sync.Shared<std.sync.Mutex<Turn>>, move req: bm.wire.Request) -> bm.wire.Response needs { Api } {
     let name: view str = req.path[4..req.path.len()]
     let tool = name.starts_with("tools/") && name.len() > 6 && !name[6..name.len()].contains("/")
     let read = READS.to_vec().contains(name.to_owned())
     if !read && !tool && !WRITES.to_vec().contains(name.to_owned()) { return unknown(c, req) }
     if !is_allowed(c, req.authorization) { return bm.wire.empty(401) }
     if req.method != (if read { "GET" } else { "POST" }) { return bm.wire.empty(405) }
+    let route = name.to_owned()
+    if req.body.len() <= LARGE { return reply(c, read, route, move req) }
+    // Parsed, a body takes several times its size, and SQLite has one writer at a time anyway.
+    std.sync.Shared.with_mutex<Turn, bm.wire.Response>(turn, |mut _t: Turn| -> bm.wire.Response { reply(c, read, route, move req) })
+}
+
+priv fn reply(c: bm.Config, read: bool, route: str, move req: bm.wire.Request) -> bm.wire.Response needs { Api } {
     try {
-        let out = if read { look(c, name.to_owned(), req.query)? } else {
+        let out = if read { look(c, route, req.query)? } else {
             // Also what makes a browser ask first before another site's page can post here.
             if !is_json(req.content_type) { fail turned(415, "expected content-type: application/json") }
-            let v = try { bm.json.parse(req.body)? } catch { e => fail turned(400, e.msg) }
-            act(c, name.to_owned(), v)?
+            let v = try { bm.json.parse_owned(move req.body)? } catch { e => fail turned(400, e.msg) }
+            act(c, route, move v)?
         }
         bm.wire.json(200, out)
     } catch {
@@ -200,10 +219,10 @@ priv fn look(c: bm.Config, name: str, query: str) -> std.json.Value needs { Api 
 }
 
 /// `v` with the shape a route expects, or the status that says it has another.
-priv fn act(c: bm.Config, name: str, v: std.json.Value) -> std.json.Value needs { Api } fails { bm.Error, Turned } {
+priv fn act(c: bm.Config, name: str, move v: std.json.Value) -> std.json.Value needs { Api } fails { bm.Error, Turned } {
     match name {
         "events/batch" => {
-            let b = try { bm.Batch.decode(v)? } catch { e => fail turned(422, e.msg) }
+            let b = try { bm.Batch.decode(move v)? } catch { e => fail turned(422, e.msg) }
             bm.db.ingest(c.db_path, b)?
         }
         "sessions/upsert" => {

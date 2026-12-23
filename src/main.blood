@@ -61,7 +61,7 @@ enum Cmd {
 }
 
 fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sqlite.C } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sqlite.C, memory.Malloc } {
         cli.run_as("bm", "bm $VERSION") { (cmd: Cmd) -> u8 =>
             try { run(cmd)?; 0 } catch { e => { std.sys.Stdio.eprintln("Error: ${e.msg}"); 1 } }
         }
@@ -94,7 +94,7 @@ priv fn one_of(value: str, allowed: [str], what: str) fails { Error } {
     fail refused("unknown $what '$value'")
 }
 
-priv fn run(cmd: Cmd) needs { Host, wire.Sockets, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+priv fn run(cmd: Cmd) needs { memory.Malloc, Host, wire.Sockets, std.sys.Signals, std.tasks.Tasks } fails { Error } {
     let c = Client { config: Config.load()? }
     match cmd {
         .Hook { agent, event } => {

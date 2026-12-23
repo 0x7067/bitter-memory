@@ -8,7 +8,7 @@ priv fn fresh(body: |str| -> () from { body } fails E) needs { bm.db.Store, std.
     body(path)?
 }
 
-priv fn put(path: str, text: str) needs { bm.db.Store } fails { bm.Error } { let _ = bm.db.ingest(path, bm.Batch.decode(bm.json.parse(text)?)?)? }
+priv fn put(path: str, text: str) needs { bm.db.Store } fails { bm.Error } { let _ = bm.db.ingest(path, bm.Batch.decode(move bm.json.parse(text)?)?)? }
 
 priv fn seed(path: str, id: str, at: i64) needs { bm.db.Store } fails { bm.Error } {
     put(path, "{\"sessions\":[{\"session_id\":\"$id\",\"project\":\"demo\",\"agent\":\"test\"}],\"events\":[{\"session_id\":\"$id\",\"event_type\":\"user_message\",\"content\":\"Always run checks.\",\"ts_ms\":$at}]}")?

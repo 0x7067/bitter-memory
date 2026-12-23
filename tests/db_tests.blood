@@ -10,7 +10,7 @@ priv fn fresh(body: |str| -> () from { body } fails E) needs { Store, std.sys.Ho
 }
 
 priv fn put(path: str, text: str) -> i64 needs { Store } fails { bm.Error } {
-    bm.json.int_at(ingest(path, bm.Batch.decode(bm.json.parse(text)?)?)?, "inserted") ?? -1
+    bm.json.int_at(ingest(path, bm.Batch.decode(move bm.json.parse(text)?)?)?, "inserted") ?? -1
 }
 
 priv fn call(path: str, name: str, args: str) -> str needs { Store } fails { bm.Error } {

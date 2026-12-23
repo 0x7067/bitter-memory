@@ -19,6 +19,9 @@ pub fn parse_bytes(bytes: [u8]) -> std.json.Value fails { bm.Error } {
     parse(text)?
 }
 
+/// Like `parse`, for text that nothing needs afterwards.
+pub fn parse_owned(move text: str) -> std.json.Value fails { bm.Error } { parse(text)? }
+
 /// How deep lists and objects may nest.
 const MAX_DEPTH: u64 = 127
 
@@ -260,6 +263,36 @@ pub fn push_str(mut out: str, v: str) { out.push(text(s(v))) }
 
 /// The member `key` of an object, or `.None`.
 pub fn at(v: std.json.Value, key: str) -> Option<view std.json.Value> from { v } { v.get_view(key) }
+
+/// Moves the member `key` out of an object, which keeps a null in its place.
+pub fn take(mut v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match std.mem.replace(mut v, .Null) {
+        .Object { keys, values } => {
+            let found: Option<std.json.Value> = .None
+            let all: Vec<std.json.Value> = Vec { items: move values }
+            for i in 0..keys.len() {
+                if keys.get(i) == key { found = .Some(std.mem.replace(mut all[i], .Null)); break }
+            }
+            v = .Object { keys: move keys, values: into_buf(move all) }
+            move found
+        }
+        other => { v = move other; .None }
+    }
+}
+
+/// Moves a string member that must be there out of an object.
+pub fn take_str(mut v: std.json.Value, key: str) -> str fails { bm.Error } {
+    match take(mut v, key) {
+        .Some(.Str { value }) => move value,
+        .Some(_) => fail bm.refused("`$key` must be a string"),
+        .None => fail bm.refused("missing field `$key`"),
+    }
+}
+
+/// The members of a list, or nothing for any other value.
+pub fn into_list(move v: std.json.Value) -> Vec<std.json.Value> {
+    if move v is .List { items } { Vec { items: move items } } else { [] }
+}
 
 /// The member at the end of `keys`, following one object after another.
 pub fn path(v: std.json.Value, keys: [str]) -> Option<view std.json.Value> from { v } {

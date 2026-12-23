@@ -59,6 +59,7 @@ blood build --release bm.contract.main -o contract
 ./contract bench hooks "$old" ./bm
 ./contract bench backfill "$old" ./bm
 ./contract bench flush "$old" ./bm
+./contract bench memory "$old" ./bm
 for binary in "$old" ./bm
 do
   ./contract bench search "$binary"
@@ -70,7 +71,7 @@ done
 ./contract bench trial ./bm
 ```
 
-Nothing here reads your own configuration or reaches your server: every command runs with a clean environment in a temporary home. The hook benchmark alternates between the two binaries and times whole processes. The backfill benchmark times a dry run over 20,000 synthetic Codex records. The flush benchmark measures client CPU for 20 batches of 500 events with nested metadata. A loopback receiver checks each batch and acknowledges it without SQLite. Use the stress test to check real server writes and replay.
+Nothing here reads your own configuration or reaches your server: every command runs with a clean environment in a temporary home. The hook benchmark alternates between the two binaries and times whole processes. The backfill benchmark times a dry run over 20,000 synthetic Codex records. The flush benchmark measures client CPU for 20 batches of 500 events with nested metadata. A loopback receiver checks each batch and acknowledges it without SQLite. Use the stress test to check real server writes and replay. The memory benchmark needs Linux. It sends six clients' uploads, long conversations and searches to a fresh server each and prints the most memory that server held.
 
 The retrieval suite uses 25 synthetic topics with five repeated question forms and five held-out topics. The natural-language variant is exploratory. Empty negative results measure search behavior, not whether a model abstains. The trial leaves a private temporary home and prints how to read it. Its comment in `tests/contract/bench.blood` says how to score an agent. Stress uses isolated spools and kills the server without warning. `append` measures the durable write alone, apart from whole-process hook latency.
 

@@ -152,7 +152,7 @@ priv fn answer(fd: std.os.Fd, n: u64) needs { wire.Sockets } {
 }
 
 priv layer Refusing: wire.Routes {
-    fn answer(req: wire.Request) -> wire.Response { if req.method == "GET" { wire.empty(403) } else { wire.json(200, json.obj([])) } }
+    fn answer(move req: wire.Request) -> wire.Response { if req.method == "GET" { wire.empty(403) } else { wire.json(200, json.obj([])) } }
 }
 
 test "a refused refresh and an unacknowledged batch keep nothing and lose nothing" {

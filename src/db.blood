@@ -177,7 +177,7 @@ priv fn store_events(
         bm.ensure(seq > now_at.last_seq, "sequence must advance")?
         let _ = insert.run([
             move id, bm.sqlite.int(seq), bm.sqlite.opt_text(e.dedupe_key), bm.sqlite.int(ts), bm.sqlite.text(e.kind), bm.sqlite.text(e.role),
-            bm.sqlite.text(e.tool_name), bm.sqlite.text(bm.redact.clean(e.content)), bm.sqlite.text(bm.redact.clean(bm.json.text(e.metadata))),
+            bm.sqlite.text(e.tool_name), .Text { v: bm.redact.clean(e.content) }, .Text { v: bm.redact.clean(bm.json.text(e.metadata)) },
         ])?
         // Redaction never changes numbers or keys, so usage can come from the original.
         bm.usage.record(mut charge, d.last_rowid(), e.session_id, ts, e.metadata)?
@@ -700,7 +700,7 @@ priv fn bounded(d: bm.sqlite.Conn, guard: bm.sqlite.Guard, sql: str, limit: u64)
         if rows.len() >= limit { truncated = true; break }
         let row: Vec<std.json.Value> = []
         for i in 0..st.width() {
-            let v = st.cell(i).json()
+            let v = st.cell(i).into_json()
             bytes += bm.json.text(v).len() + 1
             if bytes + 2 > QUERY_BYTES { truncated = true; break }
             row.push(move v)

@@ -5,7 +5,7 @@ Package {
     src: "."
     entry: "bm.main"
     ffi: Ffi {
-        symbols: ["sqlite3_*", "bm_sqlite_*", "memcpy", "strlen"]
+        symbols: ["sqlite3_*", "bm_sqlite_*", "memcpy", "strlen", "mallopt"]
         common: Link {
             c_sources: ["vendor/sqlite/build.c"]
             c_flags: [

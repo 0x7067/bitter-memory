@@ -84,6 +84,13 @@ pub fn Val.as_bytes(v: Val) -> Vec<u8> {
     match v { .Text { v: t } => { let raw: [u8] = t; raw.to_vec() }, .Blob { v: b } => b.clone(), _ => [] }
 }
 
+pub fn Val.into_json(move v: Val) -> std.json.Value {
+    match move v {
+        .Text { v: t } => .Str { value: move t },
+        other => other.json(),
+    }
+}
+
 /// A cell as JSON; a blob becomes `{"hex": ...}`.
 pub fn Val.json(v: Val) -> std.json.Value {
     match v {
@@ -98,7 +105,7 @@ pub fn Val.json(v: Val) -> std.json.Value {
 /// The NUL-terminated text at `at`.
 priv fn c_text(at: u64) -> str needs { Lib } {
     if at == 0 { return "" }
-    std.text.from_utf8_lossy(bytes_at(at, C.text_len(at)))
+    text_at(at, C.text_len(at))
 }
 
 priv fn bytes_at(at: u64, len: u64) -> Vec<u8> needs { Lib } {
@@ -107,6 +114,8 @@ priv fn bytes_at(at: u64, len: u64) -> Vec<u8> needs { Lib } {
     let _ = out.write_zeroed_u8(len, |mut to: [u8]| -> u64 { let _ = C.copy_out(mut to, at, len); len })
     out
 }
+
+priv fn text_at(at: u64, len: u64) -> str needs { Lib } { std.bytes.Bytes.from_vec(bytes_at(at, len)).into_str_lossy() }
 
 priv fn fault(db: u64) -> bm.Error needs { Lib } {
     let code = C.extended_errcode(db) & 255
@@ -229,11 +238,19 @@ pub fn Stmt.cell(st: Stmt, i: u64) -> Val needs { Lib } {
         3 | 4 => {
             let kind = C.column_type(st.h, at)
             let p = C.column_blob(st.h, at)
-            let raw = bytes_at(p, C.column_bytes(st.h, at).to_u64())
-            if kind == 3 { .Text { v: std.text.from_utf8_lossy(raw) } } else { .Blob { v: move raw } }
+            let len = C.column_bytes(st.h, at).to_u64()
+            if kind == 3 { .Text { v: text_at(p, len) } } else { .Blob { v: bytes_at(p, len) } }
         }
         _ => .Null,
     }
+}
+
+/// Cell `i` when it holds text, else `""`.
+pub fn Stmt.text(st: Stmt, i: u64) -> str needs { Lib } {
+    let at = i.to_i32()
+    if C.column_type(st.h, at) != 3 { return "" }
+    let p = C.column_blob(st.h, at)
+    text_at(p, C.column_bytes(st.h, at).to_u64())
 }
 
 pub fn Stmt.row(st: Stmt) -> Vec<Val> needs { Lib } {
@@ -298,7 +315,7 @@ pub fn Conn.objects(c: Conn, sql: str, args: [Val]) -> Vec<std.json.Value> needs
     let out: Vec<std.json.Value> = []
     while st.next()? {
         let fields: Vec<(str, std.json.Value)> = []
-        for i in 0..names.len() { fields.push((names[i].clone(), st.cell(i).json())) }
+        for i in 0..names.len() { fields.push((names[i].clone(), st.cell(i).into_json())) }
         out.push(bm.json.obj(move fields))
     }
     out

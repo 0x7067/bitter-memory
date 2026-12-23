@@ -5,7 +5,7 @@ namespace bm.contract
 pub enum Model { Checked, Dated }
 
 pub layer FakeModel(kind: Model, bad_flag: str): bm.wire.Routes needs { std.sys.Fs } {
-    fn answer(req: bm.wire.Request) -> bm.wire.Response {
+    fn answer(move req: bm.wire.Request) -> bm.wire.Response {
         try {
             let body = bm.json.parse(req.body)?
             let input = bm.json.parse(text_at(body, ["messages", "1", "content"])?)?

@@ -213,8 +213,10 @@ priv fn read_queued(path: str) -> Batch needs { std.sys.Fs } fails { Error } {
     let text = try { bytes.to_str()? } catch { _ => fail refused("spool file is not UTF-8") }
     for line in std.text.lines(text) {
         let v = json.parse(line)?
-        if json.at(v, "event") is .Some(e) { out.events.push(Event.decode(e)?) }
-        else if json.at(v, "session") is .Some(s) { out.sessions.push(Session.decode(s)?) }
+        if json.take(mut v, "event") is .Some(found) {
+            let e = move found
+            out.events.push(Event.decode(mut e)?)
+        } else if json.at(v, "session") is .Some(s) { out.sessions.push(Session.decode(s)?) }
         else { fail refused("unknown spool line") }
     }
     ensure(!out.is_empty(), "empty spool file")?

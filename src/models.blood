@@ -133,22 +133,23 @@ pub fn Session.decode(v: std.json.Value) -> Session fails { Error } {
     }
 }
 
-pub fn Event.decode(v: std.json.Value) -> Event fails { Error } {
+/// Takes the text and the metadata out of `v`, since they can be large.
+pub fn Event.decode(mut v: std.json.Value) -> Event fails { Error } {
     ensure(v.is_object(), "an event must be an object")?
     Event {
         session_id: json.need_str(v, "session_id")?,
         kind: json.need_str(v, "event_type")?,
-        content: json.need_str(v, "content")?,
+        content: json.take_str(mut v, "content")?,
         role: json.want_str(v, "role", "")?,
         tool_name: json.want_str(v, "tool_name", "")?,
         ts_ms: json.want_int(v, "ts_ms")?,
         seq: json.want_int(v, "seq")?,
         dedupe_key: json.want_opt_str(v, "dedupe_key")?,
-        metadata: if json.at(v, "metadata") is .Some(m) { m.to_owned() } else { .Null },
+        metadata: json.take(mut v, "metadata") ?? .Null,
     }
 }
 
-pub fn Batch.decode(v: std.json.Value) -> Batch fails { Error } {
+pub fn Batch.decode(move v: std.json.Value) -> Batch fails { Error } {
     let out = Batch {}
     if json.at(v, "sessions") is .Some(all) {
         ensure(all.is_array(), "sessions must be a list")?
@@ -156,11 +157,10 @@ pub fn Batch.decode(v: std.json.Value) -> Batch fails { Error } {
             if all.at_view(i) is .Some(s) { out.sessions.push(Session.decode(s)?) }
         }
     }
-    if json.at(v, "events") is .Some(all) && all.is_array() {
-        for i in 0..all.len() {
-            if all.at_view(i) is .Some(e) { out.events.push(Event.decode(e)?) }
-        }
-    } else { fail refused("missing field `events`") }
+    let events = json.take(mut v, "events") ?? .Null
+    ensure(events.is_array(), "missing field `events`")?
+    let list = json.into_list(move events)
+    for e in mut list { out.events.push(Event.decode(mut e)?) }
     out
 }
 
