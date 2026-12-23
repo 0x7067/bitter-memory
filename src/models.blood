@@ -41,70 +41,82 @@ pub struct Batch {
 pub fn Batch.is_empty(b: Batch) -> bool { b.sessions.is_empty() && b.events.is_empty() }
 
 /// The spool's form, with fields in the order every version has written them.
-pub fn Session.encode(s: Session, mut out: str) {
-    out.push("{\"session_id\":")
+pub fn Session.encode(s: Session, mut out: std.bytes.Bytes) {
+    out.push_str("{\"session_id\":")
     json.push_str(mut out, s.id)
-    out.push(",\"host\":")
+    out.push_str(",\"host\":")
     json.push_str(mut out, s.host)
-    out.push(",\"agent\":")
+    out.push_str(",\"agent\":")
     json.push_str(mut out, s.agent)
-    out.push(",\"project\":")
+    out.push_str(",\"project\":")
     json.push_str(mut out, s.project)
-    out.push(",\"cwd\":")
+    out.push_str(",\"cwd\":")
     json.push_str(mut out, s.cwd)
-    out.push(",\"branch\":")
+    out.push_str(",\"branch\":")
     json.push_str(mut out, s.branch)
-    out.push(",\"title\":")
+    out.push_str(",\"title\":")
     json.push_str(mut out, s.title)
-    out.push(",\"started_at\":")
+    out.push_str(",\"started_at\":")
     push_opt(mut out, s.started_at)
-    out.push(",\"tags\":")
-    if s.tags is .Some(tags) { out.push(json.text(json.strs(tags))) } else { out.push("null") }
-    out.push(",\"metadata\":")
-    if s.metadata is .Some(m) { out.push(json.text(m)) } else { out.push("null") }
-    out.push("}")
+    out.push_str(",\"tags\":")
+    if s.tags is .Some(tags) { out.push_str(json.text(json.strs(tags))) } else { out.push_str("null") }
+    out.push_str(",\"metadata\":")
+    if s.metadata is .Some(m) { out.push_str(json.text(m)) } else { out.push_str("null") }
+    out.push_str("}")
 }
 
-pub fn Event.encode(e: Event, mut out: str) {
-    out.push("{\"session_id\":")
+/// About how many bytes `encode` adds, for making room.
+pub fn Session.size(s: Session) -> u64 { 512 + s.title.len() + s.cwd.len() }
+
+pub fn Event.size(e: Event) -> u64 { 512 + e.content.len() / 8 * 9 }
+
+pub fn Event.encode(e: Event, mut out: std.bytes.Bytes) { e.encode_with(mut out, json.text(e.metadata)) }
+
+/// Like `encode`, with `metadata` as the JSON of the event's metadata.
+pub fn Event.encode_with(e: Event, mut out: std.bytes.Bytes, metadata: str) {
+    out.push_str("{\"session_id\":")
     json.push_str(mut out, e.session_id)
-    out.push(",\"event_type\":")
+    out.push_str(",\"event_type\":")
     json.push_str(mut out, e.kind)
-    out.push(",\"content\":")
+    out.push_str(",\"content\":")
     json.push_str(mut out, e.content)
-    out.push(",\"role\":")
+    out.push_str(",\"role\":")
     json.push_str(mut out, e.role)
-    out.push(",\"tool_name\":")
+    out.push_str(",\"tool_name\":")
     json.push_str(mut out, e.tool_name)
-    out.push(",\"ts_ms\":")
+    out.push_str(",\"ts_ms\":")
     push_opt(mut out, e.ts_ms)
-    out.push(",\"seq\":")
+    out.push_str(",\"seq\":")
     push_opt(mut out, e.seq)
-    out.push(",\"dedupe_key\":")
-    if e.dedupe_key is .Some(k) { json.push_str(mut out, k) } else { out.push("null") }
-    out.push(",\"metadata\":")
-    out.push(json.text(e.metadata))
-    out.push("}")
+    out.push_str(",\"dedupe_key\":")
+    if e.dedupe_key is .Some(k) { json.push_str(mut out, k) } else { out.push_str("null") }
+    out.push_str(",\"metadata\":")
+    out.push_str(metadata)
+    out.push_str("}")
 }
 
-priv fn push_opt(mut out: str, n: Option<i64>) {
-    if n is .Some(v) { out.push("$v") } else { out.push("null") }
+priv fn push_opt(mut out: std.bytes.Bytes, n: Option<i64>) {
+    if n is .Some(v) { out.push_str("$v") } else { out.push_str("null") }
 }
 
 /// The body of `POST /v1/events/batch`.
 pub fn Batch.encode(b: Batch) -> str {
-    let out: str = "{\"sessions\":["
+    let size: u64 = 64
+    for s in b.sessions { size += s.size() }
+    for e in b.events { size += e.size() }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("{\"sessions\":[")
     for i in 0..b.sessions.len() {
-        if i > 0 { out.push(",") }
+        if i > 0 { out.push_str(",") }
         b.sessions[i].encode(mut out)
     }
-    out.push("],\"events\":[")
+    out.push_str("],\"events\":[")
     for i in 0..b.events.len() {
-        if i > 0 { out.push(",") }
+        if i > 0 { out.push_str(",") }
         b.events[i].encode(mut out)
     }
-    out.push("]}")
-    out
+    out.push_str("]}")
+    (move out).into_str_lossy()
 }
 
 pub fn Session.decode(v: std.json.Value) -> Session fails { Error } {

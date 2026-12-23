@@ -59,6 +59,22 @@ pub fn concurrent_hook_writes(h: Home) needs { World } fails { bm.Error } {
     same(h.rows("select count(distinct content), min(seq),max(seq) from events")?, "[[16,1,16]]", "events")?
 }
 
+/// While another process sends, a hook only queues, and whoever flushes next finds the event.
+pub fn hooks_during_a_flush_stay_queued(h: Home) needs { World } fails { bm.Error } {
+    let _ = h.run(["status"])?
+    let .Some(held) = bm.files.lock(h.path("data/bitter-memory/spool/flush.lock"), true)? else { fail bm.refused("no lock") }
+    let why: Option<bm.Error> = try {
+        for n in 0..3 { let _ = h.run(["hook", "codex", "user-prompt"], "{\"session_id\":\"s\",\"prompt\":\"prompt $n\"}")? }
+        std.sys.Clock.sleep(std.time.millis(50))
+        same(h.rows("select count(*) from events")?, "[[0]]", "events sent past the lock")?
+        .None
+    } catch { e => .Some(e) }
+    held.unlock()
+    if why is .Some(e) { fail e }
+    same(h.run(["flush"])?, "{\"flushed\":3}", "flushed")?
+    same(h.rows("select count(*) from events")?, "[[3]]", "events")?
+}
+
 pub fn config_overrides_and_hook_adapters(h: Home) needs { World } fails { bm.Error } {
     let _ = h.write("config/bitter-memory/config.toml", "db_path='~/custom.sqlite'\nspool_dir='~/incoming'\nhost='from-config'\n")?
     for agent in ["claude", "codex", "antigravity", "grok", "cursor", "devin"] {

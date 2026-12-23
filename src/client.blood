@@ -4,7 +4,7 @@ namespace bm
 
 pub struct Client { pub config: Config }
 
-pub bundle Host = { web.Ways, std.sys.Stdio, std.sys.Env, sqlite.Lib }
+pub bundle Host = { web.Ways, std.sys.Stdio, std.sys.Env, sqlite.Lib, files.Disk }
 
 const REQUEST_MS: u64 = 120_000
 
@@ -136,7 +136,7 @@ pub fn Client.snapshot_path(c: Client, project: str) -> str {
 }
 
 pub fn Client.write_snapshot(c: Client, project: str, facts: Vec<Fact>, written: i64) needs { files.Disk } fails { Error } {
-    files.replace(c.snapshot_path(project), json.text(json.obj([("written_at_ms", json.int(written)), ("entries", encode_facts(facts))])))?
+    files.swap(c.snapshot_path(project), json.text(json.obj([("written_at_ms", json.int(written)), ("entries", encode_facts(facts))])))?
 }
 
 pub struct Snapshot { pub text: str, pub fresh: bool }
@@ -175,21 +175,25 @@ pub fn Client.cached_l0(c: Client, project: str) -> str needs { Host } {
 
 // ---- the spool
 
-/// Queues `b` as one new file. Returns once it is on disk.
-pub fn Client.spool(c: Client, move b: Batch) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+/// Queues `b` as one new file. Returns once it is on disk. `metadata`, if given, is the JSON that
+/// every event has as its metadata.
+pub fn Client.spool(c: Client, move b: Batch, metadata: Option<str> = .None) needs { files.Disk, std.sys.Clock } fails { Error } {
     if b.is_empty() { return }
-    let out: str = ""
+    let size: u64 = 0
+    for s in b.sessions { size += s.size() }
+    for e in b.events { size += e.size() + (if metadata is .Some(m) { m.len() } else { 0 }) }
+    let out = std.bytes.Bytes.with_capacity(size)
     for s in b.sessions {
-        out.push("{\"session\":")
+        out.push_str("{\"session\":")
         s.encode(mut out)
-        out.push("}\n")
+        out.push_str("}\n")
     }
     for e in mut b.events {
         if e.dedupe_key is .None { e.dedupe_key = .Some(files.unique()?) }
         if e.ts_ms is .None { e.ts_ms = .Some(now_ms()) }
-        out.push("{\"event\":")
-        e.encode(mut out)
-        out.push("}\n")
+        out.push_str("{\"event\":")
+        if metadata is .Some(m) { e.encode_with(mut out, m) } else { e.encode(mut out) }
+        out.push_str("}\n")
     }
     let stamp = "${std.sys.Clock.wall().ns}"
     let zeros = std.text.repeat("0", 32 - stamp.len())
@@ -337,7 +341,12 @@ priv fn Client.ship(c: Client, names: Vec<str>, batch: Batch, mut failed: std.Or
 }
 
 /// Starts a background flush that outlives this process, first refreshing `project`'s facts if given.
-pub fn kick(refresh: Option<str>) needs { std.sys.Process } fails { Error } {
+pub fn Client.kick(c: Client, refresh: Option<str>) needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    if refresh is .None {
+        // Whoever holds the lock looks for new files after letting go of it, or starts a flush.
+        let .Some(free) = files.lock(files.join(c.config.spool_dir, "flush.lock"), false)? else { return }
+        free.unlock()
+    }
     try {
         let args: Vec<str> = ["flush", "--background"]
         if refresh is .Some(project) {

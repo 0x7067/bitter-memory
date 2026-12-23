@@ -294,26 +294,26 @@ struct Item {
 }
 
 /// Appends the item as JSON, with its keys in order.
-priv fn Item.encode(x: Item, mut to: str) {
-    to.push("{")
-    if x.end is .Some(n) { to.push("\"end\":$n,") }
-    if x.failed { to.push("\"failed\":true,") }
-    to.push("\"kind\":\"${x.kind}\",\"label\":")
+priv fn Item.encode(x: Item, mut to: std.bytes.Bytes) {
+    to.push_str("{")
+    if x.end is .Some(n) { to.push_str("\"end\":$n,") }
+    if x.failed { to.push_str("\"failed\":true,") }
+    to.push_str("\"kind\":\"${x.kind}\",\"label\":")
     bm.json.push_str(mut to, x.label)
-    if x.more { to.push(",\"more\":true") }
+    if x.more { to.push_str(",\"more\":true") }
     if !x.out.is_empty() {
-        to.push(",\"out\":")
+        to.push_str(",\"out\":")
         bm.json.push_str(mut to, x.out)
     }
     if !x.rest.is_empty() {
-        to.push(",\"rest\":[")
-        for i in 0..x.rest.len() { to.push(if i > 0 { ",${x.rest[i]}" } else { "${x.rest[i]}" }) }
-        to.push("]")
+        to.push_str(",\"rest\":[")
+        for i in 0..x.rest.len() { to.push_str(if i > 0 { ",${x.rest[i]}" } else { "${x.rest[i]}" }) }
+        to.push_str("]")
     }
-    if x.result is .Some(n) { to.push(",\"result\":$n") }
-    to.push(",\"seq\":${x.seq},\"text\":")
+    if x.result is .Some(n) { to.push_str(",\"result\":$n") }
+    to.push_str(",\"seq\":${x.seq},\"text\":")
     bm.json.push_str(mut to, x.text)
-    to.push(",\"ts\":${x.ts}}")
+    to.push_str(",\"ts\":${x.ts}}")
 }
 
 priv struct Row {
@@ -760,18 +760,18 @@ pub fn conversation(path: str, id: str, known: Option<str> = .None) -> Vec<str> 
         let (items, hidden) = outline(d, id)?
         let session = add_titles(d, found)?[0].clone()
         let out: Vec<str> = []
-        let part = std.text.with_capacity(PART + SPARE)
-        part.push("{\"children\":${bm.json.text(bm.json.list(children))},\"hidden\":$hidden,\"items\":[")
+        let part = std.bytes.Bytes.with_capacity(PART + SPARE)
+        part.push_str("{\"children\":${bm.json.text(bm.json.list(children))},\"hidden\":$hidden,\"items\":[")
         let first = true
         // Each item goes as soon as it is written, so there is never a second copy of them all.
         for x in move items {
-            if !first { part.push(",") }
+            if !first { part.push_str(",") }
             first = false
             x.encode(mut part)
-            if part.len() >= PART { out.push(std.mem.replace(mut part, std.text.with_capacity(PART + SPARE))) }
+            if part.len() >= PART { out.push(std.mem.replace(mut part, std.bytes.Bytes.with_capacity(PART + SPARE)).into_str_lossy()) }
         }
-        part.push("],\"now\":${bm.now_ms()},\"session\":${bm.json.text(session)},\"version\":${bm.json.text(bm.json.s(version))}}")
-        out.push(move part)
+        part.push_str("],\"now\":${bm.now_ms()},\"session\":${bm.json.text(session)},\"version\":${bm.json.text(bm.json.s(version))}}")
+        out.push((move part).into_str_lossy())
         out
     }?
 }

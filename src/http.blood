@@ -56,7 +56,7 @@ priv fn direct(call: Call) -> Reply needs { Direct } fails { bm.Error } {
 /// machine can read.
 priv fn with_curl(call: Call) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { bm.Error } {
     let body = bm.files.join(call.scratch, ".request-${bm.files.unique()?}.json")
-    if call.json is .Some(text) { bm.files.create(body, text)? }
+    if call.json is .Some(text) { bm.files.scratch(body, text)? }
     defer { let _ = try std.sys.Fs.remove(body) }
     let part = "${1000 + call.timeout_ms % 1000}"
     let cmd = std.sys.Command {

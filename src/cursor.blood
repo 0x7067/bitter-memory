@@ -122,7 +122,7 @@ priv fn database(c: bm.Client, path: str, marks: str, limit: u64, dry: bool, des
         c.spool(move batch)?
         let all: Vec<(str, std.json.Value)> = []
         for (k, hash) in seen.entries() { all.push((k.clone(), bm.json.s(hash))) }
-        bm.files.replace(index, bm.json.text(bm.json.obj(move all)))?
+        bm.files.swap(index, bm.json.text(bm.json.obj(move all)))?
     }
     count
 }

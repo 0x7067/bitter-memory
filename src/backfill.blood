@@ -215,16 +215,17 @@ pub fn Marks.get(m: Marks, key: str) -> Option<Mark> fails { bm.Error } {
     .Some(out)
 }
 
-/// Records `mark` on disk.
+/// Records `mark`. What it covers must be on disk already. Losing the newest marks only means
+/// reading some records again, which keep their keys.
 pub fn Marks.put(mut m: Marks, key: str, mark: Mark) needs { bm.files.Disk } fails { bm.Error } {
-    let session: str = ""
+    let session = std.bytes.Bytes.new()
     mark.session.encode(mut session)
     let v = bm.json.obj([
-        ("offset", bm.json.uint(mark.offset)), ("first", bm.json.s(mark.first)), ("session", bm.json.parse(session)?),
+        ("offset", bm.json.uint(mark.offset)), ("first", bm.json.s(mark.first)), ("session", bm.json.parse_bytes(session)?),
         ("last_ts", bm.json.opt_int(mark.last_ts)), ("db_pos", bm.json.list([bm.json.int(mark.row_ts), bm.json.s(mark.row_key)])),
     ])
     m.all = bm.json.with(std.mem.replace(mut m.all, .Null), key, move v)
-    bm.files.replace(m.path, "${bm.json.text(m.all)}\n")?
+    bm.files.swap(m.path, "${bm.json.text(m.all)}\n")?
 }
 
 // ---- transcripts that grow by whole lines

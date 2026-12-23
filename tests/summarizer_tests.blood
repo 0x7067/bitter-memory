@@ -26,7 +26,7 @@ priv fn next(path: str, id: str) -> Window needs { bm.db.Store } fails { bm.Erro
 priv fn live_facts(path: str) -> u64 needs { bm.db.Store } fails { bm.Error } { bm.db.sample_l0(path, "demo", 6000)?.facts.len() }
 
 test "late imports do not bring retired facts back" {
-    provide { std.sys.Host, bm.sqlite.Plain } {
+    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
         fresh() { path =>
             let at = bm.now_ms() - 5000
             seed(path, "a", at)?
@@ -61,7 +61,7 @@ priv fn through(path: str, id: str) -> i64 needs { bm.db.Store } fails { bm.Erro
 }
 
 test "bookkeeping is skipped without a model call" {
-    provide { std.sys.Host, bm.sqlite.Plain } {
+    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
         fresh() { path =>
             // The model sees only the real events of a mixed session, but the window covers the rest.
             notes(path, "mixed", "claude", 40, 2)?
@@ -91,7 +91,7 @@ test "injected context cannot pin itself again" {
 }
 
 test "a session that moved project and padded citations promote nothing" {
-    provide { std.sys.Host, bm.sqlite.Plain } {
+    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
         fresh() { path =>
             seed(path, "a", bm.now_ms() - 5000)?
             put(path, "{\"events\":[{\"session_id\":\"a\",\"event_type\":\"assistant_message\",\"content\":\"OK\"}]}")?

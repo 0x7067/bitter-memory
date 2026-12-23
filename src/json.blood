@@ -259,7 +259,7 @@ pub fn strs(items: Vec<str>) -> std.json.Value {
 }
 
 /// Appends `v` as a JSON string.
-pub fn push_str(mut out: str, v: str) { out.push(text(s(v))) }
+pub fn push_str(mut out: std.bytes.Bytes, v: str) { std.json.push_str(mut out, v) }
 
 /// The member `key` of an object, or `.None`.
 pub fn at(v: std.json.Value, key: str) -> Option<view std.json.Value> from { v } { v.get_view(key) }

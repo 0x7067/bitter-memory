@@ -54,7 +54,7 @@ pub fn run(c: bm.Client, agent: str, event: str, v: std.json.Value) -> Option<st
     if event == "session-start" {
         if !id.is_empty() { c.spool(bm.Batch { sessions: [move session] })? }
         if is_worker(v, transcript) {
-            let _ = try bm.kick(.None)
+            let _ = try c.kick(.None)
             return .None
         }
         let text = startup_facts(c, project)
@@ -70,7 +70,9 @@ pub fn run(c: bm.Client, agent: str, event: str, v: std.json.Value) -> Option<st
     let tool = bm.json.field(v, ["tool_name", "toolName"])
     let now = bm.now_ms()
     let events: Vec<bm.Event> = []
-    let make = Maker { id: id.clone(), tool, now, key, whole: v.clone() }
+    let make = Maker { id: id.clone(), tool, now, key }
+    // Every event keeps the whole call as its metadata.
+    let whole = bm.json.text(v)
     match event {
         "user-prompt" => events.push(make.event("user_message", "user", pick(v, ["prompt", "user_prompt", "message"]) ?? v)),
         "post-tool" => {
@@ -94,12 +96,12 @@ pub fn run(c: bm.Client, agent: str, event: str, v: std.json.Value) -> Option<st
         }
         _ => fail bm.refused("unknown hook event"),
     }
-    c.spool(bm.Batch { sessions: [move session], events })?
-    bm.kick(.None)?
+    c.spool(bm.Batch { sessions: [move session], events }, .Some(whole))?
+    c.kick(.None)?
     .None
 }
 
-priv struct Maker { id: str, tool: str, now: i64, key: Option<str>, whole: std.json.Value }
+priv struct Maker { id: str, tool: str, now: i64, key: Option<str> }
 
 priv fn Maker.event(m: Maker, kind: str, role: str, data: std.json.Value) -> bm.Event {
     bm.Event {
@@ -110,7 +112,6 @@ priv fn Maker.event(m: Maker, kind: str, role: str, data: std.json.Value) -> bm.
         tool_name: m.tool.clone(),
         ts_ms: .Some(m.now),
         dedupe_key: if m.key is .Some(k) { .Some("$k:$kind") } else { .None },
-        metadata: m.whole.clone(),
     }
 }
 
@@ -123,9 +124,9 @@ priv fn startup_facts(c: bm.Client, project: str) -> str needs { bm.Host } {
         return text
     }
     if c.read_snapshot(project) is .Some(last) {
-        let _ = try bm.kick(if last.fresh { .None } else { .Some(project.clone()) })
+        let _ = try c.kick(if last.fresh { .None } else { .Some(project.clone()) })
         return last.text.clone()
     }
-    let _ = try bm.kick(.None)
+    let _ = try c.kick(.None)
     c.cached_l0(project)
 }
