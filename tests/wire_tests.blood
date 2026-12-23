@@ -1,0 +1,57 @@
+namespace bm.wire
+
+/// Answers one request on the caller's thread.
+pub fn answer_next(listener: std.os.Fd) needs { Routes, Sockets } fails { std.sys.IoError } {
+    let ready = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut ready) }
+    std.sys.Poll.register_fd(mut ready, listener.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut ready, mut events, .None)?
+    serve_one(std.sys.Net.accept_nonblocking(listener)?)
+}
+
+test "a full URL as the request target means its path" {
+    let cases: Vec<(str, str)> = [
+        ("/ui?x=http://a/b", "/ui?x=http://a/b"), ("http://memory:8420/v1/stats?a=/b", "/v1/stats?a=/b"), ("HTTP://memory", "/"), ("http://memory?a=/b", "/?a=/b"),
+    ]
+    for c in cases { assert origin_form(c.0) == c.1 }
+}
+
+priv layer Echo: Routes {
+    fn answer(move req: Request) -> Response { Response { status: 200, content_type: "text/plain", body: move req.body } }
+}
+
+priv fn raw_request(payload: str) -> str needs { Sockets, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port = std.sys.Net.local_port(fd)?
+    let got: Result<str, std.sys.IoError> = scope {
+        let server = fork { provide { Echo } { let _ = try answer_next(fd) } }
+        let res: Result<str, std.sys.IoError> = try {
+            let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move client)
+            std.sys.Net.send(client, payload)?
+            std.sys.Net.shutdown_write(client)?
+            let out = std.bytes.Bytes.new()
+            while std.sys.Net.recv_upto(client, mut out, 4096)? > 0 {}
+            std.text.from_utf8_lossy(out.view_of())
+        }
+        server.join_ok()
+        res
+    }
+    got?
+}
+
+test "chunked bodies validate delimiters and trailers" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let ok = raw_request("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: yes\r\n\r\n")?
+        assert ok.starts_with("HTTP/1.1 200 ") && ok.ends_with("\r\n\r\nhello world")
+        let bad_data_end = raw_request("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n")?
+        assert bad_data_end.starts_with("HTTP/1.1 400 ")
+        let bad_size_line = raw_request("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5garbage\r\nhello\r\n0\r\n\r\n")?
+        assert bad_size_line.starts_with("HTTP/1.1 400 ")
+        let bare_lf = raw_request("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n")?
+        assert bare_lf.starts_with("HTTP/1.1 400 ")
+    }
+}

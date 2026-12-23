@@ -1,0 +1,250 @@
+/// The memory server: the HTTP API that other machines' `bm` calls, and the web UI.
+namespace bm.server
+
+pub bundle Api = { bm.summarizer.Work, bm.ui.Titles }
+
+/// Answers requests with settings `c`.
+pub layer Site(c: bm.Config): bm.wire.Routes needs { Api } {
+    /// Held while a large body is parsed and stored.
+    let turn: std.sync.Shared<std.sync.Mutex<Turn>> = std.sync.Shared.new_mutex<Turn>(Turn {})
+
+    fn answer(move req: bm.wire.Request) -> bm.wire.Response { answer(c, turn, move req) }
+    fn rest() { settle() }
+}
+
+/// Closes connections nobody uses, so that the database is one complete file again, and returns
+/// free memory to the system.
+priv fn settle() needs { bm.sqlite.Pool } {
+    bm.sqlite.Pool.clear()
+    let _ = std.mem.trim_heap()
+}
+
+struct Turn {}
+
+/// Requests with a body above this size take turns.
+const LARGE: u64 = 262_144
+
+/// Serves until SIGTERM or SIGINT.
+pub fn serve(c: bm.Config, bind: str) needs { bm.memory.Malloc, bm.summarizer.Work, bm.wire.Sockets, std.sys.Signals, std.tasks.Tasks } fails { bm.Error } {
+    let addr = try { std.sys.SocketAddr.parse(bind)? } catch { _ => fail bm.refused("invalid address '$bind'") }
+    bm.ensure(is_loopback(addr) || !c.token.is_empty(), "a token is required for a non-loopback listener")?
+    bm.db.open(c.db_path)?
+    let signals = bm.wire.stop_signals()?
+    defer { let _ = try signals.close() }
+    let listener = bm.wire.listen(addr)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = try { std.sys.Net.local_port(listener)? } catch { e => fail bm.Error.io(e) }
+    std.sys.Stdio.eprintln("INFO serving bitter-memory addr=${match addr {
+        .V4 { ip, .. } => std.sys.SocketAddr.v4(ip, port),
+        .V6 { ip, .. } => std.sys.SocketAddr.v6(ip, port),
+    }}")
+    provide { bm.ui.TitlesInMemory, bm.sqlite.Pooled(c.db_path.clone()) } {
+        scope {
+            let background = fork { summarize_forever(c) }
+            // Working out titles takes seconds the first time, so do it before anyone looks.
+            let warm = fork {
+                try { bm.ui.recent(c.db_path)? } catch { e => bm.warn("preparing the session list failed: ${e.msg}") }
+                settle()
+            }
+            bm.memory.give_back()
+            let failed: Option<bm.Error> = provide { Site(c.clone()) } {
+                try { bm.wire.run(move listener, signals)?; .None } catch { e => .Some(e) }
+            }
+            // Every request is answered. Don't wait for a model call that may take another minute:
+            // what it would have stored is summarized again after a restart.
+            if failed is .Some(e) { std.sys.Stdio.eprintln("Error: ${e.msg}") }
+            settle()
+            std.sys.Process.exit(if failed is .Some(_) { 1 } else { 0 })
+            background.cancel()
+            warm.cancel()
+        }
+    }
+}
+
+priv fn is_loopback(addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        .V4 { ip, .. } => ip.octets()[0] == 127,
+        .V6 { ip, .. } => ip == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+priv fn summarize_forever(c: bm.Config) needs { bm.summarizer.Work } {
+    if c.llm_url.is_empty() { return }
+    let secs = std.num.clamp(c.consolidate_interval_secs, 1, 1_000_000_000)
+    while true {
+        std.sys.Clock.sleep(std.time.seconds(secs.to_i64()))
+        try { let _ = bm.summarizer.run(c, .None, c.consolidate_batch, bm.now_ms() - secs.to_i64() * 1000)? } catch {
+            e => bm.warn("background consolidation failed: ${e.msg}"),
+        }
+        settle()
+    }
+}
+
+/// Whether a caller is on the tailnet, whose addresses are 100.64.0.0/10.
+fn is_tailnet(peer: Option<u32>) -> bool { if peer is .Some(ip) { (ip >> 22) == (100u32 << 2 | 1) } else { false } }
+
+/// Callers without the token learn nothing about which paths exist.
+priv fn unknown(c: bm.Config, req: bm.wire.Request) -> bm.wire.Response { bm.wire.empty(if is_allowed(c, req.authorization) { 404 } else { 401 }) }
+
+priv fn asset(kind: str, body: str) -> bm.wire.Response {
+    // The page and its files ship in one binary, so browsers must never mix versions.
+    bm.wire.Response { status: 200, content_type: kind.clone(), body: body.clone(), no_cache: true }
+}
+
+fn answer(c: bm.Config, turn: std.sync.Shared<std.sync.Mutex<Turn>>, move req: bm.wire.Request) -> bm.wire.Response needs { Api } {
+    if req.path.starts_with("/v1/") { return api(c, turn, move req) }
+    let answer: Option<bm.wire.Response> = match req.path {
+        "/" | "/ui" | "/ui/" => .Some(bm.wire.Response { status: 200, content_type: "text/html; charset=utf-8", body: bm.assets.PAGE }),
+        "/ui/app.js" => .Some(asset("text/javascript", bm.assets.SCRIPT)),
+        "/ui/app.css" => .Some(asset("text/css", bm.assets.STYLE)),
+        // Callers on the tailnet get the UI's token by themselves. Everyone else, public requests
+        // through a proxy included, must paste it.
+        "/ui/token" => .Some(if is_tailnet(req.peer) { bm.wire.json(200, bm.json.obj([("token", bm.json.s(c.token))])) } else { bm.wire.empty(403) }),
+        "/health" => .Some(bm.wire.json(200, bm.json.obj([("ok", bm.json.bool(true))]))),
+        _ => .None,
+    }
+    let .Some(res) = answer else { return unknown(c, req) }
+    if req.method == "GET" { res.clone() } else { bm.wire.empty(405) }
+}
+
+priv fn is_allowed(c: bm.Config, authorization: str) -> bool {
+    if c.token.is_empty() { return true }
+    if !authorization.starts_with("Bearer ") { return false }
+    // Compare hashes, so that neither the time taken nor the length says anything.
+    std.crypto.ct_eq(bm.files.sha256(authorization[7..authorization.len()]), bm.files.sha256(c.token))
+}
+
+/// Why a request was turned away before any work was done.
+priv struct Turned { status: u16, why: str }
+
+priv fn turned(status: u16, why: str) -> Turned { Turned { status, why: why.clone() } }
+
+priv const READS: [str; 6] = ["stats", "l0/context", "ui/sessions", "ui/session", "ui/usage", "ui/find"]
+priv const WRITES: [str; 3] = ["events/batch", "sessions/upsert", "consolidate"]
+
+priv fn api(c: bm.Config, turn: std.sync.Shared<std.sync.Mutex<Turn>>, move req: bm.wire.Request) -> bm.wire.Response needs { Api } {
+    let name: view str = req.path[4..req.path.len()]
+    let tool = name.starts_with("tools/") && name.len() > 6 && !name[6..name.len()].contains("/")
+    let read = READS.to_vec().contains(name.to_owned())
+    if !read && !tool && !WRITES.to_vec().contains(name.to_owned()) { return unknown(c, req) }
+    if !is_allowed(c, req.authorization) { return bm.wire.empty(401) }
+    if req.method != (if read { "GET" } else { "POST" }) { return bm.wire.empty(405) }
+    let route = name.to_owned()
+    if req.body.len() <= LARGE { return reply(c, read, route, move req) }
+    // Parsed, a body takes several times its size, and SQLite has one writer at a time anyway.
+    std.sync.Shared.with_mutex<Turn, bm.wire.Response>(turn, |mut _t: Turn| -> bm.wire.Response { reply(c, read, route, move req) })
+}
+
+priv fn reply(c: bm.Config, read: bool, route: str, move req: bm.wire.Request) -> bm.wire.Response needs { Api } {
+    try {
+        if route == "ui/session" {
+            let .Some(id) = param(req.query, "id")? else { fail turned(400, "missing field `id`") }
+            let parts = bm.ui.conversation(c.db_path, id, param(req.query, "known")?)?
+            let first = parts.try_remove(0) ?? ""
+            return bm.wire.Response { status: 200, content_type: "application/json", body: move first, more: move parts }
+        }
+        let out = if read { look(c, route, req.query)? } else {
+            // Also what makes a browser ask first before another site's page can post here.
+            if !is_json(req.content_type) { fail turned(415, "expected content-type: application/json") }
+            let v = try { bm.json.parse_owned(move req.body)? } catch { e => fail turned(400, e.msg) }
+            act(c, route, move v)?
+        }
+        bm.wire.json(200, out)
+    } catch {
+        bm.Error { msg, .. } => bm.wire.json(400, bm.json.obj([("error", bm.json.s(msg))])),
+        Turned { status, why } => bm.wire.Response { status, content_type: "text/plain; charset=utf-8", body: why.clone() },
+    }
+}
+
+priv fn is_json(content_type: str) -> bool {
+    let end = bm.text.find(content_type, ";") ?? content_type.len()
+    let kind = std.text.ascii_lower_str(bm.text.trim(content_type[0..end]).to_owned())
+    kind == "application/json" || (kind.starts_with("application/") && kind.ends_with("+json"))
+}
+
+/// The last value of `key` in a query string.
+priv fn param(query: str, key: str) -> Option<str> fails { Turned } {
+    let out: Option<str> = .None
+    for part in std.text.split(query, "&") {
+        let eq = bm.text.find(part, "=") ?? part.len()
+        if unescape(part[0..eq].clone()) != key { continue }
+        if out.is_some() { fail turned(400, "duplicate field `$key`") }
+        out = .Some(if eq < part.len() { unescape(part[eq + 1..part.len()].clone()) } else { "" })
+    }
+    out
+}
+
+fn unescape(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        i += 1
+        if c == '%' && i + 2 <= raw.len() && hex(raw.byte(i)) is .Some(hi) && hex(raw.byte(i + 1)) is .Some(lo) {
+            out.push_byte(hi * 16 + lo)
+            i += 2
+        } else { out.push_byte(if c == '+' { ' ' } else { c }) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let d = c | 0x20
+    if d >= 'a' && d <= 'f' { .Some(d - 'a' + 10) } else { .None }
+}
+
+priv fn number(query: str, key: str) -> Option<i64> fails { Turned } {
+    let .Some(text) = param(query, key)? else { return .None }
+    let n: Option<i64> = try std.num.parse_i64(text)
+    if n is .None { fail turned(400, "`$key` must be an integer") }
+    n
+}
+
+priv fn look(c: bm.Config, name: str, query: str) -> std.json.Value needs { Api } fails { bm.Error, Turned } {
+    let path = c.db_path.clone()
+    match name {
+        "stats" => bm.db.with(path) { d => bm.db.stats(d)? }?,
+        "l0/context" => {
+            let asked: Option<u64> = .None
+            if param(query, "max_chars")? is .Some(text) {
+                asked = try std.num.parse_u64(text)
+                if asked is .None { fail turned(400, "`max_chars` must be a whole number") }
+            }
+            let n = std.num.min(asked ?? c.l0_max_chars, c.l0_max_chars)
+            let expiry = param(query, "with_expiry")? ?? "false"
+            if expiry != "true" && expiry != "false" { fail turned(400, "`with_expiry` must be true or false") }
+            let got = bm.db.sample_l0(path, param(query, "project")? ?? "", n)?
+            if expiry == "true" { bm.json.obj([("sampled_at_ms", bm.json.int(got.at)), ("entries", bm.encode_facts(got.facts))]) }
+            else { bm.json.obj([("context", bm.json.s(bm.render_facts(got.facts, bm.now_ms(), n)))]) }
+        }
+        "ui/sessions" => bm.ui.sessions(path, bm.ui.Sessions {
+            agent: param(query, "agent")? ?? "", host: param(query, "host")? ?? "", project: param(query, "project")? ?? "",
+            offset: number(query, "offset")?, limit: number(query, "limit")?,
+        })?,
+        "ui/usage" => bm.ui.usage(path, number(query, "hours")?)?,
+        _ => {
+            let .Some(q) = param(query, "q")? else { fail turned(400, "missing field `q`") }
+            bm.ui.find(path, q)?
+        }
+    }
+}
+
+/// `v` with the shape a route expects, or the status that says it has another.
+priv fn act(c: bm.Config, name: str, move v: std.json.Value) -> std.json.Value needs { Api } fails { bm.Error, Turned } {
+    match name {
+        "events/batch" => {
+            let b = try { bm.Batch.decode(move v)? } catch { e => fail turned(422, e.msg) }
+            bm.db.ingest(c.db_path, b)?
+        }
+        "sessions/upsert" => {
+            let s = try { bm.Session.decode(v)? } catch { e => fail turned(422, e.msg) }
+            bm.db.ingest(c.db_path, bm.Batch { sessions: [s] })?
+        }
+        "consolidate" => {
+            let (session, limit) = try { (bm.json.want_opt_str(v, "session")?, bm.json.want_uint(v, "limit")?) } catch { e => fail turned(422, e.msg) }
+            bm.summarizer.run(c, session, limit ?? 8)?
+        }
+        _ => bm.db.tool(c.db_path, unescape(std.text.replace(name[6..name.len()].clone(), "+", "%2B")), v)?,
+    }
+}

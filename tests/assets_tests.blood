@@ -1,0 +1,5 @@
+namespace bm.embed
+
+test "the embedded web UI matches the files in ui/" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text(TARGET)? == render()? }
+}

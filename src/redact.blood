@@ -1,0 +1,137 @@
+/// Removes secret-shaped values from everything `bm` stores.
+///
+/// The database is the one place every host, agent and importer writes to, so nothing is stored
+/// or indexed before it has passed through here.
+namespace bm.redact
+
+priv const PLAIN: regex.CompileOptions = regex.CompileOptions {}
+priv const PRIVATE_KEY: Option<regex.Matcher> = try regex.Matcher.compile("(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", PLAIN)
+priv const ANTHROPIC: Option<regex.Matcher> = try regex.Matcher.compile("sk-ant-[A-Za-z0-9_-]{20,}", PLAIN)
+priv const OPENAI: Option<regex.Matcher> = try regex.Matcher.compile("\\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{24,}\\b", PLAIN)
+priv const GITHUB: Option<regex.Matcher> = try regex.Matcher.compile("\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\\b", PLAIN)
+priv const GITHUB_PAT: Option<regex.Matcher> = try regex.Matcher.compile("\\bgithub_pat_[A-Za-z0-9_]{20,}\\b", PLAIN)
+priv const AWS: Option<regex.Matcher> = try regex.Matcher.compile("\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b", PLAIN)
+priv const SLACK: Option<regex.Matcher> = try regex.Matcher.compile("\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b", PLAIN)
+priv const GOOGLE: Option<regex.Matcher> = try regex.Matcher.compile("\\bAIza[0-9A-Za-z_-]{30,}\\b", PLAIN)
+priv const STRIPE: Option<regex.Matcher> = try regex.Matcher.compile("\\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\\b", PLAIN)
+priv const JWT: Option<regex.Matcher> = try regex.Matcher.compile("\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b", PLAIN)
+priv const OURS: Option<regex.Matcher> = try regex.Matcher.compile("\\bbm_[0-9a-f]{32,}\\b", PLAIN)
+
+/// What replaces a match of each rule, in the order the rules apply.
+priv const LABELS: [str; 11] = [
+    "private-key", "anthropic-key", "openai-key", "github-token", "github-token", "aws-access-key",
+    "slack-token", "google-api-key", "stripe-key", "jwt", "bitter-memory-token",
+]
+
+priv fn found(rule: u64, text: str) -> Vec<regex.Span> {
+    match rule {
+        0 => spans(PRIVATE_KEY, text),
+        1 => spans(ANTHROPIC, text),
+        2 => spans(OPENAI, text),
+        3 => spans(GITHUB, text),
+        4 => spans(GITHUB_PAT, text),
+        5 => spans(AWS, text),
+        6 => spans(SLACK, text),
+        7 => spans(GOOGLE, text),
+        8 => spans(STRIPE, text),
+        9 => spans(JWT, text),
+        _ => spans(OURS, text),
+    }
+}
+
+/// The compiler builds the patterns and cannot say here that all of them compiled. The tests try
+/// each one; a broken one would remove all text, not let a secret through.
+priv fn spans(rule: Option<regex.Matcher>, text: str) -> Vec<regex.Span> {
+    let .Some(m) = rule else { return [regex.Span { lo: 0, hi: text.len() }] }
+    Vec { items: regex.find_all(m, text) }
+}
+
+/// `text` with each secret replaced by `[REDACTED:<rule>]`, or `.None` when it holds none.
+pub fn scrub(text: str) -> Option<str> {
+    let out: Option<str> = .None
+    for rule in 0..LABELS.len {
+        let now: view str = if out is .Some(t) { t } else { text }
+        let spans = found(rule, now)
+        if spans.is_empty() { continue }
+        let next: str = ""
+        let at: u64 = 0
+        for s in spans {
+            next.push(now[at..s.lo])
+            next.push("[REDACTED:${LABELS[rule]}]")
+            at = s.hi
+        }
+        next.push(now[at..now.len()])
+        out = .Some(move next)
+    }
+    out
+}
+
+/// `text` without its secrets.
+pub fn clean(text: str) -> str { scrub(text) ?? text.clone() }
+
+priv fn tally(text: str, mut hits: std.OrderedMap<str, i64>) {
+    for rule in 0..LABELS.len {
+        let n = found(rule, text).len().to_i64()
+        if n > 0 { hits.insert(LABELS[rule].clone(), (hits.get_cloned(LABELS[rule]) ?? 0) + n) }
+    }
+}
+
+/// Runs `text_columns` of every row of one page through `scrub` and writes back what changed.
+/// Each row starts with its key. Answers how many rows held a secret.
+priv fn page(d: bm.sqlite.Conn, rows: Vec<Vec<bm.sqlite.Val>>, update: str, apply: bool) -> i64 needs { bm.sqlite.Lib } fails { bm.Error } {
+    let changed: Vec<Vec<bm.sqlite.Val>> = []
+    for row in rows {
+        let next: Vec<bm.sqlite.Val> = [row[0].clone()]
+        let dirty = false
+        for i in 1..row.len() {
+            if scrub(row[i].as_text()) is .Some(t) { dirty = true; next.push(bm.sqlite.text(t)) }
+            else { next.push(row[i].clone()) }
+        }
+        if dirty { changed.push(move next) }
+    }
+    if apply && !changed.is_empty() {
+        d.write() { for row in changed { let _ = d.run(update, row)? } }?
+    }
+    changed.len().to_i64()
+}
+
+/// Rewrites what was stored before redaction existed. Without `apply` it only counts.
+pub fn existing(path: str, apply: bool) -> std.json.Value needs { bm.db.Store } fails { bm.Error } {
+    bm.db.with(path) { d =>
+        let hits: std.OrderedMap<str, i64> = std.OrderedMap.new()
+        let scanned: i64 = 0
+        let events: i64 = 0
+        let last: i64 = 0
+        loop {
+            let rows = d.rows("SELECT id,content,metadata_json FROM events WHERE id>? ORDER BY id LIMIT 1000", [bm.sqlite.int(last)])?
+            if rows.is_empty() { break }
+            last = rows[rows.len() - 1][0].as_int()
+            scanned += rows.len().to_i64()
+            for row in rows { tally(row[1].as_text(), mut hits); tally(row[2].as_text(), mut hits) }
+            events += page(d, rows, "UPDATE events SET content=?2, metadata_json=?3 WHERE id=?1", apply)?
+        }
+        let sessions: i64 = 0
+        let after: str = ""
+        loop {
+            let rows = d.rows("SELECT session_id,title,metadata_json,summary FROM sessions WHERE session_id>? ORDER BY session_id LIMIT 1000", [bm.sqlite.text(after)])?
+            if rows.is_empty() { break }
+            after = rows[rows.len() - 1][0].as_text()
+            sessions += page(d, rows, "UPDATE sessions SET title=?2, metadata_json=?3, summary=?4 WHERE session_id=?1", apply)?
+        }
+        // A model wrote these, and it may have quoted a secret. Cache keys stay as they are so that
+        // lookups keep finding their facts.
+        let derived = page(d, d.rows("SELECT id,topic,summary,entities_json,files_json,decisions_json FROM episodes", [])?,
+            "UPDATE episodes SET topic=?2,summary=?3,entities_json=?4,files_json=?5,decisions_json=?6 WHERE id=?1", apply)?
+        derived += page(d, d.rows("SELECT id,value FROM hot_cache", [])?, "UPDATE hot_cache SET value=?2 WHERE id=?1", apply)?
+        let matches: Vec<(str, std.json.Value)> = []
+        for (label, n) in hits.entries() { matches.push((label.clone(), bm.json.int(n))) }
+        bm.json.obj([
+            ("dry_run", bm.json.bool(!apply)),
+            ("events_scanned", bm.json.int(scanned)),
+            ("events_redacted", bm.json.int(events)),
+            ("sessions_redacted", bm.json.int(sessions)),
+            ("derived_redacted", bm.json.int(derived)),
+            ("matches", bm.json.obj(move matches)),
+        ])
+    }?
+}

@@ -1,0 +1,866 @@
+/// What the web UI shows. Stored events stay verbatim; these views pair tool calls with their
+/// results, drop copies that hooks and transcripts both report, and keep harness text apart from
+/// what people typed.
+namespace bm.ui
+
+pub bundle View = { bm.db.Store, Titles }
+
+priv const PARENT: str = "json_extract(metadata_json,'$$.parent_session_id')"
+/// A hook and a transcript report the same event moments apart.
+const DUPLICATE_MS: i64 = 60_000
+const MESSAGE_CHARS: u64 = 6000
+/// Shorter sessions without a typed prompt are harness probes.
+const PROBE_EVENTS: i64 = 40
+const PREVIEW_CHARS: u64 = 200
+const TITLE_CHARS: u64 = 140
+
+// ---- text
+
+/// The first `max` characters of `s`, marked when that cuts something off.
+fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let end = bm.char_offset(s, 0, max)
+    if end == s.len() { s.clone() } else { "${s[0..end]}…" }
+}
+
+/// `s` on one line, with single spaces, in at most `max` characters.
+fn one_line(s: str, max: u64) -> str {
+    let out: str = ""
+    let at = bm.text.skip_space(s, 0)
+    while at < s.len() {
+        let end = bm.text.skip_word(s, at)
+        if !out.is_empty() { out.push(" ") }
+        out.push(s[at..end])
+        if out.len() > max * 4 { break }
+        at = bm.text.skip_space(s, end)
+    }
+    clip(out, max)
+}
+
+/// `text` without its `<tag …>…</tag>` blocks. A block left open runs to the end.
+priv fn strip_blocks(text: str, tag: str) -> str {
+    let open = "<$tag"
+    let close = "</$tag>"
+    let out: str = ""
+    let at: u64 = 0
+    while bm.text.find(text, open, at) is .Some(start) {
+        let after = start + open.len()
+        if after >= text.len() || (text.byte(after) != '>' && text.byte(after) != ' ') {
+            out.push(text[at..after])
+            at = after
+            continue
+        }
+        out.push(text[at..start])
+        at = if bm.text.find(text, close, after) is .Some(end) { end + close.len() } else { text.len() }
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+@derive(Eq)
+enum Prompt {
+    Typed { text: str }
+    /// Another agent or an automation wrote it.
+    Relayed { label: str, text: str }
+    /// Text the harness sent as if the user had, with a short name for it.
+    Injected { label: str, text: str }
+    Empty
+}
+
+/// Harnesses put these blocks around a typed prompt, or in its place.
+const WRAPPERS: [str; 7] = [
+    "system-reminder", "system_instructions", "recommended_plugins", "codex_internal_context",
+    "environment_context", "user_instructions", "ADDITIONAL_METADATA",
+]
+
+/// How text that a harness injected starts, and what to call it.
+const MARKERS: [(str, str); 17] = [
+    ("<task-notification", "Background task finished"),
+    ("[bb system]", "BB system message"),
+    ("Another Claude session sent a message", "Message from another agent"),
+    ("<agent-message", "Message from another agent"),
+    ("<teammate-message", "Message from another agent"),
+    ("# AGENTS.md instructions", "Project instructions"),
+    ("<hook_prompt", "Hook message"),
+    ("Stop hook feedback:", "Hook message"),
+    ("[SYSTEM NOTIFICATION", "Background task finished"),
+    ("<local-command", "Local command"),
+    ("<turn_aborted", "Turn interrupted"),
+    ("[Request interrupted", "Turn interrupted"),
+    ("[Image:", "Image attached"),
+    ("Base directory for this skill:", "Skill loaded"),
+    ("<bitter-memory-l0", "Memory context"),
+    ("Tool loaded.", "Tools loaded"),
+    ("This session is being continued from a previous conversation", "Context summarized"),
+]
+
+/// The text inside the first `<name>…</name>`.
+priv fn inside(text: str, name: str) -> Option<str> {
+    let open = "<$name>"
+    let .Some(start) = bm.text.find(text, open) else { return .None }
+    let from = start + open.len()
+    let .Some(end) = bm.text.find(text, "</$name>", from) else { return .None }
+    .Some(bm.text.trim(text[from..end]).to_owned())
+}
+
+/// What the person typed inside a harness's own framing, when `text` has a framing this knows.
+priv fn unwrap_prompt(text: str) -> Option<str> {
+    if text.starts_with("<command-") {
+        let .Some(name) = inside(text, "command-name") else { return .None }
+        return .Some(bm.text.trim("$name ${inside(text, "command-args") ?? ""}").to_owned())
+    }
+    let mid_turn = "The user sent a new message while you were working:"
+    if text.starts_with(mid_turn) {
+        let rest: view str = text[mid_turn.len()..text.len()]
+        let end = rest.len()
+        // The footer comes last. A person can type "IMPORTANT:" too.
+        for m in ["\n\nThis is how Claude Code surfaces", "\n\nIMPORTANT: After completing your current task"] {
+            let at: Option<u64> = try std.text.rfind(rest, m)
+            if at is .Some(n) { end = n; break }
+        }
+        return .Some(bm.text.trim(rest[0..end]).to_owned())
+    }
+    let with_files = "# Files mentioned by the user:"
+    if text.starts_with(with_files) {
+        let marker = "\n## My request"
+        let .Some(at) = bm.text.find(text, marker, with_files.len()) else { return .None }
+        let .Some(line) = bm.text.find(text, "\n", at + marker.len()) else { return .None }
+        let names: Vec<str> = []
+        for l in std.text.lines(text[with_files.len()..at]) {
+            if !l.starts_with("## ") { continue }
+            if bm.text.find(l, ": ") is .Some(colon) && colon >= 3 { names.push(l[3..colon].clone()) }
+        }
+        return .Some("${bm.text.trim(text[line + 1..text.len()])}\n\nAttached: ${std.text.join(names, ", ")}")
+    }
+    .None
+}
+
+fn classify_prompt(raw: str) -> Prompt {
+    let whole = raw.clone()
+    for tag in WRAPPERS { if whole.contains(tag) { whole = strip_blocks(whole, tag) } }
+    let text = bm.text.trim(whole).to_owned()
+    if text.starts_with("<USER_REQUEST>") {
+        let end = bm.text.find(text, "</USER_REQUEST>", 14) ?? text.len()
+        text = bm.text.trim(text[14..end]).to_owned()
+    }
+    if text.is_empty() { return .Empty }
+    // Harnesses wrap what a person typed. Show it as they typed it.
+    if unwrap_prompt(text) is .Some(typed) { return .Typed { text: typed.clone() } }
+    for m in [("[bb message from", "From another agent"), ("[bb automation", "From an automation")] {
+        if text.starts_with(m.0) {
+            let from: u64 = if bm.text.find(text, "]") is .Some(at) { at + 1 } else { 0 }
+            return .Relayed { label: m.1.clone(), text: bm.text.trim(text[from..text.len()]).to_owned() }
+        }
+    }
+    for m in MARKERS { if text.starts_with(m.0) { return .Injected { label: m.1.clone(), text } } }
+    .Typed { text }
+}
+
+/// A prompt as a title: one line, without Markdown marks or link targets.
+fn prompt_title(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len() && (text.byte(at) == '#' || text.byte(at) == ' ' || text.byte(at) == '\n') { at += 1 }
+    let out: str = ""
+    while bm.text.find(text, "](", at) is .Some(i) {
+        let .Some(end) = bm.text.find(text, ")", i) else { break }
+        let before: view str = text[at..i]
+        let open: Option<u64> = try std.text.rfind(before, "[")
+        if open is .Some(o) {
+            out.push(before[0..o])
+            out.push(before[o + 1..before.len()])
+        } else { out.push(text[at..end + 1]) }
+        at = end + 1
+    }
+    out.push(text[at..text.len()])
+    one_line(out, TITLE_CHARS)
+}
+
+// ---- tool calls
+
+/// Every non-empty string that follows an unescaped `"key":"` in raw JSON. Quoted transcript text
+/// escapes its quotes, so it can never match.
+priv fn raw_field(raw: str, key: str) -> Vec<str> {
+    let needle = "\"$key\":\""
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while bm.text.find(raw, needle, at) is .Some(i) {
+        at = i + needle.len()
+        if bm.text.find(raw, "\"", at) is .Some(end) && end > at { out.push(raw[at..end].clone()) }
+    }
+    out
+}
+
+priv fn call_ids(raw: str) -> Vec<str> {
+    for key in ["tool_use_id", "call_id", "toolCallId", "callID"] {
+        let ids = raw_field(raw, key)
+        ids.dedup()
+        if !ids.is_empty() { return ids }
+    }
+    []
+}
+
+/// A call's arguments, which sit under a different key in each harness. Codex sends them as text.
+priv fn arguments(call: std.json.Value) -> std.json.Value {
+    for key in ["input", "arguments", "args", "parameters"] {
+        let .Some(v) = bm.json.at(call, key) else { continue }
+        if v.is_null() { continue }
+        if v.as_str() is .Some(text) {
+            let inner: Option<std.json.Value> = try bm.json.parse(text)
+            if inner is .Some(found) && found.is_object() { return found.clone() }
+            return bm.json.obj([("input", bm.json.s(text))])
+        }
+        return v.to_owned()
+    }
+    call.clone()
+}
+
+/// The strings among the members of the list `v`, or their `key` members when one is given.
+priv fn strings(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !v.is_array() { return out }
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { continue }
+        let found: Option<str> = if key.is_empty() { x.as_str() } else if bm.json.at(x, key) is .Some(m) { m.as_str() } else { .None }
+        if found is .Some(text) { out.push(text.clone()) }
+    }
+    out
+}
+
+const TELLING: [str; 20] = [
+    "command", "cmd", "CommandLine", "file_path", "filePath", "path", "Path", "TargetFile", "pattern", "query",
+    "url", "skill", "sql", "code", "task_name", "description", "prompt", "message", "input", "session_id",
+]
+
+/// One line that says what a call does.
+fn headline(args: std.json.Value) -> str {
+    if bm.json.at(args, "questions") is .Some(q) {
+        let asked = strings(q, "question")
+        if !asked.is_empty() { return one_line(std.text.join(asked, " "), 600) }
+    }
+    for key in TELLING {
+        let .Some(v) = bm.json.at(args, key) else { continue }
+        if v.as_str() is .Some(text) {
+            if !bm.text.is_blank(text) { return one_line(text, PREVIEW_CHARS) }
+        } else {
+            let words = strings(v, "")
+            if !words.is_empty() { return one_line(std.text.join(words, " "), PREVIEW_CHARS) }
+        }
+    }
+    if args.is_object() && args.len() == 0 { return "" }
+    one_line(bm.json.text(args), PREVIEW_CHARS)
+}
+
+/// A tool's output when it is a JSON list of text parts. Any other output is plain text.
+priv fn joined_parts(raw: str) -> Option<str> {
+    if !raw.starts_with("[") { return .None }
+    let v: Option<std.json.Value> = try bm.json.parse(raw)
+    let .Some(parts) = v else { return .None }
+    let texts = strings(parts, "text")
+    if texts.is_empty() { .None } else { .Some(std.text.join(texts, "")) }
+}
+
+/// Whether the output itself says that the call failed. Harnesses that only print a status put it
+/// on the first lines.
+fn failed(output: str) -> bool {
+    let from = bm.text.skip_space(output, 0)
+    let head: view str = output[from..bm.char_offset(output, from, 160)]
+    if head.starts_with("Script failed") { return true }
+    for p in ["Exit code ", "Exit code: ", "exited with code "] {
+        if bm.text.find(head, p) is .Some(at) && at + p.len() < head.len() {
+            let c = head.byte(at + p.len())
+            if c == '-' || (c >= '1' && c <= '9') { return true }
+        }
+    }
+    false
+}
+
+// ---- one session as a conversation
+
+struct Item {
+    /// The event number, which is how to cite this item.
+    seq: i64
+    ts: i64
+    kind: str
+    text: str
+    /// There is more text than was sent. `sessions_read` has it.
+    more: bool = false
+    label: str
+    end: Option<i64> = .None
+    result: Option<i64> = .None
+    /// Further events that hold parts of the same result.
+    rest: Vec<i64> = []
+    out: str = ""
+    failed: bool = false
+}
+
+/// Appends the item as JSON, with its keys in order.
+priv fn Item.encode(x: Item, mut to: std.bytes.Bytes) {
+    to.push_str("{")
+    if x.end is .Some(n) { to.push_str("\"end\":$n,") }
+    if x.failed { to.push_str("\"failed\":true,") }
+    to.push_str("\"kind\":\"${x.kind}\",\"label\":")
+    bm.json.push_str(mut to, x.label)
+    if x.more { to.push_str(",\"more\":true") }
+    if !x.out.is_empty() {
+        to.push_str(",\"out\":")
+        bm.json.push_str(mut to, x.out)
+    }
+    if !x.rest.is_empty() {
+        to.push_str(",\"rest\":[")
+        for i in 0..x.rest.len() { to.push_str(if i > 0 { ",${x.rest[i]}" } else { "${x.rest[i]}" }) }
+        to.push_str("]")
+    }
+    if x.result is .Some(n) { to.push_str(",\"result\":$n") }
+    to.push_str(",\"seq\":${x.seq},\"text\":")
+    bm.json.push_str(mut to, x.text)
+    to.push_str(",\"ts\":${x.ts}}")
+}
+
+priv struct Row {
+    seq: i64
+    ts: i64
+    kind: str
+    tool: str
+    content: str
+    metadata: str
+    /// Sent live by a prompt hook, which fires once per prompt.
+    hook: bool
+}
+
+/// What a record says about one tool result before the result itself is read.
+@derive(Copy)
+priv struct Answer {
+    /// `.None` when the record names a call that was never saved.
+    call: Option<u64>
+    failed: bool
+    /// When the call ended by the harness's own clock, for results stored with their call's time.
+    end: Option<i64>
+    /// The record holds both call and result, so equal times measure nothing.
+    joint: bool
+}
+
+/// A tool part as OpenCode saves it: live as each state changes, and once more in its final state
+/// when the session is imported.
+priv struct Part { id: Option<str>, backfilled: bool, done: bool, end: Option<i64> }
+
+priv fn opencode_part(metadata: str) -> Option<Part> {
+    let backfilled = metadata.contains("\"bm_opencode_kind\":\"part\"")
+    if !backfilled && !metadata.contains("\"status\":\"completed\"") && !metadata.contains("\"status\":\"error\"") { return .None }
+    let parsed: Option<std.json.Value> = try bm.json.parse(metadata)
+    let .Some(whole) = parsed else { return .None }
+    let part: view std.json.Value = whole
+    if bm.json.at(whole, "original") is .Some(o) && o.is_object() { part = o }
+    let .Some(st) = bm.json.path(part, ["state", "status"]) else { return .None }
+    let .Some(status) = st.as_str() else { return .None }
+    let id: Option<str> = if bm.json.at(part, "callID") is .Some(x) { x.as_str() } else { .None }
+    // A live part's own ID names the update, not the call.
+    if id is .None && backfilled && bm.json.at(part, "id") is .Some(x) { id = x.as_str() }
+    let end: Option<i64> = if bm.json.path(part, ["time", "completed"]) is .Some(x) { x.as_i64() } else { .None }
+    if end is .None && bm.json.path(part, ["state", "time", "end"]) is .Some(x) { end = x.as_i64() }
+    .Some(Part { id, backfilled, done: status == "completed" || status == "error", end })
+}
+
+/// Builds a session's items from its events in order.
+priv struct Outline {
+    items: Vec<Item> = []
+    hidden: u64 = 0
+    /// When each text was last seen, by its hash.
+    seen: std.SecureMap<u64, i64>
+    calls: std.SecureMap<str, u64>
+    /// Calls still waiting for a result, oldest first.
+    open: Vec<u64> = []
+    /// Calls saved without an ID, by the hash of their tool and arguments.
+    unnamed: std.SecureMap<u64, Vec<u64>>
+    /// The call the previous event answered. One result can span several events.
+    answered: Option<u64> = .None
+    /// Results the last full record announced. Its later parts carry no metadata.
+    answers: Vec<Answer> = []
+}
+
+priv fn Outline.new() -> Outline needs { std.sys.Random } fails { bm.Error } {
+    try { Outline { seen: std.SecureMap.new()?, calls: std.SecureMap.new()?, unnamed: std.SecureMap.new()? } } catch { e => fail bm.Error.io(e) }
+}
+
+priv fn digest(a: str, b: str) -> u64 { std.crypto.siphash13(std.crypto.siphash13(0, 0, a), 0, b) }
+
+/// How far apart two times are. Sessions can hold any number as a time, so this must not overflow.
+@overflow(wrap)
+fn apart(a: i64, b: i64) -> i64 { if a > b { a - b } else { b - a } }
+
+/// Harnesses replay history and save a prompt in several places, so the same text soon after is a
+/// copy, unless a hook reports that it was sent again.
+priv fn Outline.repeated(mut o: Outline, kind: str, text: str, r: Row) -> bool {
+    let key = digest(kind, bm.text.trim(text))
+    let last = o.seen.get_cloned(key)
+    o.seen.insert(key, r.ts)
+    if last is .Some(t) { apart(r.ts, t) < DUPLICATE_MS && !r.hook } else { false }
+}
+
+/// Lists the results that a record holds, in order.
+priv fn Outline.announce(mut o: Outline, metadata: str) {
+    let found: Vec<Answer> = []
+    if metadata.contains("\"type\":\"tool_result\"") {
+        let parsed: Option<std.json.Value> = try bm.json.parse(metadata)
+        if parsed is .Some(v) && bm.json.path(v, ["message", "content"]) is .Some(parts) && parts.is_array() {
+            for i in 0..parts.len() {
+                let .Some(part) = parts.at_view(i) else { continue }
+                if bm.json.field(part, ["type"]) != "tool_result" { continue }
+                found.push(Answer { call: o.calls.get_cloned(bm.json.field(part, ["tool_use_id"])), failed: bm.json.is_true(part, "is_error"), end: .None, joint: false })
+            }
+        }
+    }
+    if found.is_empty() {
+        let part = opencode_part(metadata)
+        let bad = metadata.contains("\"is_error\":true") || metadata.contains("\"isError\":true")
+        for id in call_ids(metadata) {
+            found.push(Answer { call: o.calls.get_cloned(id), failed: bad, end: if part is .Some(p) { p.end } else { .None }, joint: part.is_some() })
+        }
+    }
+    if !found.is_empty() { o.answers = found }
+}
+
+priv fn Outline.message(mut o: Outline, r: Row, kind: str, label: str, text: str) {
+    if bm.text.is_blank(text) || o.repeated(kind, text, r) {
+        o.hidden += 1
+        return
+    }
+    let shown = clip(bm.text.trim(text).to_owned(), MESSAGE_CHARS)
+    o.items.push(Item {
+        seq: r.seq, ts: r.ts, kind: kind.clone(), text: move shown,
+        more: bm.char_offset(text, 0, MESSAGE_CHARS) < text.len(), label: label.clone(),
+    })
+}
+
+/// The saved copy of the call that `part` updates, among `copies` with the same arguments.
+priv fn Outline.earlier(o: Outline, copies: Vec<u64>, part: Part, named: bool, r: Row) -> Option<u64> {
+    if part.backfilled {
+        let best: Option<u64> = .None
+        for at in copies {
+            if best is .None || (best is .Some(b) && apart(o.items[at].ts, r.ts) < apart(o.items[b].ts, r.ts)) { best = .Some(at) }
+        }
+        if best is .Some(b) && apart(o.items[b].ts, r.ts) < 2 * DUPLICATE_MS { return .Some(b) }
+    } else if part.done && !named {
+        for at in copies { if o.items[at].result is .None { return .Some(at) } }
+    }
+    .None
+}
+
+priv fn Outline.call(mut o: Outline, r: Row) {
+    let parsed: Option<std.json.Value> = try bm.json.parse(r.content)
+    let call = move parsed ?? bm.json.obj([("input", bm.json.s(r.content))])
+    let part = opencode_part(r.metadata)
+    let id: Option<str> = .None
+    for k in ["call_id", "id"] { if id is .None && bm.json.at(call, k) is .Some(x) { id = x.as_str() } }
+    if id is .None && part is .Some(p) { id = p.id.clone() }
+    if id is .None {
+        let ids = call_ids(r.metadata)
+        if !ids.is_empty() { id = .Some(ids[0].clone()) }
+    }
+    let name = id ?? ""
+    let args = arguments(call)
+    let same = digest(r.tool, bm.json.text(args))
+    let earlier = o.calls.get_cloned(name)
+    if earlier is .None && part is .Some(p) && o.unnamed.get_cloned(same) is .Some(copies) {
+        earlier = o.earlier(copies, p, !name.is_empty(), r)
+        if p.backfilled && earlier is .Some(taken) {
+            let left = copies.clone()
+            left.retain({ (at: u64) -> bool => at != taken })
+            o.unnamed.insert(same, left)
+        }
+    }
+    let index = earlier ?? o.items.len()
+    // The completed copy comes right before its result, which names no call.
+    if part is .Some(p) && p.done { o.answers = [Answer { call: .Some(index), failed: false, end: p.end, joint: true }] }
+    if !name.is_empty() {
+        o.calls.insert(name.clone(), index)
+    } else if earlier is .None {
+        let copies = o.unnamed.get_cloned(same) ?? []
+        copies.push(index)
+        o.unnamed.insert(same, copies)
+    }
+    if earlier.is_some() {
+        o.hidden += 1
+        return
+    }
+    o.open.push(index)
+    let label: str = if !r.tool.is_empty() { r.tool.clone() } else if bm.json.at(call, "name") is .Some(x) { x.as_str() ?? "tool" } else { "tool" }
+    o.items.push(Item { seq: r.seq, ts: r.ts, kind: "tool", label, text: headline(args) })
+}
+
+priv fn Outline.result(mut o: Outline, r: Row) {
+    o.announce(r.metadata)
+    let answer: Option<Answer> = if o.answers.is_empty() { .None } else { try o.answers.remove(0) }
+    if answer is .None && o.answered is .Some(at) && r.metadata.starts_with("{\"origin\":") {
+        o.items[at].rest.push(r.seq)
+        if o.items[at].out.is_empty() { o.items[at].out = one_line(joined_parts(r.content) ?? r.content, PREVIEW_CHARS) }
+        return
+    }
+    let index: Option<u64> = if answer is .Some(a) { a.call } else if o.open.is_empty() { .None } else { .Some(o.open[0]) }
+    let text = joined_parts(r.content) ?? r.content.clone()
+    let .Some(at) = index else {
+        o.message(r, "note", "Output without a saved call", text)
+        return
+    }
+    o.open.retain({ (i: u64) -> bool => i != at })
+    o.answered = .Some(at)
+    let ts = o.items[at].ts
+    let end: Option<i64> = .Some(r.ts)
+    if answer is .Some(a) && a.joint { end = if a.end is .Some(_) { a.end } else if r.ts > ts { .Some(r.ts) } else { .None } }
+    o.items[at].rest = []
+    o.items[at].end = if end is .Some(t) { .Some(std.num.max(t, ts)) } else { .None }
+    o.items[at].result = .Some(r.seq)
+    o.items[at].failed = (answer is .Some(a) && a.failed) || failed(text)
+    // Codex puts its own status lines before a script's output.
+    let from: u64 = 0
+    if text.starts_with("Script ") && bm.text.find(text, "Output:\n", 7) is .Some(n) { from = n + 8 }
+    o.items[at].out = one_line(text[from..text.len()], PREVIEW_CHARS)
+}
+
+priv fn Outline.push(mut o: Outline, r: Row) {
+    if r.kind == "user_message" && !r.metadata.is_empty() { o.announce(r.metadata) }
+    if r.kind != "tool_result" { o.answered = .None }
+    match r.kind {
+        "user_message" => match classify_prompt(r.content) {
+            .Typed { text } => o.message(r, "user", "", text),
+            .Relayed { label, text } => o.message(r, "user", label, text),
+            .Injected { label, text } => o.message(r, "note", label, text),
+            .Empty => { o.hidden += 1 },
+        },
+        "assistant_message" => {
+            if r.content.starts_with("{\"") {
+                let parsed: Option<std.json.Value> = try bm.json.parse(r.content)
+                if parsed is .Some(v) {
+                    let thought: Option<str> = if bm.json.at(v, "thinking") is .Some(x) { x.as_str() } else { .None }
+                    let signed = if bm.json.at(v, "signature") is .Some(x) { x.as_str().is_some() } else { false }
+                    if thought.is_some() || signed {
+                        o.message(r, "thinking", "", thought ?? "")
+                        return
+                    }
+                }
+            }
+            o.message(r, "assistant", "", r.content)
+        }
+        "tool_call" => o.call(r),
+        "tool_result" => o.result(r),
+        // Stop hooks repeat the last assistant message.
+        "outcome" => if r.content.contains("\"hook_event_name\"") { o.hidden += 1 } else { o.message(r, "note", "Outcome", r.content) },
+        "error" => o.message(r, "error", "", r.content),
+        "compaction" => o.message(r, "compaction", "", if r.content.starts_with("{") { "The context was summarized to free space." } else { r.content.clone() }),
+        _ => { o.hidden += 1 },
+    }
+}
+
+/// The items of session `id` by time, and how many events have none.
+priv fn outline(d: bm.sqlite.Conn, id: str) -> (Vec<Item>, u64) needs { bm.sqlite.Lib, std.sys.Random } fails { bm.Error } {
+    // Harness notes are the bulk of a session and never show, so leave out their text. A prompt's
+    // metadata matters only when tool results follow in the same record.
+    let st = d.prepare("SELECT seq,ts_ms,event_type,tool_name,
+            CASE WHEN event_type='system_note' THEN '' ELSE content END,
+            CASE WHEN event_type IN ('tool_call','tool_result') OR (event_type='user_message'
+                AND instr(metadata_json,'\"type\":\"tool_result\"')>0) THEN metadata_json ELSE '' END,
+            CASE WHEN event_type='user_message' THEN instr(substr(metadata_json,1,4000),'\"hook_event_name\":')>0 ELSE 0 END
+         FROM events WHERE session_id=? ORDER BY seq")?
+    defer st.close()
+    st.bind([bm.sqlite.text(id)])?
+    let o = Outline.new()?
+    while st.next()? {
+        o.push(Row {
+            seq: st.cell(0).as_int(), ts: st.cell(1).as_int(), kind: st.text(2), tool: st.text(3),
+            content: st.text(4), metadata: st.text(5), hook: st.cell(6).as_int() != 0,
+        })
+    }
+    let hidden = o.hidden
+    let items = std.mem.replace(mut o.items, [])
+    items.sort_by { (a: Item, b: Item) -> Ordering =>
+        let c = a.ts.cmp(b.ts)
+        if c is .Equal { a.seq.cmp(b.seq) } else { c }
+    }
+    (move items, hidden)
+}
+
+// ---- titles
+
+/// Titles that were worked out before, with the session's event count at the time: they only
+/// change as a session grows.
+pub shareable service Titles {
+    fn get(id: str) -> Option<(i64, str)>;
+    fn put(id: str, events: i64, title: str);
+}
+
+struct Known { all: std.SecureMap<str, (i64, str)> }
+
+priv fn nothing_known() -> std.sync.Shared<std.sync.Mutex<Known>> needs { std.sys.Random } {
+    let k = Known { all: std.SecureMap.with_key(std.crypto.SipKey.random() ?? std.crypto.SipKey.from_bytes([0u8; 16])) }
+    std.sync.Shared.new_mutex<Known>(move k)
+}
+
+pub layer TitlesInMemory: Titles needs { std.sys.Random } {
+    let store: std.sync.Shared<std.sync.Mutex<Known>> = nothing_known()
+
+    fn get(id: str) -> Option<(i64, str)> {
+        std.sync.Shared.with_mutex<Known, Option<(i64, str)>>(store, |mut k: Known| -> Option<(i64, str)> { k.all.get_cloned(id) })
+    }
+    fn put(id: str, events: i64, title: str) {
+        std.sync.Shared.with_mutex<Known, ()>(store, |mut k: Known| -> () {
+            if k.all.len() > 20_000 { k.all.clear() }
+            k.all.insert(id.clone(), (events, title.clone()))
+        })
+    }
+}
+
+priv fn title(d: bm.sqlite.Conn, id: str, stored: str, events: i64) -> str needs { bm.sqlite.Lib, Titles } fails { bm.Error } {
+    if !bm.text.is_blank(stored) { return prompt_title(stored) }
+    if Titles.get(id) is .Some(known) {
+        // A title from the first prompt is final; a generated one may improve.
+        if known.0 == events || (known.0 > 400 && events - known.0 < 200) { return known.1.clone() }
+    }
+    let made = d.first("SELECT json_extract(content,'$$.aiTitle') FROM events
+             WHERE session_id=?1 AND seq>?2-200 AND event_type='system_note'
+             AND content GLOB '{\"aiTitle\"*' ORDER BY seq DESC LIMIT 1", [bm.sqlite.text(id), bm.sqlite.int(events)])?
+    let out: str = ""
+    if made is .Some(row) && !row[0].is_null() { out = row[0].as_text() } else {
+        let st = d.prepare("SELECT substr(content,1,4000) FROM events
+                 WHERE session_id=? AND event_type='user_message' ORDER BY ts_ms,seq LIMIT 12")?
+        defer st.close()
+        st.bind([bm.sqlite.text(id)])?
+        while st.next()? {
+            match classify_prompt(st.cell(0).as_text()) {
+                .Typed { text } => { out = prompt_title(text); break },
+                // Without a typed prompt, name the session by the task it was sent.
+                .Relayed { text, .. } => { if out.is_empty() { out = prompt_title(text) } },
+                _ => {},
+            }
+        }
+    }
+    Titles.put(id, events, out)
+    out
+}
+
+priv fn add_titles(d: bm.sqlite.Conn, rows: Vec<std.json.Value>) -> Vec<std.json.Value> needs { bm.sqlite.Lib, Titles } fails { bm.Error } {
+    let out: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let name = title(d, bm.json.field(r, ["session_id"]), bm.json.field(r, ["title"]), bm.json.int_at(r, "event_count") ?? 0)?
+        out.push(bm.json.with(r.clone(), "title", bm.json.s(name)))
+    }
+    out
+}
+
+/// Names subagents after the call that started them. A forked Codex thread inherits its parent's
+/// prompts, so its own first prompt says nothing.
+@overflow(wrap)
+priv fn name_children(d: bm.sqlite.Conn, parent: str, mut rows: Vec<std.json.Value>) needs { bm.sqlite.Lib } fails { bm.Error } {
+    let calls: Vec<(i64, str)> = []
+    for r in d.rows("SELECT ts_ms,content FROM events WHERE session_id=? AND event_type='tool_call'
+         AND tool_name IN ('Agent','Task','task','spawn_agent') ORDER BY ts_ms,seq", [bm.sqlite.text(parent)])? {
+        let call: Option<std.json.Value> = try bm.json.parse(r[1].as_text())
+        let args = arguments(call ?? .Null)
+        let name: Option<str> = .None
+        for k in ["description", "task_name"] { if name is .None && bm.json.at(args, k) is .Some(x) { name = x.as_str() } }
+        calls.push((r[0].as_int(), std.text.replace(name ?? "", "_", " ")))
+    }
+    // `rows` come in the order they started.
+    for i in 0..rows.len() {
+        if bm.json.field(rows[i], ["source"]) == "guardian_review" { continue }
+        let started = (bm.json.int_at(rows[i], "started_at") ?? 0) + 3000
+        let at = calls.len()
+        while at > 0 && calls[at - 1].0 > started { at -= 1 }
+        if at == 0 { continue }
+        let name = calls[at - 1].1.clone()
+        let _ = try calls.remove(at - 1)
+        if !name.is_empty() {
+            let named = bm.json.with(rows[i].clone(), "title", bm.json.s(one_line(name, TITLE_CHARS)))
+            rows[i] = named
+        }
+    }
+}
+
+// ---- the pages
+
+pub struct Sessions {
+    pub agent: str = ""
+    pub host: str = ""
+    pub project: str = ""
+    pub offset: Option<i64> = .None
+    pub limit: Option<i64> = .None
+}
+
+priv fn given(v: str) -> bm.sqlite.Val { if v.is_empty() { .Null } else { bm.sqlite.text(v) } }
+
+pub fn sessions(path: str, p: Sessions) -> std.json.Value needs { View } fails { bm.Error } {
+    let limit = std.num.clamp(p.limit ?? 60, 1, 200)
+    // Far past any real session, and far from overflow.
+    let offset = std.num.clamp(p.offset ?? 0, 0, 1_000_000_000_000)
+    let found: Vec<std.json.Value> = []
+    let next: Option<i64> = .None
+    bm.db.with(path) { d =>
+        // A page can be all probes. Keep reading until there is something to show.
+        loop {
+            let more = page(d, p, limit, offset, mut found)?
+            offset += limit
+            if !more { break }
+            if found.len() * 2 >= limit.to_u64() { next = .Some(offset); break }
+        }
+    }?
+    bm.json.obj([("now", bm.json.int(bm.now_ms())), ("sessions", bm.json.list(found)), ("next", bm.json.opt_int(next))])
+}
+
+/// Reads the newest sessions once, which leaves their titles in memory.
+pub fn recent(path: str) needs { View } fails { bm.Error } { let _ = sessions(path, Sessions { limit: .Some(200) })? }
+
+/// Adds one page to `found`, and answers whether there are more.
+priv fn page(d: bm.sqlite.Conn, p: Sessions, limit: i64, offset: i64, mut found: Vec<std.json.Value>) -> bool needs { bm.sqlite.Lib, Titles } fails { bm.Error } {
+    let rows = d.objects("SELECT s.session_id,s.host,s.agent,s.project,s.title,s.started_at,s.last_event_at,
+                s.event_count,json_extract(s.metadata_json,'$$.thread_source') source
+             FROM sessions s
+             WHERE s.event_count>0 AND (?1 IS NULL OR s.agent=?1) AND (?2 IS NULL OR s.host=?2)
+                AND (?3 IS NULL OR s.project=?3)
+                AND s.turn_count>0 AND s.project<>'provider-maintenance-workspace'
+                AND (json_extract(s.metadata_json,'$$.parent_session_id') IS NULL OR NOT EXISTS(
+                    SELECT 1 FROM sessions p WHERE p.event_count>0
+                    AND p.session_id=json_extract(s.metadata_json,'$$.parent_session_id')))
+             ORDER BY s.last_event_at DESC,s.session_id LIMIT ?4 OFFSET ?5", [
+        given(p.agent), given(p.host), given(p.project), bm.sqlite.int(limit + 1), bm.sqlite.int(offset),
+    ])?
+    let more = rows.len() > limit.to_u64()
+    if more { rows.truncate(limit.to_u64()) }
+    for r in move add_titles(d, rows)? {
+        if !bm.json.field(r, ["title"]).is_empty() || (bm.json.int_at(r, "event_count") ?? 0) > PROBE_EVENTS { found.push(move r) }
+    }
+    more
+}
+
+/// How much JSON goes into one part of a conversation, and the room for a last item above that.
+const PART: u64 = 65_536
+const SPARE: u64 = 8_192
+
+/// Session `id` with its conversation, as JSON in parts. `known` is the `version` the caller
+/// already has: an unchanged session returns early.
+pub fn conversation(path: str, id: str, known: Option<str> = .None) -> Vec<str> needs { View } fails { bm.Error } {
+    bm.db.with(path) { d =>
+        // One snapshot, so the header and the conversation agree while events arrive.
+        d.script("BEGIN")?
+        let key = bm.sqlite.text(id)
+        let found = d.objects("SELECT session_id,host,agent,project,cwd,branch,title,started_at,last_event_at,
+            event_count,turn_count,summary,summary_through_seq,$PARENT parent,
+            json_extract(metadata_json,'$$.thread_source') source
+            FROM sessions WHERE session_id=?", [key.clone()])?
+        bm.ensure(!found.is_empty(), "session not found")?
+        // Summaries and subagents arrive without adding events to this session.
+        let version = d.value("SELECT s.event_count||'.'||length(s.title)||'.'||coalesce(s.summary_through_seq,0)
+                ||'.'||(SELECT count(*)||'.'||coalesce(sum(event_count),0) FROM sessions
+                    WHERE event_count>0 AND $PARENT=?1)
+             FROM sessions s WHERE s.session_id=?1", [key.clone()])?.as_text()
+        if known is .Some(have) && have == version {
+            return [bm.json.text(bm.json.obj([("now", bm.json.int(bm.now_ms())), ("unchanged", bm.json.bool(true))]))]
+        }
+        let children = add_titles(d, d.objects("SELECT session_id,host,agent,title,started_at,last_event_at,event_count,turn_count,
+            json_extract(metadata_json,'$$.thread_source') source
+            FROM sessions WHERE event_count>0 AND $PARENT=? ORDER BY started_at LIMIT 200", [key.clone()])?)?
+        name_children(d, id, mut children)?
+        let (items, hidden) = outline(d, id)?
+        let session = add_titles(d, found)?[0].clone()
+        let out: Vec<str> = []
+        let part = std.bytes.Bytes.with_capacity(PART + SPARE)
+        part.push_str("{\"children\":${bm.json.text(bm.json.list(children))},\"hidden\":$hidden,\"items\":[")
+        let first = true
+        // Each item goes as soon as it is written, so there is never a second copy of them all.
+        for x in move items {
+            if !first { part.push_str(",") }
+            first = false
+            x.encode(mut part)
+            if part.len() >= PART { out.push(std.mem.replace(mut part, std.bytes.Bytes.with_capacity(PART + SPARE)).into_str_lossy()) }
+        }
+        part.push_str("],\"now\":${bm.now_ms()},\"session\":${bm.json.text(session)},\"version\":${bm.json.text(bm.json.s(version))}}")
+        out.push((move part).into_str_lossy())
+        out
+    }?
+}
+
+pub fn usage(path: str, hours: Option<i64>) -> std.json.Value needs { View } fails { bm.Error } {
+    let from = bm.now_ms() - std.num.clamp(hours ?? 24, 1, 24 * 7) * 3_600_000
+    bm.db.with(path) { d =>
+        let used = d.objects("SELECT s.agent,u.model,count(*) calls,
+            sum(CASE WHEN s.agent='codex'
+                THEN max(coalesce(u.input_tokens,0)-coalesce(u.cache_read_tokens,0),0)
+                ELSE coalesce(u.input_tokens,0) END) input,
+            sum(u.cache_read_tokens) cache_read,sum(u.cache_write_tokens) cache_write,
+            sum(u.output_tokens) output,count(u.cost_usd) priced,sum(u.cost_usd) cost
+         FROM event_usage u JOIN sessions s USING(session_id)
+         WHERE u.ts_ms>=? AND coalesce(u.model,'')<>'<synthetic>'
+         GROUP BY 1,2 ORDER BY output DESC", [bm.sqlite.int(from)])?
+        let sources = d.objects("SELECT host,agent,sum(event_count>0) sessions,sum(event_count) events,
+            max(last_event_at) FILTER (WHERE event_count>0) latest
+         FROM sessions GROUP BY 1,2 HAVING sessions>0 ORDER BY host,latest DESC", [])?
+        bm.json.obj([("now", bm.json.int(bm.now_ms())), ("usage", bm.json.list(used)), ("sources", bm.json.list(sources))])
+    }?
+}
+
+/// What was typed, as a full-text query. Plain words match as typed, the last one as a prefix.
+/// Quotes and operators pass through.
+fn match_query(q: str) -> str {
+    if q.contains("\"") { return q.clone() }
+    let at = bm.text.skip_space(q, 0)
+    while at < q.len() {
+        let end = bm.text.skip_word(q, at)
+        let w: view str = q[at..end]
+        if w == "AND" || w == "OR" || w == "NOT" { return q.clone() }
+        at = bm.text.skip_space(q, end)
+    }
+    let words: Vec<str> = []
+    let word: str = ""
+    for c in std.text.chars(q) {
+        if std.text.is_alphanumeric(c) || c == 95 { word.push_char(c) } else if !word.is_empty() {
+            words.push(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { words.push(word.clone()) }
+    if words.len() > 24 { words.truncate(24) }
+    let out: str = ""
+    for i in 0..words.len() {
+        if i > 0 { out.push(" ") }
+        out.push("\"${words[i]}\"")
+        if i + 1 == words.len() && bm.count_chars(words[i]) > 2 && !q.ends_with(" ") { out.push("*") }
+    }
+    out
+}
+
+pub fn find(path: str, q: str) -> std.json.Value needs { View } fails { bm.Error } {
+    let query = match_query(bm.text.trim(q).to_owned())
+    if query.is_empty() { return bm.json.obj([("sessions", bm.json.list([])), ("events", bm.json.list([]))]) }
+    bm.db.with(path) { d =>
+        d.script("BEGIN")?
+        // Control characters mark matches, since code is full of brackets.
+        let sessions = d.objects("SELECT s.session_id,s.agent,s.host,s.project,s.title,s.last_event_at,s.event_count,
+            snippet(sessions_fts,-1,char(1),char(2),'…',18) snippet
+         FROM sessions_fts JOIN sessions s ON s.rowid=sessions_fts.rowid
+         WHERE sessions_fts MATCH ?1 AND s.event_count>0
+         ORDER BY sessions_fts.rank LIMIT 8", [bm.sqlite.text(query)])?
+        // People look for what was said, and recently. Rank is negative, so scale it: prompts and
+        // replies weigh more, and 90 days halves a match.
+        let best = d.rows("SELECT e.id FROM events_fts JOIN events e ON e.id=events_fts.rowid
+         WHERE events_fts MATCH ?1 AND e.event_type<>'system_note'
+         ORDER BY events_fts.rank
+            * CASE e.event_type WHEN 'user_message' THEN 2.0 WHEN 'assistant_message' THEN 1.6
+                WHEN 'tool_call' THEN 1.1 ELSE 1.0 END
+            / (1.0+max(0,?2-e.ts_ms)/7776000000.0)
+         LIMIT 80", [bm.sqlite.text(query), bm.sqlite.int(bm.now_ms())])?
+        let ids: Vec<str> = []
+        for r in best { ids.push("${r[0].as_int()}") }
+        // The best rows in a second pass, as each statement holds every match of a prefix.
+        let hits = d.objects("WITH best AS MATERIALIZED (SELECT value AS id,key AS place FROM json_each(?2)) SELECT e.session_id,e.seq,e.event_type,e.tool_name,e.ts_ms,s.agent,s.host,s.project,
+            s.title,s.event_count,snippet(events_fts,0,char(1),char(2),'…',22) snippet
+         FROM events_fts CROSS JOIN best ON best.id=+events_fts.rowid CROSS JOIN events e ON e.id=best.id
+            CROSS JOIN sessions s USING(session_id)
+         WHERE events_fts MATCH ?1 ORDER BY best.place", [bm.sqlite.text(query), bm.sqlite.text("[${std.text.join(ids, ",")}]")])?
+        let seen: Vec<str> = []
+        let events: Vec<std.json.Value> = []
+        for e in hits {
+            let mark = "${bm.json.field(e, ["session_id"])}\n${bm.json.field(e, ["snippet"])}"
+            if events.len() == 40 || seen.contains(mark) { continue }
+            seen.push(move mark)
+            events.push(e.clone())
+        }
+        bm.json.obj([("sessions", bm.json.list(add_titles(d, sessions)?)), ("events", bm.json.list(add_titles(d, events)?))])
+    }?
+}

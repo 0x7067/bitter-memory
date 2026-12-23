@@ -1,0 +1,301 @@
+namespace bm.backfill
+
+/// Runs `body` with a new directory and a client that spools into it.
+priv fn fixture(body: |bm.Client, str| -> () from { body } fails E) needs { std.sys.Host } fails { std.sys.IoError, E } {
+    let dir = std.r#test.TempDir.with_prefix("bm-import")?
+    defer { let _ = try std.r#test.TempDir.close(move dir) }
+    let root = dir.path()
+    let c = bm.Client { config: bm.Config { server_url: "", token: "", host: "", db_path: bm.files.join(root, "local.db"), spool_dir: bm.files.join(root, "spool"), cache_dir: root.clone() } }
+    body(c, root)?
+}
+
+/// Writes `text`, creating the directories above it.
+priv fn put(path: str, text: [u8]) needs { bm.files.Disk } fails { bm.Error } { bm.files.replace(path, text)? }
+
+/// Runs `sql` in another program's database.
+priv fn source(path: str, sql: str) needs { bm.sqlite.Lib } fails { bm.Error } {
+    let d = bm.sqlite.Conn.open(path, .Create, 5000)?
+    defer { d.close() }
+    d.script(sql)?
+}
+
+/// Every line spooled so far.
+priv fn spooled(c: bm.Client) -> str needs { std.sys.Fs } fails { bm.Error, std.sys.IoError, std.Malformed } {
+    let out: str = ""
+    for name in c.queued()? { out.push(std.sys.Fs.read_text(bm.files.join(c.config.spool_dir, name))?) }
+    out
+}
+
+/// The events spooled so far.
+priv fn events(c: bm.Client) -> Vec<std.json.Value> needs { std.sys.Fs } fails { bm.Error, std.sys.IoError, std.Malformed } {
+    let out: Vec<std.json.Value> = []
+    for line in std.text.lines(spooled(c)?) { if bm.json.at(bm.json.parse(line)?, "event") is .Some(e) { out.push(e.to_owned()) } }
+    out
+}
+
+priv fn number(path: str, sql: str) -> i64 needs { bm.sqlite.Lib } fails { bm.Error } { bm.db.with(path) { d => d.value(sql, [])?.as_int() }? }
+
+test "both OpenCode schemas import once and full batches are checkpointed" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fixture() { c, root =>
+            let path = bm.files.join(root, "opencode.db")
+            source(path, "
+                CREATE TABLE session (id, directory, title);
+                CREATE TABLE message (id, session_id, time_created, time_updated, data);
+                CREATE TABLE part (id, session_id, message_id, time_created, time_updated, data);
+                CREATE TABLE session_v2 (id, directory, title);
+                CREATE TABLE session_message (id, session_id, time_created, time_updated, data, type);
+                CREATE TABLE session_part (message_id, session_id, ordinal, time_created, time_updated, data, type);
+                INSERT INTO session VALUES ('legacy', '/work/demo', 'Legacy');
+                INSERT INTO session_v2 VALUES ('modern', '/work/demo', NULL);
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<65)
+                INSERT INTO message SELECT i, 'legacy', i, i, '{\"role\":\"user\"}' FROM n;
+                INSERT INTO session_message VALUES ('m', 'modern', 1, 1, '{\"text\":\"modern prompt\"}', 'user');
+                INSERT INTO session_part VALUES ('m', 'modern', 0, 1, 1, '{\"text\":\"modern part\"}', 'text');
+            ")?
+            let state = bm.files.join(root, "progress")
+            assert bm.opencode.collect(c, path, state, 100, true)? == 67
+            assert bm.opencode.collect(c, path, state, 100, false)? == 67
+            assert bm.opencode.collect(c, path, state, 100, false)? == 0
+            let out = spooled(c)?
+            assert out.contains("modern prompt") && out.contains("modern part")
+        }?
+    }
+}
+
+test "only the latest usage of an OpenCode message counts" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fixture() { c, root =>
+            let path = bm.files.join(root, "source.db")
+            source(path, "
+                CREATE TABLE session_v2 (id, directory, title);
+                CREATE TABLE session_message (id, session_id, time_created, time_updated, data, type);
+                CREATE TABLE session_part (message_id, session_id, ordinal, time_created, time_updated, data, type);
+                INSERT INTO session_v2 VALUES ('s','/test',NULL);
+                INSERT INTO session_message VALUES ('m','s',1,1,'{\"tokens\":{\"input\":10},\"cost\":1}', 'assistant');
+                INSERT INTO session_part VALUES ('m','s',0,1,1,'{\"tokens\":{\"input\":10},\"cost\":1}', 'step-finish');
+            ")?
+            let state = bm.files.join(root, "progress")
+            assert bm.opencode.collect(c, path, state, 100, false)? == 2
+            source(path, "UPDATE session_message SET time_updated=2, data='{\"tokens\":{\"input\":20},\"cost\":2}'")?
+            assert bm.opencode.collect(c, path, state, 100, false)? == 1
+            c.flush(false)?
+            let db = c.config.db_path.clone()
+            assert number(db, "SELECT count(*) FROM events")? == 3
+            assert number(db, "SELECT sum(input_tokens) FROM event_usage")? == 20
+            assert number(db, "SELECT sum(cost_usd)=2.0 FROM event_usage")? == 1
+        }?
+    }
+}
+
+test "timestamps tell seconds, milliseconds and missing apart" {
+    let cases: Vec<(str, Option<i64>)> = [("1750000000.123", .Some(1_750_000_000_123)), ("\"1750000000123\"", .Some(1_750_000_000_123)), ("0", .None)]
+    for t in cases { assert time_ms(bm.json.parse(t.0)?) == t.1 }
+}
+
+test "an archived Codex transcript keeps its identity" {
+    let archived = "home/.codex/archived_sessions/rollout-2026-01-02T11-12-13-id.jsonl"
+    let active = "home/.codex/sessions/2026/01/02/rollout-2026-01-02T11-12-13-id.jsonl"
+    assert origin_path("codex", archived) == active
+    assert origin_path("codex", active) == active
+    assert origin_path("claude", archived) == archived
+}
+
+test "a bad file does not stop the rest, and replays keep their own progress" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fixture() { c, root =>
+            let bad = bm.files.join(root, ".claude/projects/bad.jsonl")
+            put(bad, [255u8, 10u8])?
+            put(bm.files.join(root, ".claude/projects/good.jsonl"), "{\"sessionId\":\"s\"}\n{\"content\":\"hello\"}\n")?
+            let codex = bm.files.join(root, ".codex")
+            let normal = bm.files.join(root, "normal")
+            let replay = bm.files.join(root, "replay")
+            assert (try collect(c, root, codex, "claude", .Some(10), false, normal)) is .Err(_)
+            put(bad, "")?
+            assert collect(c, root, codex, "claude", .Some(10), false, normal)? == 0
+            assert collect(c, root, codex, "claude", .Some(1), false, replay)? == 1
+            assert collect(c, root, codex, "claude", .Some(10), false, replay)? == 1
+            assert collect(c, root, codex, "claude", .Some(10), false, replay)? == 0
+        }?
+    }
+}
+
+priv fn read(mut s: bm.Session, record: str, origin: str) -> Vec<bm.Event> fails { bm.Error } { parse_record(mut s, bm.json.parse(record)?, origin) }
+
+test "only the first event carries the transcript record" {
+    let s = bm.Session {}
+    let record = "{\"content\":[{\"text\":\"checking\",\"type\":\"text\"},{\"name\":\"check\",\"type\":\"tool_use\"}],\"role\":\"assistant\"}"
+    let two = read(mut s, record, "line")?
+    assert two.len() == 2
+    assert bm.json.text(two[0].metadata) == record
+    assert bm.json.text(two[1].metadata) == "{\"origin\":\"line\"}"
+    let fallback = "{\"detail\":42,\"type\":\"compact\"}"
+    let one = read(mut s, fallback, "next")?
+    assert one.len() == 1 && bm.json.text(one[0].metadata) == fallback
+}
+
+test "a Codex subagent keeps its own session and links to its parent" {
+    let parent = bm.Session { id: "parent", agent: "codex" }
+    let _ = read(mut parent, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"parent\",\"session_id\":\"parent\",\"cwd\":\"/work/app\",\"thread_source\":\"user\"}}", "line")?
+    assert parent.id == "parent"
+    let child = bm.Session { id: "placeholder", agent: "codex" }
+    let _ = read(mut child, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"child-thread\",\"session_id\":\"parent\",\"parent_thread_id\":\"parent\",\"thread_source\":\"subagent\",\"cwd\":\"/work/app\"}}", "line")?
+    assert child.id == "child-thread"
+    let .Some(m) = child.metadata else { fail bm.refused("no metadata") }
+    assert bm.json.field(m, ["parent_session_id"]) == "parent" && bm.json.field(m, ["thread_source"]) == "subagent"
+}
+
+test "the Codex guardian's input is not a user turn" {
+    let s = bm.Session { agent: "codex" }
+    for (from, kind) in [("guardian_review", "system_note"), ("subagent", "user_message")] {
+        let _ = read(mut s, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"$from\",\"session_id\":\"parent\",\"parent_thread_id\":\"parent\",\"thread_source\":\"$from\"}}", "meta")?
+        let out = read(mut s, "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\">>> APPROVAL REQUEST START\"},{\"type\":\"input_text\",\"text\":\"[1] user: ship it\"}]}}", "line")?
+        assert out.len() == 2 && out[0].kind == kind && out[1].kind == kind
+        assert out[1].content == "[1] user: ship it"
+    }
+}
+
+test "Codex event messages keep their speaker and text" {
+    let s = bm.Session { id: "s", agent: "codex" }
+    for (kind, role) in [("agent_message", "assistant"), ("user_message", "user")] {
+        let v = "{\"payload\":{\"message\":\"two\\nlines\",\"type\":\"$kind\"},\"type\":\"event_msg\"}"
+        let out = read(mut s, v, "line")?
+        assert out[0].role == role && out[0].kind == "${role}_message"
+        assert out[0].content == "two\nlines" && bm.json.text(out[0].metadata) == v
+    }
+}
+
+test "lines without a time take the one before" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fixture() { c, root =>
+            let path = bm.files.join(root, "sess.jsonl")
+            put(path, "{\"sessionId\":\"s1\",\"type\":\"user\",\"timestamp\":\"2026-11-02T03:10:32Z\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}
+{\"type\":\"file-history-snapshot\",\"snapshot\":{\"timestamp\":\"2026-11-02T03:10:40Z\"}}
+{\"type\":\"last-prompt\",\"lastPrompt\":\"hello\",\"sessionId\":\"s1\"}
+")?
+            assert tail(c, "claude", path, .None, bm.files.join(root, "state"), .Some(100), false)? == 3
+            let times: Vec<Option<i64>> = []
+            for e in events(c)? { times.push(bm.json.int_at(e, "ts_ms")) }
+            assert times == [.Some(1_793_589_032_000), .Some(1_793_589_040_000), .Some(1_793_589_040_000)]
+        }?
+    }
+}
+
+test "a corrupt Cursor store does not block a later one" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fixture() { c, root =>
+            let state = bm.files.join(root, "progress")
+            let stores = bm.files.join(root, ".cursor/acp-sessions")
+            let bad = bm.files.join(stores, "bad/store.db")
+            put(bad, "corrupt file")?
+            put(bm.files.join(stores, "good/store.db"), "")?
+            source(bm.files.join(stores, "good/store.db"), "
+                CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+                CREATE TABLE blobs(id TEXT PRIMARY KEY, data BLOB);
+                INSERT INTO blobs VALUES('b','{\"role\":\"user\",\"content\":\"later store\"}');
+            ")?
+            let first: Result<u64, bm.Error> = try bm.cursor.collect(c, root, state, 1, false)
+            assert first is .Err(e) && e.msg.contains("bad")
+            assert spooled(c)?.contains("later store")
+            put(bad, "")?
+            source(bad, "CREATE TABLE meta(key,value);CREATE TABLE blobs(id,data)")?
+            assert bm.cursor.collect(c, root, state, 1, false)? == 0
+        }?
+    }
+}
+
+test "Cursor imports only messages and picks up changed ones" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fixture() { c, root =>
+            let state = bm.files.join(root, "progress")
+            let acp = bm.files.join(root, ".cursor/acp-sessions/example")
+            put(bm.files.join(acp, "meta.json"), "{\"cwd\":\"/tmp/alpha\"}")?
+            source(bm.files.join(acp, "store.db"), "
+                CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+                INSERT INTO meta VALUES('0',hex('{\"agentId\":\"abc\",\"createdAt\":1780000000000,\"blobEncryptionKey\":\"PRIVATE\"}'));
+                CREATE TABLE blobs(id TEXT PRIMARY KEY, data BLOB);
+                INSERT INTO blobs VALUES('root',x'0a00'),('a','{\"role\":\"user\",\"content\":\"first\",\"providerOptions\":{\"token\":\"PRIVATE\"}}');
+            ")?
+            let desktop = bm.files.join(root, ".config/Cursor/User/globalStorage/state.vscdb")
+            put(desktop, "")?
+            source(desktop, "
+                CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY, value TEXT);
+                INSERT INTO cursorDiskKV VALUES('composerData:def','{\"blobEncryptionKey\":\"PRIVATE\"}'),
+                    ('bubbleId:def:q','{\"type\":2,\"text\":\"second\",\"createdAt\":\"2026-05-01T12:00:00Z\"}');
+            ")?
+            assert bm.cursor.collect(c, root, state, 100, true)? == 2
+            assert !bm.files.exists(c.config.spool_dir)
+            assert bm.cursor.collect(c, root, state, 1, false)? == 1
+            assert bm.cursor.collect(c, root, state, 100, false)? == 1
+            assert bm.cursor.collect(c, root, state, 100, false)? == 0
+            source(desktop, "UPDATE cursorDiskKV SET value='{\"type\":2,\"text\":\"updated\"}' WHERE key='bubbleId:def:q'")?
+            assert bm.cursor.collect(c, root, state, 100, false)? == 1
+            let out = spooled(c)?
+            for needle in ["abc", "alpha", "1780000000000", "def", "assistant_message", "first", "second", "updated"] { assert out.contains(needle) }
+            assert !out.contains("PRIVATE")
+        }?
+    }
+}
+
+/// A jcode snapshot of `messages`.
+priv fn snapshot(messages: [str]) -> str {
+    "{\"id\":\"s\",\"created_at\":\"2026-01-01T00:00:00Z\",\"working_dir\":\"/code/demo\",\"env_snapshots\":[{\"reason\":\"excluded\"}],\"messages\":[${std.text.join(messages.to_vec(), ",")}]}"
+}
+
+test "jcode snapshots follow appended and rewritten messages" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fixture() { c, root =>
+            let path = bm.files.join(root, "s.json")
+            let state = bm.files.join(root, "progress")
+            let context = "{\"id\":\"1\",\"role\":\"user\",\"display_role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"context\"}]}"
+            let call = "{\"id\":\"2\",\"role\":\"assistant\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"token_usage\":{\"input_tokens\":100},\"content\":[{\"type\":\"tool_use\",\"name\":\"list\",\"input\":{}}]}"
+            let result = "{\"id\":\"3\",\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"ok\"}]}"
+            put(path, snapshot([context.clone(), call.clone()]))?
+            assert bm.jcode.collect(c, path, state, 10, true)? == 2
+            assert !bm.files.exists(state)
+            assert bm.jcode.collect(c, path, state, 1, false)? == 1
+            assert bm.jcode.collect(c, path, state, 10, false)? == 1
+            assert bm.jcode.collect(c, path, state, 10, false)? == 0
+            put(path, snapshot([context, call.clone(), result.clone()]))?
+            assert bm.jcode.collect(c, path, state, 10, false)? == 1
+            put(path, snapshot([call, result]))?
+            assert bm.jcode.collect(c, path, state, 10, false)? == 2
+            assert !spooled(c)?.contains("excluded")
+            let keys: Vec<str> = []
+            for e in events(c)? {
+                let key = bm.json.field(e, ["dedupe_key"])
+                if !keys.contains(key) { keys.push(key) }
+                match bm.json.field(e, ["event_type"]) {
+                    "system_note" => { assert bm.json.field(e, ["role"]) == "system" },
+                    "tool_call" => {
+                        assert bm.json.text(e).contains("\"token_usage\":{\"input_tokens\":100}")
+                        assert bm.json.int_at(e, "ts_ms") == .Some(1_767_225_601_000)
+                    },
+                    "tool_result" => { assert bm.json.field(e, ["content"]) == "ok" },
+                    _ => { assert false },
+                }
+            }
+            assert keys.len() == 3
+        }?
+    }
+}
+
+test "changing usage keeps every revision but counts each message once" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fixture() { c, _root =>
+            let db = c.config.db_path.clone()
+            bm.db.open(db)?
+            for (from, field) in [("jcode", "token_usage"), ("cursor", "usage")] {
+                let s = bm.Session { id: from.clone(), agent: from.clone() }
+                for (text, usage) in [("hello", ""), ("hello", "2"), ("hello", "3"), ("updated", "4"), ("updated", "4")] {
+                    let more = if usage == "" { "" } else { ",\"$field\":{\"output_tokens\":$usage}" }
+                    let out = read(mut s, "{\"role\":\"assistant\",\"content\":\"$text\"$more}", "mid")?
+                    bm.usage.stamp(mut out, from, "mid")
+                    let _ = bm.db.ingest(db, bm.Batch { sessions: [s.clone()], events: move out })?
+                }
+            }
+            assert number(db, "SELECT count(*) FROM events")? == 8
+            assert number(db, "SELECT sum(output_tokens) FROM event_usage")? == 8
+        }?
+    }
+}

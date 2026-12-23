@@ -1,0 +1,8 @@
+namespace bm.server
+
+priv fn peer(a: u32, b: u32, c: u32, d: u32) -> Option<u32> { .Some(a << 24 | b << 16 | c << 8 | d) }
+
+test "only tailnet addresses count as the tailnet" {
+    assert is_tailnet(peer(100, 64, 0, 1)) && is_tailnet(peer(100, 127, 255, 254))
+    for other in [peer(100, 63, 255, 255), peer(100, 128, 0, 1), peer(127, 0, 0, 1), peer(192, 168, 3, 34), .None] { assert !is_tailnet(other) }
+}

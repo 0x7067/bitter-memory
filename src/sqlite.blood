@@ -1,0 +1,492 @@
+/// The few calls `bm` makes into the vendored SQLite C library.
+///
+/// This file is the only place that touches foreign memory. Handles are linear, so the compiler
+/// rejects a path that forgets to close one, and every value is copied out before the next step.
+namespace bm.sqlite
+
+pub shareable extern service C {
+    fn open(path: std.ffi.CStr, mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    fn close(db: u64) -> i32 = "sqlite3_close_v2";
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    fn errmsg(db: u64) -> u64 = "sqlite3_errmsg";
+    fn extended_errcode(db: u64) -> i32 = "sqlite3_extended_errcode";
+    fn prepare(db: u64, sql: u64, len: i32, mut st: u64, mut tail: u64) -> i32 = "sqlite3_prepare_v2";
+    fn step(st: u64) -> i32 = "sqlite3_step";
+    fn reset(st: u64) -> i32 = "sqlite3_reset";
+    fn finalize(st: u64) -> i32 = "sqlite3_finalize";
+    fn readonly(st: u64) -> i32 = "sqlite3_stmt_readonly";
+    fn bind_count(st: u64) -> i32 = "sqlite3_bind_parameter_count";
+    fn bind_null(st: u64, at: i32) -> i32 = "sqlite3_bind_null";
+    fn bind_int(st: u64, at: i32, v: i64) -> i32 = "sqlite3_bind_int64";
+    fn bind_real(st: u64, at: i32, v: f64) -> i32 = "sqlite3_bind_double";
+    fn bind_text(st: u64, at: i32, @ptr v: [u8], len: i32, destroy: i64) -> i32 = "sqlite3_bind_text";
+    fn column_count(st: u64) -> i32 = "sqlite3_column_count";
+    fn column_name(st: u64, at: i32) -> u64 = "sqlite3_column_name";
+    fn column_type(st: u64, at: i32) -> i32 = "sqlite3_column_type";
+    fn column_int(st: u64, at: i32) -> i64 = "sqlite3_column_int64";
+    fn column_real(st: u64, at: i32) -> f64 = "sqlite3_column_double";
+    fn column_blob(st: u64, at: i32) -> u64 = "sqlite3_column_blob";
+    fn column_bytes(st: u64, at: i32) -> i32 = "sqlite3_column_bytes";
+    fn changes(db: u64) -> i64 = "sqlite3_changes64";
+    fn last_rowid(db: u64) -> i64 = "sqlite3_last_insert_rowid";
+    fn autocommit(db: u64) -> i32 = "sqlite3_get_autocommit";
+    fn release_memory(db: u64) -> i32 = "sqlite3_db_release_memory";
+    fn malloc(n: u64) -> u64 = "sqlite3_malloc64";
+    fn free(p: u64) = "sqlite3_free";
+    fn limit(db: u64, id: i32, value: i32) -> i32 = "sqlite3_limit";
+    fn progress(db: u64, every: i32, call: std.ffi.CFn<fn(u64) -> i32>, ctx: u64) = "sqlite3_progress_handler";
+    fn authorizer(db: u64, call: std.ffi.CFn<fn(u64, i32, u64, u64, u64, u64) -> i32>, ctx: u64) -> i32 = "sqlite3_set_authorizer";
+    fn text_len(at: u64) -> u64 = "strlen";
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+    fn copy_text(to: u64, @ptr text: [u8], n: u64) -> u64 = "memcpy";
+    fn copy_in(to: u64, mut from: u64, n: u64) -> u64 = "memcpy";
+    @c_symbol("bm_sqlite_deadline")
+    fn deadline_call() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bm_sqlite_authorize")
+    fn authorize_call() -> std.ffi.CFn<fn(u64, i32, u64, u64, u64, u64) -> i32>
+}
+
+/// What a function that talks to the database needs.
+pub bundle Lib = { C, Pool }
+/// Opens and closes a connection for every use.
+pub bundle Plain = { C, NoPool }
+
+/// What the threads of a server share.
+pub shareable service Pool {
+    /// A connection to the database at `path` that is still open from an earlier use. Opening one
+    /// reads the whole schema, and closing the last one removes the write-ahead log, which
+    /// together cost far more than a small request.
+    fn take(path: str) -> Option<u64>;
+    /// Answers whether it took the connection.
+    fn keep(path: str, conn: u64) -> bool;
+    /// Closes all connections that nobody uses.
+    fn clear();
+    /// Waits until no other thread writes, or answers `false` after `BUSY_MS`. SQLite would sleep
+    /// and try again instead.
+    fn start_writing() -> bool;
+    fn stop_writing();
+}
+
+pub layer NoPool: Pool {
+    fn take(_path: str) -> Option<u64> { .None }
+    fn keep(_path: str, _conn: u64) -> bool { false }
+    fn clear() {}
+    fn start_writing() -> bool { true }
+    fn stop_writing() {}
+}
+
+struct Idle { conns: Vec<u64> = [] }
+
+/// Serves the one database at `path`.
+pub layer Pooled(path: str): Pool needs { C } {
+    let idle: std.sync.Shared<std.sync.Mutex<Idle>> = std.sync.Shared.new_mutex<Idle>(Idle {})
+    let writer: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn take(asked: str) -> Option<u64> {
+        if asked != path { return .None }
+        std.sync.Shared.with_mutex<Idle, Option<u64>>(idle, |mut s: Idle| -> Option<u64> { s.conns.try_pop() })
+    }
+    fn keep(given: str, conn: u64) -> bool {
+        if given != path { return false }
+        // A connection keeps the pages it read. The system has them too, and only once.
+        let _ = C.release_memory(conn)
+        std.sync.Shared.with_mutex<Idle, ()>(idle, |mut s: Idle| -> () { s.conns.push(conn) })
+        true
+    }
+    fn clear() {
+        let all = std.sync.Shared.with_mutex<Idle, Vec<u64>>(idle, |mut s: Idle| -> Vec<u64> { std.mem.replace(mut s.conns, []) })
+        for h in all { let _ = C.close(h) }
+    }
+    fn start_writing() -> bool { writer.acquire_timeout(1, std.time.millis(BUSY_MS.to_i64())) }
+    fn stop_writing() { writer.release(1) }
+}
+
+priv const ROW: i32 = 100
+priv const DONE: i32 = 101
+priv const TRANSIENT: i64 = -1
+priv const BUSY: i32 = 5
+pub const INTERRUPTED: i32 = 9
+/// How long a write waits for others to finish.
+pub const BUSY_MS: i32 = 5000
+
+pub linear struct Conn { priv h: u64 }
+pub linear struct Stmt { priv h: u64, priv db: u64 }
+
+/// One SQL value, as a parameter or a cell.
+@derive(Eq)
+pub enum Val {
+    Null
+    Int { v: i64 }
+    Real { v: f64 }
+    Text { v: str }
+    Blob { v: Vec<u8> }
+}
+
+pub fn text(v: str) -> Val { .Text { v: v.clone() } }
+pub fn int(v: i64) -> Val { .Int { v } }
+pub fn uint(v: u64) -> Val { .Int { v: v.to_i64() } }
+pub fn flag(v: bool) -> Val { .Int { v: if v { 1 } else { 0 } } }
+pub fn opt_text(v: Option<str>) -> Val { if v is .Some(x) { text(x) } else { .Null } }
+pub fn opt_int(v: Option<i64>) -> Val { if v is .Some(x) { int(x) } else { .Null } }
+
+pub fn Val.is_null(v: Val) -> bool { v is .Null }
+pub fn Val.as_int(v: Val) -> i64 {
+    match v { .Int { v: n } => n, .Real { v: x } => x.to_i64(), _ => 0 }
+}
+pub fn Val.as_opt_int(v: Val) -> Option<i64> { if v is .Int { v: n } { .Some(n) } else { .None } }
+pub fn Val.as_text(v: Val) -> str { if v is .Text { v: t } { t.clone() } else { "" } }
+pub fn Val.as_opt_text(v: Val) -> Option<str> { if v is .Text { v: t } { .Some(t.clone()) } else { .None } }
+
+pub fn Val.as_bytes(v: Val) -> Vec<u8> {
+    match v { .Text { v: t } => { let raw: [u8] = t; raw.to_vec() }, .Blob { v: b } => b.clone(), _ => [] }
+}
+
+pub fn Val.into_json(move v: Val) -> std.json.Value {
+    match move v {
+        .Text { v: t } => .Str { value: move t },
+        other => other.json(),
+    }
+}
+
+/// A cell as JSON; a blob becomes `{"hex": ...}`.
+pub fn Val.json(v: Val) -> std.json.Value {
+    match v {
+        .Null => bm.json.null(),
+        .Int { v: n } => bm.json.int(n),
+        .Real { v: x } => bm.json.real(x),
+        .Text { v: t } => bm.json.s(t),
+        .Blob { v: b } => bm.json.obj([("hex", bm.json.s(std.enc.hex_str(b)))]),
+    }
+}
+
+/// The NUL-terminated text at `at`.
+priv fn c_text(at: u64) -> str needs { Lib } {
+    if at == 0 { return "" }
+    text_at(at, C.text_len(at))
+}
+
+priv fn bytes_at(at: u64, len: u64) -> Vec<u8> needs { Lib } {
+    let out: Vec<u8> = []
+    if at == 0 || len == 0 { return out }
+    let _ = out.write_zeroed_u8(len, |mut to: [u8]| -> u64 { let _ = C.copy_out(mut to, at, len); len })
+    out
+}
+
+priv fn text_at(at: u64, len: u64) -> str needs { Lib } { std.bytes.Bytes.from_vec(bytes_at(at, len)).into_str_lossy() }
+
+priv fn fault(db: u64) -> bm.Error needs { Lib } {
+    let code = C.extended_errcode(db) & 255
+    bm.Error { fault: .Sqlite { code }, msg: c_text(C.errmsg(db)) }
+}
+
+pub enum Mode { ReadOnly, ReadWrite, Create }
+
+pub fn Conn.open(path: str, mode: Mode, busy_ms: i32) -> Conn needs { Lib } fails { bm.Error } {
+    // SQLITE_OPEN_NOMUTEX: each connection stays on one thread.
+    let flags: i32 = 0x8000 | (match mode { .ReadOnly => 1, .ReadWrite => 2, .Create => 6 })
+    let h: u64 = 0
+    let rc: i32 = provide { std.mem.Arena } {
+        let name = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => fail bm.refused("path contains a NUL byte") }
+        C.open(name, mut h, flags, 0)
+    }
+    if rc != 0 {
+        let e = fault(h)
+        let _ = C.close(h)
+        fail bm.Error { fault: e.fault, msg: "${e.msg}: $path" }
+    }
+    let _ = C.busy_timeout(h, busy_ms)
+    Conn { h }
+}
+
+pub fn Conn.close(move c: Conn) needs { Lib } {
+    let Conn { h } = move c
+    let _ = C.close(h)
+}
+
+/// An open connection to the database at `path`, if there is one.
+pub fn Conn.idle(path: str) -> Option<Conn> needs { Lib } {
+    if Pool.take(path) is .Some(h) { .Some(Conn { h }) } else { .None }
+}
+
+/// Keeps `c` for the next use of the database at `path`, or closes it.
+pub fn Conn.retire(move c: Conn, path: str) needs { Lib } {
+    // Closing would end a transaction that only gave its reads one snapshot.
+    c.rollback()
+    let Conn { h } = move c
+    if !Pool.keep(path, h) { let _ = C.close(h) }
+}
+
+/// Compiles the first statement of `sql`; `rest` is where the next one starts.
+priv fn compile(db: u64, sql: str, mut rest: u64) -> Stmt needs { Lib } fails { bm.Error } {
+    bm.ensure(!sql.contains("\0"), "SQL contains a NUL byte")?
+    // Short text can move while a call runs, and `tail` points into the text.
+    let from = C.malloc(sql.len() + 1)
+    bm.ensure(from != 0, "out of memory")?
+    defer C.free(from)
+    let _ = C.copy_text(from, sql, sql.len())
+    let end: [u8; 1] = [0]
+    let _ = C.copy_text(from + sql.len(), end, 1)
+    let h: u64 = 0
+    let tail: u64 = 0
+    let rc = C.prepare(db, from, sql.len().to_i32() + 1, mut h, mut tail)
+    if rc != 0 { fail fault(db) }
+    rest = if tail == 0 { sql.len() } else { tail - from }
+    Stmt { h, db }
+}
+
+pub fn Conn.prepare(c: Conn, sql: str) -> Stmt needs { Lib } fails { bm.Error } {
+    let rest: u64 = 0
+    compile(c.h, sql, mut rest)?
+}
+
+/// Like `prepare`, but refuses anything except one row-returning, read-only statement.
+pub fn Conn.prepare_read(c: Conn, sql: str) -> Stmt needs { Lib } fails { bm.Error } {
+    let rest: u64 = 0
+    let st = compile(c.h, sql, mut rest)?
+    errdefer Stmt.close(move st)
+    let more = trailing_statement(c.h, sql, rest)?
+    bm.ensure(st.h != 0, "expected SELECT")?
+    bm.ensure(!more && C.readonly(st.h) != 0 && C.column_count(st.h) > 0, "expected one read-only query")?
+    move st
+}
+
+priv fn trailing_statement(db: u64, sql: str, from: u64) -> bool needs { Lib } fails { bm.Error } {
+    let at = from
+    while at < sql.len() {
+        let rest: u64 = 0
+        let next = compile(db, sql[at..sql.len()].clone(), mut rest)?
+        let found = next.h != 0
+        Stmt.close(move next)
+        if found { return true }
+        if rest == 0 { return false }
+        at += rest
+    }
+    false
+}
+
+pub fn Stmt.close(move st: Stmt) needs { Lib } {
+    let Stmt { h, .. } = move st
+    let _ = C.finalize(h)
+}
+
+/// Rewinds the statement and gives it `args`.
+pub fn Stmt.bind(mut st: Stmt, args: [Val]) needs { Lib } fails { bm.Error } {
+    let _ = C.reset(st.h)
+    bm.ensure(C.bind_count(st.h).to_u64() == args.len, "wrong number of SQL parameters")?
+    for i in 0..args.len {
+        let at = (i + 1).to_i32()
+        let rc: i32 = match args[i] {
+            .Null => C.bind_null(st.h, at),
+            .Int { v } => C.bind_int(st.h, at, v),
+            .Real { v } => C.bind_real(st.h, at, v),
+            .Text { v } => C.bind_text(st.h, at, v, v.len().to_i32(), TRANSIENT),
+            .Blob { .. } => fail bm.refused("binary parameters are not supported"),
+        }
+        if rc != 0 { fail fault(st.db) }
+    }
+}
+
+/// Moves to the next row; `false` when there is none.
+pub fn Stmt.next(mut st: Stmt) -> bool needs { Lib } fails { bm.Error } {
+    let rc = C.step(st.h)
+    if rc == ROW { return true }
+    if rc == DONE { return false }
+    let e = fault(st.db)
+    let _ = C.reset(st.h)
+    fail move e
+}
+
+pub fn Stmt.width(st: Stmt) -> u64 needs { Lib } { C.column_count(st.h).to_u64() }
+
+pub fn Stmt.names(st: Stmt) -> Vec<str> needs { Lib } {
+    let out: Vec<str> = []
+    for i in 0..st.width() { out.push(c_text(C.column_name(st.h, i.to_i32()))) }
+    out
+}
+
+pub fn Stmt.cell(st: Stmt, i: u64) -> Val needs { Lib } {
+    let at = i.to_i32()
+    match C.column_type(st.h, at) {
+        1 => .Int { v: C.column_int(st.h, at) },
+        2 => .Real { v: C.column_real(st.h, at) },
+        3 | 4 => {
+            let kind = C.column_type(st.h, at)
+            let p = C.column_blob(st.h, at)
+            let len = C.column_bytes(st.h, at).to_u64()
+            if kind == 3 { .Text { v: text_at(p, len) } } else { .Blob { v: bytes_at(p, len) } }
+        }
+        _ => .Null,
+    }
+}
+
+/// Cell `i` when it holds text, else `""`.
+pub fn Stmt.text(st: Stmt, i: u64) -> str needs { Lib } {
+    let at = i.to_i32()
+    if C.column_type(st.h, at) != 3 { return "" }
+    let p = C.column_blob(st.h, at)
+    text_at(p, C.column_bytes(st.h, at).to_u64())
+}
+
+pub fn Stmt.row(st: Stmt) -> Vec<Val> needs { Lib } {
+    let out: Vec<Val> = []
+    for i in 0..st.width() { out.push(st.cell(i)) }
+    out
+}
+
+/// Ends the current run, which frees the snapshot it reads from.
+pub fn Stmt.rewind(mut st: Stmt) needs { Lib } { let _ = C.reset(st.h) }
+
+/// Runs the statement to the end and returns how many rows it changed.
+pub fn Stmt.run(mut st: Stmt, args: [Val]) -> i64 needs { Lib } fails { bm.Error } {
+    st.bind(args)?
+    while st.next()? {}
+    let n = C.changes(st.db)
+    let _ = C.reset(st.h)
+    n
+}
+
+/// The first row, if any.
+pub fn Stmt.first(mut st: Stmt, args: [Val]) -> Option<Vec<Val>> needs { Lib } fails { bm.Error } {
+    st.bind(args)?
+    let out: Option<Vec<Val>> = if st.next()? { .Some(st.row()) } else { .None }
+    let _ = C.reset(st.h)
+    out
+}
+
+pub fn Conn.run(c: Conn, sql: str, args: [Val]) -> i64 needs { Lib } fails { bm.Error } {
+    let st = c.prepare(sql)?
+    defer Stmt.close(move st)
+    st.run(args)?
+}
+
+pub fn Conn.rows(c: Conn, sql: str, args: [Val]) -> Vec<Vec<Val>> needs { Lib } fails { bm.Error } {
+    let st = c.prepare(sql)?
+    defer Stmt.close(move st)
+    st.bind(args)?
+    let out: Vec<Vec<Val>> = []
+    while st.next()? { out.push(st.row()) }
+    out
+}
+
+pub fn Conn.first(c: Conn, sql: str, args: [Val]) -> Option<Vec<Val>> needs { Lib } fails { bm.Error } {
+    let st = c.prepare(sql)?
+    defer Stmt.close(move st)
+    st.first(args)?
+}
+
+/// The single value a query must return.
+pub fn Conn.value(c: Conn, sql: str, args: [Val]) -> Val needs { Lib } fails { bm.Error } {
+    let .Some(row) = c.first(sql, args)? else { fail bm.refused("query returned no rows") }
+    row.get_cloned(0) ?? .Null
+}
+
+/// Every row as an object keyed by column name.
+pub fn Conn.objects(c: Conn, sql: str, args: [Val]) -> Vec<std.json.Value> needs { Lib } fails { bm.Error } {
+    let st = c.prepare(sql)?
+    defer Stmt.close(move st)
+    let names = st.names()
+    st.bind(args)?
+    let out: Vec<std.json.Value> = []
+    while st.next()? {
+        let fields: Vec<(str, std.json.Value)> = []
+        for i in 0..names.len() { fields.push((names[i].clone(), st.cell(i).into_json())) }
+        out.push(bm.json.obj(move fields))
+    }
+    out
+}
+
+/// Runs every statement in `sql`.
+pub fn Conn.script(c: Conn, sql: str) needs { Lib } fails { bm.Error } {
+    let at: u64 = 0
+    while at < sql.len() {
+        let rest: u64 = 0
+        let st = compile(c.h, sql[at..sql.len()].clone(), mut rest)?
+        defer Stmt.close(move st)
+        if st.h != 0 { while st.next()? {} }
+        if rest == 0 { break }
+        at += rest
+    }
+}
+
+pub fn Conn.last_rowid(c: Conn) -> i64 needs { Lib } { C.last_rowid(c.h) }
+
+/// Runs `body` in one transaction: commits when it returns, rolls back when it fails.
+pub fn Conn.write<T>(c: Conn, body: || -> T from { body } fails E) -> T needs { Lib } fails { bm.Error, E } {
+    if !Pool.start_writing() { fail bm.Error { fault: .Sqlite { code: BUSY }, msg: "database is locked" } }
+    defer Pool.stop_writing()
+    c.script("BEGIN IMMEDIATE")?
+    errdefer c.rollback()
+    let out = body()?
+    c.script("COMMIT")?
+    move out
+}
+
+priv fn Conn.rollback(c: Conn) needs { Lib } {
+    if C.autocommit(c.h) == 0 { let _ = try c.script("ROLLBACK") }
+}
+
+/// Limits for a caller's own SQL. SQLite's allocator owns the state because its callbacks read it
+/// until the connection closes, so close the connection before the guard.
+pub linear struct Guard { priv at: u64 }
+
+@c_fn("bm_sqlite_deadline")
+pub fn deadline(until_ns: u64) -> i32 {
+    provide { std.sys.Clock.Live } {
+        if std.sys.Clock.now() >= until_ns { 1 } else { 0 }
+    }
+}
+
+@c_fn("bm_sqlite_authorize")
+pub fn authorize(ctx: u64, action: i32, a: u64, b: u64, _db: u64, _via: u64) -> i32 {
+    provide { std.Unsafe } {
+        if std.ffi.Ptr.from_raw<u64>(ctx).read() == 0 { return 0 }
+        // 21 SELECT, 33 RECURSIVE, 20 READ (a = table), 31 FUNCTION (b = name).
+        let ok = match action {
+            21 | 33 => true,
+            20 => !raw_text(a).starts_with("pragma_"),
+            31 => {
+                let f = raw_text(b)
+                !(f == "load_extension" || f == "writefile" || f == "readfile" || f == "fts3_tokenizer" || f == "fts5")
+            }
+            _ => false,
+        }
+        if ok { 0 } else { 1 }
+    }
+}
+
+priv fn raw_text(p: u64) -> str needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    if p != 0 {
+        let at = std.ffi.Ptr.from_raw<u8>(p)
+        while at.read_at(out.len()) != 0 { out.push(at.read_at(out.len())) }
+    }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(out))
+}
+
+/// Caps size, work and time on `c`. Everything stays allowed until `Guard.lock`, so SQLite can
+/// first load its search tables: changing the policy later would invalidate their statements.
+pub fn Conn.guard(c: Conn, until_ns: u64) -> Guard needs { Lib } fails { bm.Error } {
+    let _ = C.limit(c.h, 0, 1048576)
+    let _ = C.limit(c.h, 1, 65536)
+    let _ = C.limit(c.h, 2, 128)
+    let _ = C.limit(c.h, 5, 100000)
+    let at = C.malloc(8)
+    bm.ensure(at != 0, "out of memory")?
+    set(at, 0)
+    C.progress(c.h, 1000, C.deadline_call(), until_ns)
+    let _ = C.authorizer(c.h, C.authorize_call(), at)
+    Guard { at }
+}
+
+/// From here on `c` may only read ordinary tables.
+pub fn Guard.lock(g: Guard) needs { Lib } { set(g.at, 1) }
+
+priv fn set(at: u64, to: u64) needs { Lib } {
+    let v = to
+    let _ = C.copy_in(at, mut v, 8)
+}
+
+pub fn Guard.close(move g: Guard) needs { Lib } {
+    let Guard { at } = move g
+    C.free(at)
+}

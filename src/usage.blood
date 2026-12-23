@@ -1,0 +1,174 @@
+/// Token counts and cost, copied out of event metadata into one row per charged message.
+///
+/// Rows can be rebuilt from the events at any time. A cumulative total is never added up.
+namespace bm.usage
+
+pub fn init(d: bm.sqlite.Conn) needs { bm.sqlite.Lib } fails { bm.Error } {
+    if d.value("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='usage_progress')", [])?.as_int() == 1
+        && d.value("SELECT EXISTS(SELECT 1 FROM usage_progress WHERE singleton=1)", [])?.as_int() == 1 { return }
+    d.script("CREATE TABLE IF NOT EXISTS event_usage (
+            event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+            session_id TEXT NOT NULL,
+            ts_ms INTEGER NOT NULL,
+            model TEXT,
+            input_tokens INTEGER, output_tokens INTEGER,
+            cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+            reasoning_tokens INTEGER, total_tokens INTEGER, cost_usd REAL,
+            source_key TEXT,
+            UNIQUE(session_id,source_key)
+        );
+        CREATE INDEX IF NOT EXISTS usage_time ON event_usage(ts_ms);
+        CREATE TABLE IF NOT EXISTS usage_progress (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            through_id INTEGER NOT NULL, target_id INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO usage_progress VALUES(1,0,(SELECT coalesce(max(id),0) FROM events));")?
+}
+
+/// The member at the end of `keys`, or null.
+priv fn get(v: std.json.Value, keys: [str]) -> std.json.Value {
+    if bm.json.path(v, keys) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+/// The first of `names` that holds a count.
+priv fn count(v: std.json.Value, names: [str]) -> Option<i64> {
+    for k in names {
+        if bm.json.int_at(v, k) is .Some(n) && n >= 0 { return .Some(n) }
+    }
+    .None
+}
+
+priv fn under(base: Vec<str>, keys: [str]) -> Vec<str> {
+    let out = base.clone()
+    for k in keys { out.push(k.clone()) }
+    out
+}
+
+priv fn cost(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(x) && std.f64.is_finite(x) && x >= 0.0 { .Some(x) } else { .None }
+}
+
+/// Some sources add usage to a message after its text was stored. Every revision stays an event,
+/// but `bm_usage_key` makes `record` charge the message once. Only the first part of a message
+/// carries its metadata.
+pub fn stamp(mut events: Vec<bm.Event>, source: str, message: str) {
+    if events.is_empty() { return }
+    let v = events[0].metadata.clone()
+    if !get(v, ["usage"]).is_object() && !get(v, ["token_usage"]).is_object() { return }
+    if events[0].dedupe_key is .Some(key) {
+        let parts = bm.json.list([
+            bm.json.s(key), get(v, ["usage"]), get(v, ["token_usage"]),
+            get(v, ["cost"]), get(v, ["cost_usd"]),
+        ])
+        events[0].dedupe_key = .Some(bm.files.sha256(bm.json.text(parts)))
+    }
+    events[0].metadata = bm.json.with(move v, "bm_usage_key", bm.json.s("$source:$message"))
+}
+
+pub const INSERT: str = "INSERT INTO event_usage(event_id,session_id,ts_ms,model,input_tokens,output_tokens,
+         cache_read_tokens,cache_write_tokens,reasoning_tokens,total_tokens,cost_usd,source_key)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(session_id,source_key) DO UPDATE SET
+            event_id=excluded.event_id,ts_ms=excluded.ts_ms,model=excluded.model,
+            input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,
+            cache_read_tokens=excluded.cache_read_tokens,cache_write_tokens=excluded.cache_write_tokens,
+            reasoning_tokens=excluded.reasoning_tokens,total_tokens=excluded.total_tokens,
+            cost_usd=excluded.cost_usd
+         WHERE CASE WHEN excluded.source_key GLOB 'codex:*'
+            THEN excluded.event_id<event_usage.event_id
+            ELSE excluded.event_id>event_usage.event_id END
+         ON CONFLICT(event_id) DO NOTHING"
+
+/// Stores what event `id` reports as used, if anything. `insert` is `INSERT`, prepared.
+pub fn record(mut insert: bm.sqlite.Stmt, id: i64, session: str, ts: i64, v: std.json.Value) needs { bm.sqlite.Lib } fails { bm.Error } {
+    if get(v, ["bm_opencode_kind"]).as_str() == .Some("part") { return }
+    // Where the message is that names the model, its counts, and the key that makes a repeat
+    // replace it.
+    let msg: Vec<str> = []
+    let u = bm.json.null()
+    let key: Option<str> = .None
+    if get(v, ["payload", "type"]).as_str() == .Some("token_count") && bm.json.path(v, ["payload", "info"]) is .Some(info) {
+        msg = ["payload"]
+        u = get(info, ["last_token_usage"])
+        if count(get(info, ["total_token_usage"]), ["total_tokens"]) is .Some(n) { key = .Some("codex:$n") }
+    } else if bm.json.path(v, ["message", "usage"]) is .Some(found) {
+        msg = ["message"]
+        u = found.to_owned()
+        if get(v, ["message", "id"]).as_str() is .Some(m) && !m.is_empty() { key = .Some("message:$m") }
+    } else {
+        if get(v, ["usage"]).is_object() { u = get(v, ["usage"]) }
+        else if bm.json.at(v, "token_usage") is .Some(found) { u = found.to_owned() }
+        else if get(v, ["tokens"]).is_object() && get(v, ["type"]).as_str() != .Some("step-finish") { u = get(v, ["tokens"]) }
+        else { return }
+        key = get(v, ["bm_usage_key"]).as_str()
+    }
+    let input = count(u, ["input_tokens", "prompt_tokens", "inputTokens", "promptTokens", "input"])
+    let output = count(u, ["output_tokens", "completion_tokens", "outputTokens", "completionTokens", "output"])
+    let read = count(u, ["cache_read_input_tokens", "cached_input_tokens", "cacheRead"])
+    if read is .None { read = count(get(u, ["cache"]), ["read"]) }
+    if read is .None { read = count(get(u, ["prompt_tokens_details"]), ["cached_tokens"]) }
+    let write = count(u, ["cache_creation_input_tokens", "cache_write_input_tokens", "cacheWrite"])
+    if write is .None { write = count(get(u, ["cache"]), ["write"]) }
+    let reasoning = count(u, ["reasoning_output_tokens", "reasoning"])
+    if reasoning is .None { reasoning = count(get(u, ["completion_tokens_details"]), ["reasoning_tokens"]) }
+    let total = count(u, ["total_tokens", "totalTokens", "total"])
+    let paid = cost(get(u, ["cost", "total"]))
+    if paid is .None { paid = cost(get(u, ["cost"])) }
+    if paid is .None { paid = cost(get(u, ["cost_usd"])) }
+    if paid is .None { paid = cost(get(v, under(msg, ["cost_usd"]))) }
+    if paid is .None { paid = cost(get(v, under(msg, ["cost"]))) }
+    if paid is .None { paid = cost(get(v, ["cost_usd"])) }
+    if paid is .None && input is .None && output is .None && read is .None && write is .None && reasoning is .None && total is .None { return }
+    let model = get(v, under(msg, ["model"])).as_str()
+    if model is .None { model = get(v, under(msg, ["modelID"])).as_str() }
+    if model is .None { model = get(v, under(msg, ["model", "modelID"])).as_str() }
+    if model is .None { model = get(v, ["model"]).as_str() }
+    // Claude Code writes its own local messages with zeroed usage.
+    if model == .Some("<synthetic>") { return }
+    let _ = insert.run([
+        bm.sqlite.int(id), bm.sqlite.text(session), bm.sqlite.int(ts), bm.sqlite.opt_text(model),
+        bm.sqlite.opt_int(input), bm.sqlite.opt_int(output), bm.sqlite.opt_int(read), bm.sqlite.opt_int(write),
+        bm.sqlite.opt_int(reasoning), bm.sqlite.opt_int(total),
+        if paid is .Some(x) { .Real { v: x } } else { .Null }, bm.sqlite.opt_text(key),
+    ])?
+}
+
+priv struct Found { id: i64, session: str, ts: i64, v: std.json.Value }
+
+/// Reads usage from events stored before `event_usage` existed. Each batch commits its rows with
+/// its progress and then lets other writers in, so an interruption repeats at most one batch.
+pub fn backfill(path: str) needs { bm.db.Store } fails { bm.Error } {
+    bm.db.with(path) { d =>
+        let _ = d.run("UPDATE usage_progress SET target_id=(SELECT coalesce(max(id),0) FROM events)", [])?
+        let scan = d.prepare("SELECT id,session_id,ts_ms,metadata_json FROM events WHERE id>? AND id<=? ORDER BY id LIMIT 512")?
+        defer scan.close()
+        let insert = d.prepare(INSERT)?
+        defer insert.close()
+        loop {
+            let .Some(at) = d.first("SELECT through_id,target_id FROM usage_progress", [])? else { return }
+            let start = at[0].as_int()
+            let target = at[1].as_int()
+            if start >= target { return }
+            let end = start
+            let bytes: u64 = 0
+            let batch: Vec<Found> = []
+            scan.bind([bm.sqlite.int(start), bm.sqlite.int(target)])?
+            while scan.next()? {
+                end = scan.cell(0).as_int()
+                let raw = scan.cell(3).as_text()
+                bytes += raw.len()
+                if raw.contains("usage") || raw.contains("tokens") {
+                    let parsed: Option<std.json.Value> = try bm.json.parse(raw)
+                    if move parsed is .Some(v) { batch.push(Found { id: end, session: scan.cell(1).as_text(), ts: scan.cell(2).as_int(), v: move v }) }
+                }
+                if bytes >= 4_194_304 { break }
+            }
+            scan.rewind()
+            if end == start { end = target }
+            d.write() {
+                for f in batch { record(mut insert, f.id, f.session, f.ts, f.v)? }
+                let _ = d.run("UPDATE usage_progress SET through_id=max(through_id,?)", [bm.sqlite.int(end)])?
+            }?
+        }
+    }?
+}

@@ -1,0 +1,242 @@
+namespace bm.ui
+
+/// Runs `body` with a new database that holds `sessions` and `events`, both JSON lists.
+priv fn lake(sessions: str, events: str, body: |str| -> () from { body } fails E) needs { View, std.sys.Host } fails { bm.Error, std.sys.IoError, E } {
+    let dir = std.r#test.TempDir.with_prefix("bm-ui")?
+    defer { let _ = try std.r#test.TempDir.close(move dir) }
+    let path = dir.join("db")?
+    bm.db.open(path)?
+    let _ = bm.db.ingest(path, bm.Batch.decode(move bm.json.parse("{\"sessions\":$sessions,\"events\":$events}")?)?)?
+    body(path)?
+}
+
+priv fn shown(path: str, id: str, known: Option<str> = .None) -> std.json.Value needs { View } fails { bm.Error } {
+    bm.json.parse(std.text.join(conversation(path, id, known)?, ""))?
+}
+
+/// The value at `keys`, as JSON, or `-` when there is none. A number in `keys` is a list index.
+priv fn pick(v: std.json.Value, keys: str) -> str {
+    let here = v.clone()
+    for k in std.text.split(keys, ".") {
+        let at: Option<u64> = try std.num.parse_u64(k)
+        let next = if at is .Some(i) && here.is_array() { here.at_view(i) } else { here.get_view(k) }
+        here = if next is .Some(x) { x.to_owned() } else { return "-" }
+    }
+    bm.json.text(here)
+}
+
+priv fn count(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(x) { x.len() } else { 0 } }
+
+/// `keys` of every item, joined.
+priv fn column(v: std.json.Value, keys: [str]) -> str {
+    let out: Vec<str> = []
+    for i in 0..count(v, "items") {
+        let row: Vec<str> = []
+        for k in keys { row.push(pick(v, "items.$i.$k")) }
+        out.push(std.text.join(row, " "))
+    }
+    std.text.join(out, "; ")
+}
+
+const ONE: str = "[{\"session_id\":\"s\",\"host\":\"h\",\"agent\":\"claude\"}]"
+
+/// An event of session `s`. `more` holds further members, each with a leading comma.
+priv fn event(kind: str, ts: i64, content: str, more: str = "") -> str {
+    "{\"session_id\":\"s\",\"event_type\":\"$kind\",\"ts_ms\":$ts,\"content\":${bm.json.text(bm.json.s(content))}$more}"
+}
+
+priv fn bash(id: str, command: str) -> str { event("tool_call", 1000, "{\"id\":\"$id\",\"name\":\"Bash\",\"input\":{\"command\":\"$command\"}}", ",\"tool_name\":\"Bash\"") }
+
+priv fn joined(events: Vec<str>) -> str { "[${std.text.join(events, ",")}]" }
+
+test "prompts are separated from harness text" {
+    let typed: Vec<(str, str)> = [
+        ("<system-reminder>\nrules\n</system-reminder>\nship it", "ship it"),
+        ("<USER_REQUEST>\nbuild it\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>", "build it"),
+        ("<command-message>doctor</command-message>\n<command-name>/doctor</command-name>\n<command-args>now</command-args>", "/doctor now"),
+        ("The user sent a new message while you were working:\nfaster\n\nIMPORTANT: keep the index\n\nThis is how Claude Code surfaces messages", "faster\n\nIMPORTANT: keep the index"),
+        ("# Files mentioned by the user:\n\n## a.png: /tmp/a.png\n\n## My request for Codex:\ncrop it", "crop it\n\nAttached: a.png"),
+    ]
+    for t in typed { assert classify_prompt(t.0) == Prompt.Typed { text: t.1.clone() } }
+    assert classify_prompt("<system-reminder id=\"7\">only</system-reminder>") == Prompt.Empty
+    assert classify_prompt("[bb message from thread:thr_1]\nreview it") == Prompt.Relayed { label: "From another agent", text: "review it" }
+    assert classify_prompt("<task-notification>\n<task-id>1") is .Injected { label, .. } && label == "Background task finished"
+    assert failed("Exit code: 2\nWall time: 1s") && failed("Script failed\n")
+    assert !failed("Exit code: 0\n") && !failed("the docs mention exit codes")
+    assert prompt_title("# Run [$$core:tidy](/x/SKILL.md) on (a) [b] and [docs](https://d)") == "Run $$core:tidy on (a) [b] and docs"
+    assert headline(bm.json.parse("{\"questions\":[{\"question\":\"Ship it?\"}]}")?) == "Ship it?"
+}
+
+test "parallel results pair by ID even out of order" {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
+        let events = joined([
+            bash("a", "slow"), bash("b", "fast"),
+            event("tool_result", 2000, "Exit code 1\nno", ",\"metadata\":{\"message\":{\"content\":[{\"tool_use_id\":\"b\",\"content\":\"quoted \\\"tool_use_id\\\":\\\"a\\\"\"}]}}"),
+            event("tool_result", 9000, "done", ",\"metadata\":{\"message\":{\"content\":[{\"tool_use_id\":\"a\"}]}}"),
+        ])
+        lake(ONE, events) { path => assert column(shown(path, "s")?, ["text", "end", "failed"]) == "\"slow\" 9000 -; \"fast\" 2000 true" }?
+    }
+}
+
+test "results that follow text in one record keep their calls" {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
+        let events = joined([
+            bash("a", "a"), bash("b", "b"),
+            event("user_message", 2000, "both are back", ",\"metadata\":{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"both are back\"},{\"type\":\"tool_result\",\"tool_use_id\":\"b\",\"is_error\":true},{\"type\":\"tool_result\",\"tool_use_id\":\"a\"}]}}"),
+            event("tool_result", 2000, "from b", ",\"metadata\":{\"origin\":\"r\"}"),
+            event("tool_result", 2000, "from a", ",\"metadata\":{\"origin\":\"r\"}"),
+            event("tool_result", 3000, "from nowhere", ",\"metadata\":{\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"z\"}]}}"),
+        ])
+        lake(ONE, events) { path =>
+            // An output whose call was never saved still has a row to link to.
+            assert column(shown(path, "s")?, ["kind", "out", "failed"]) == "\"tool\" \"from a\" -; \"tool\" \"from b\" true; \"user\" - -; \"note\" - -"
+            assert pick(shown(path, "s")?, "items.3.text") == "\"from nowhere\""
+        }?
+    }
+}
+
+test "OpenCode results follow their completed call" {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
+        let events: Vec<str> = []
+        for (command, status, ts, out) in [
+            ("slow", "running", 1000i64, ""), ("fast", "running", 1000i64, ""), ("fast", "completed", 2000i64, "fast out"),
+            ("slow", "completed", 90000i64, "slow out"), ("saved once", "completed", 95000i64, "no timing"),
+        ] {
+            events.push(event("tool_call", ts, "{\"input\":{\"command\":\"$command\"}}", ",\"tool_name\":\"shell\",\"metadata\":{\"original\":{\"type\":\"tool\",\"state\":{\"status\":\"$status\"}}}"))
+            if out != "" { events.push(event("tool_result", ts, out, ",\"metadata\":{\"origin\":\"r\"}")) }
+        }
+        lake(ONE, joined(events)) { path =>
+            assert column(shown(path, "s")?, ["text", "out", "end"]) == "\"slow\" \"slow out\" 90000; \"fast\" \"fast out\" 2000; \"saved once\" \"no timing\" -"
+        }?
+    }
+}
+
+priv fn live(status: str, ts: i64, id: str = "null") -> str {
+    event("tool_call", ts, "{\"input\":{\"command\":\"ls\"}}", ",\"tool_name\":\"shell\",\"metadata\":{\"original\":{\"type\":\"tool\",\"callID\":$id,\"id\":\"evt\",\"state\":{\"status\":\"$status\"}}}")
+}
+
+priv fn saved(kind: str, content: str, ts: i64, id: str) -> str {
+    event(kind, ts, content, ",\"tool_name\":\"shell\",\"metadata\":{\"bm_opencode_kind\":\"part\",\"type\":\"tool\",\"id\":\"$id\",\"time\":{\"completed\":${ts + 700}},\"state\":{\"status\":\"completed\"}}")
+}
+
+test "an imported copy joins the live call" {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
+        let ls = "{\"command\":\"ls\"}"
+        let events = joined([
+            live("running", 1000), live("completed", 2000), live("running", 30000), live("completed", 31000), live("running", 60000, "\"named\""),
+            saved("tool_call", ls, 900, "one"), saved("tool_result", "first", 900, "one"),
+            saved("tool_call", ls, 29900, "two"), saved("tool_result", "second", 29900, "two"),
+            saved("tool_call", ls, 59900, "named"), saved("tool_result", "third", 59900, "named"),
+        ])
+        lake(ONE, events) { path =>
+            assert column(shown(path, "s")?, ["seq", "out", "end"]) == "1 \"first\" 1600; 3 \"second\" 30600; 5 \"third\" 60600"
+        }?
+    }
+}
+
+test "parts of one result stay with their call" {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
+        let events = joined([
+            bash("a", "a"), bash("b", "b"),
+            event("tool_result", 2000, "one", ",\"metadata\":{\"message\":{\"toolCallId\":\"b\"}}"),
+            event("tool_result", 2000, "two", ",\"metadata\":{\"origin\":\"r\"}"),
+        ])
+        lake(ONE, events) { path => assert column(shown(path, "s")?, ["result", "rest"]) == "- -; 3 [4]" }?
+    }
+}
+
+test "a prompt sent twice shows twice" {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
+        let hook = ",\"metadata\":{\"cwd\":\"/x\",\"hook_event_name\":\"UserPromptSubmit\"}"
+        let events = joined([
+            event("user_message", 1000, "continue", hook), event("user_message", 1001, "continue"), event("assistant_message", 5000, "ok"),
+            event("user_message", 20000, "continue", hook), event("user_message", 20001, "continue"),
+        ])
+        lake(ONE, events) { path => assert column(shown(path, "s")?, ["seq"]) == "1; 3; 4" }?
+    }
+}
+
+test "a page of probes does not hide older sessions" {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
+        let all: Vec<str> = ["{\"session_id\":\"real\",\"host\":\"h\",\"agent\":\"claude\",\"title\":\"Real\"}"]
+        let events: Vec<str> = ["{\"session_id\":\"real\",\"event_type\":\"user_message\",\"ts_ms\":1000,\"content\":\"hello\"}"]
+        for i in 0..5 {
+            all.push("{\"session_id\":\"probe$i\",\"host\":\"h\",\"agent\":\"claude\"}")
+            events.push("{\"session_id\":\"probe$i\",\"event_type\":\"user_message\",\"ts_ms\":${5000 + i},\"content\":\"<system-reminder>x</system-reminder>\"}")
+        }
+        lake(joined(all), joined(events)) { path =>
+            let v = sessions(path, Sessions { limit: .Some(2) })?
+            assert pick(v, "sessions.0.session_id") == "\"real\"" && pick(v, "next") == "null"
+        }?
+    }
+}
+
+test "calls without arguments or a name still have a text and a label" {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
+        let events = joined([event("tool_call", 1000, "{\"id\":\"a\",\"name\":\"Poll\",\"input\":{}}", ",\"tool_name\":\"Poll\""), event("tool_call", 2000, "{}")])
+        lake(ONE, events) { path => assert column(shown(path, "s")?, ["text", "label"]) == "\"\" \"Poll\"; \"\" \"tool\"" }?
+    }
+}
+
+test "hook copies collapse but later repeats stay" {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
+        let events = joined([
+            event("user_message", 1000, "continue"), event("user_message", 1100, "continue"), event("system_note", 1200, "{}"),
+            event("assistant_message", 2000, "{\"signature\":\"x\",\"thinking\":\"hm\"}"), event("user_message", 500000, "continue"),
+        ])
+        lake(ONE, events) { path =>
+            let v = shown(path, "s")?
+            assert column(v, ["kind"]) == "\"user\"; \"thinking\"; \"user\""
+            assert pick(v, "hidden") == "2" && pick(v, "session.title") == "\"continue\""
+        }?
+    }
+}
+
+test "subagents nest under parents and orphans stay visible" {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
+        let all = "[{\"session_id\":\"p\",\"host\":\"h\",\"agent\":\"codex\"},{\"session_id\":\"c\",\"host\":\"h\",\"agent\":\"codex\",\"metadata\":{\"parent_session_id\":\"p\"}},{\"session_id\":\"o\",\"host\":\"h\",\"agent\":\"codex\",\"metadata\":{\"parent_session_id\":\"gone\"}}]"
+        let call = "{\"arguments\":\"{\\\"task_name\\\":\\\"check_locks\\\"}\"}"
+        let events = joined([
+            event("user_message", 3000, "parent"), event("tool_call", 1900, call, ",\"tool_name\":\"spawn_agent\""),
+        ]).replace("\"session_id\":\"s\"", "\"session_id\":\"p\"")
+        let more = "{\"session_id\":\"c\",\"event_type\":\"user_message\",\"ts_ms\":2000,\"content\":\"child\"},{\"session_id\":\"o\",\"event_type\":\"user_message\",\"ts_ms\":1000,\"content\":\"orphan\"}"
+        lake(all, "${events[0..events.len() - 1]},$more]") { path =>
+            let roots = sessions(path, Sessions {})?
+            assert count(roots, "sessions") == 2 && pick(roots, "sessions.0.session_id") == "\"p\"" && pick(roots, "sessions.1.session_id") == "\"o\""
+            let v = shown(path, "p")?
+            assert pick(v, "children.0.session_id") == "\"c\"" && pick(v, "children.0.title") == "\"check locks\""
+        }?
+    }
+}
+
+test "unchanged sessions return early and search marks matches" {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
+        lake(ONE, joined([event("user_message", 1000, "tune the llama-swap [cache]")])) { path =>
+            let version: Option<str> = .Some(bm.json.field(shown(path, "s")?, ["version"]))
+            assert pick(shown(path, "s", version)?, "unchanged") == "true"
+            // A summary adds no event, but the page has something new to show.
+            bm.db.with(path) { d => d.script("UPDATE sessions SET summary='tuned',summary_through_seq=1")? }?
+            assert pick(shown(path, "s", version)?, "session.summary") == "\"tuned\""
+            assert match_query("llama-swap ca") == "\"llama\" \"swap\" \"ca\""
+            assert count(find(path, "llama-sw cach")?, "events") == 0
+            let hits = find(path, "llama-swap cach")?
+            assert pick(hits, "events.0.seq") == "1"
+            assert pick(hits, "events.0.snippet").contains("[\\u0001cache\\u0002]")
+            assert pick(usage(path, .None)?, "sources.0.host") == "\"h\""
+        }?
+    }
+}
+
+test "a long conversation arrives whole, in parts" {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
+        let events: Vec<str> = []
+        for i in 0i64..60 { events.push(event("assistant_message", 1000 + i, "$i \"${std.text.repeat("é\n", 3000)}")) }
+        lake(ONE, joined(events)) { path =>
+            let parts = conversation(path, "s")?
+            assert parts.len() > 2
+            let v = shown(path, "s")?
+            assert count(v, "items") == 60 && pick(v, "items.59.seq") == "60" && pick(v, "items.0.more") == "true" && pick(v, "hidden") == "0"
+            assert bm.json.text(bm.json.parse(std.text.join(parts, ""))?) == std.text.join(parts, "")
+        }?
+    }
+}

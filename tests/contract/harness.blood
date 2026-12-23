@@ -1,0 +1,156 @@
+/// Drives a `bm` binary from outside: its commands, server, files and database.
+namespace bm.contract
+
+pub bundle World = { bm.Host, std.os.Libc }
+
+pub struct Out { pub code: i32, pub stdout: str, pub stderr: str }
+
+/// A temporary home directory, and the binary under test.
+pub struct Home { pub bin: str, pub dir: str }
+
+pub fn Home.path(h: Home, name: str) -> str { bm.files.join(h.dir, name) }
+
+/// The environment every command gets. Nothing is inherited, so a test can never reach the
+/// developer's own server or database.
+pub fn Home.env(h: Home, extra: [str]) -> Vec<str> {
+    let env: Vec<str> = [
+        "HOME=${h.dir}", "XDG_CONFIG_HOME=${h.dir}/config", "XDG_DATA_HOME=${h.dir}/data",
+        "XDG_CACHE_HOME=${h.dir}/cache", "BM_HOST=fixture", "BM_HOOK_TIMEOUT_MS=500",
+    ]
+    override(mut env, extra)
+    env
+}
+
+/// Adds `NAME=value` entries, replacing earlier ones of the same name.
+priv fn override(mut env: Vec<str>, extra: [str]) {
+    for e in extra {
+        let end = std.text.find(e, "=") ?? e.len()
+        let name = e[0..end + 1].clone()
+        env.retain { old => !old.starts_with(name) }
+        env.push(e.clone())
+    }
+}
+
+/// Starts `bin` in the directory its `HOME` names.
+pub fn spawn(bin: str, args: [str], env: Vec<str>) -> std.sys.IoChild needs { World } fails { bm.Error } {
+    let list: Vec<str> = []
+    for a in args { list.push(a.clone()) }
+    let cwd: str = ""
+    for e in env { if e.starts_with("HOME=") { cwd = e[5..e.len()].clone() } }
+    let cmd = std.sys.Command { program: bin.clone(), args: list, cwd, env: .Some(env.clone()), stdout: .Capture, stderr: .Capture, timeout_ns: 60_000_000_000 }
+    try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { e => fail bm.Error.io(e) }
+}
+
+pub fn finish(move child: std.sys.IoChild, input: str) -> Out needs { World } fails { bm.Error } {
+    let _ = try child.write_all(input)
+    child.close_stdin()
+    let got = try { (move child).close()? } catch { e => fail bm.Error.io(e) }
+    let code: i32 = match got.status { .Code { code } => code.to_i32(), _ => -1 }
+    Out { code, stdout: got.stdout.clone(), stderr: got.stderr.clone() }
+}
+
+pub fn Home.exec(h: Home, args: [str], input: str, extra: [str]) -> Out needs { World } fails { bm.Error } {
+    finish(spawn(h.bin, args, h.env(extra))?, input)?
+}
+
+/// Runs a command that must succeed. Answers its JSON output, or null when it prints nothing.
+pub fn Home.run_env(h: Home, args: [str], input: str, extra: [str]) -> std.json.Value needs { World } fails { bm.Error } {
+    let out = h.exec(args, input, extra)?
+    bm.ensure(out.code == 0, "bm ${args[0]} exited ${out.code}: ${out.stderr}")?
+    if out.stdout.is_empty() { .Null } else { bm.json.parse(out.stdout)? }
+}
+
+pub fn Home.run(h: Home, args: [str], input: str = "") -> std.json.Value needs { World } fails { bm.Error } { h.run_env(args, input, [])? }
+
+pub fn Home.tool(h: Home, name: str, args: str) -> std.json.Value needs { World } fails { bm.Error } { h.run(["tool", name.clone()], args)? }
+
+/// The rows of a read-only query.
+pub fn Home.rows(h: Home, sql: str) -> std.json.Value needs { World } fails { bm.Error } { at(h.run(["query", sql.clone()])?, ["rows"])? }
+
+pub fn Home.write(h: Home, name: str, text: str) -> str needs { World } fails { bm.Error } {
+    let path = h.path(name)
+    try {
+        std.sys.Fs.make_dir_all(bm.files.parent(path))?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(bytes(text)))?
+    } catch { e => fail bm.Error.io(e) }
+    path
+}
+
+pub fn bytes(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+pub fn Home.has(h: Home, name: str) -> bool needs { World } { bm.files.exists(h.path(name)) }
+
+/// Runs `sql` on the fixture database at `path`.
+pub fn script(path: str, sql: str) needs { World } fails { bm.Error } {
+    let c = bm.sqlite.Conn.open(path, .Create, 5000)?
+    defer c.close()
+    c.script(sql)?
+}
+
+pub linear struct Server { child: std.sys.IoChild, pub url: str }
+
+/// Starts a program that prints `addr=<ip:port>` on its first line of standard error.
+pub fn start(bin: str, args: [str], env: Vec<str>) -> Server needs { World } fails { bm.Error } {
+    let child = spawn(bin, args, env)?
+    let seen = std.bytes.Bytes.new()
+    let url: Option<str> = .None
+    while url is .None {
+        let n = try { child.read_stderr_within(mut seen, 20_000_000_000)? } catch { _ => 0 }
+        let text = std.text.from_utf8_lossy(seen.view_of())
+        if n == 0 { child.abort(); fail bm.refused("no address in: $text") }
+        if text.contains("\n") && text.contains("addr=") {
+            let from = std.text.find(text, "addr=") ?? 0
+            let end = std.text.find_byte_from(text, from) { b => b == ' ' || b == '\n' } ?? text.len()
+            url = .Some("http://${text[from + 5..end]}")
+        }
+    }
+    Server { child: move child, url: url ?? "" }
+}
+
+pub fn Home.serve(h: Home) -> Server needs { World } fails { bm.Error } {
+    start(h.bin, ["serve", "--bind", "127.0.0.1:0", "--token", "test"], h.env([]))?
+}
+
+pub fn Server.stop(move s: Server) needs { World } {
+    let Server { child, url: _ } = move s
+    child.abort()
+}
+
+/// The variables that point a command at `s`.
+pub fn Server.vars(s: Server) -> Vec<str> { ["BM_SERVER_URL=${s.url}", "BM_TOKEN=test"] }
+
+pub fn Server.get(s: Server, path: str, token: str = "") -> bm.web.Reply needs { World } fails { bm.Error } {
+    bm.web.send(bm.web.Call { url: "${s.url}$path", bearer: token.clone(), timeout_ms: 20_000 })?
+}
+
+pub fn Server.post(s: Server, path: str, body: str) -> std.json.Value needs { World } fails { bm.Error } {
+    let got = bm.web.send(bm.web.Call { url: "${s.url}$path", json: .Some(body.clone()), bearer: "test", timeout_ms: 20_000 })?
+    bm.ensure(got.status == 200, "POST $path answered ${got.status}: ${got.body}")?
+    bm.json.parse(got.body)?
+}
+
+/// The member at `keys`, where a number picks a list item. Missing members read as null.
+pub fn at(v: std.json.Value, keys: [str]) -> std.json.Value fails { bm.Error } {
+    let here: view std.json.Value = v
+    for k in keys {
+        let i: Option<u64> = try std.num.parse_u64(k)
+        let next = if here.is_array() { here.at_view(i ?? 0) } else { here.get_view(k) }
+        if next is .Some(n) { here = n } else { return .Null }
+    }
+    here.to_owned()
+}
+
+/// Fails unless `got` is the JSON `want`.
+pub fn same(got: std.json.Value, want: str, what: str) fails { bm.Error } {
+    let w = bm.json.text(bm.json.parse(want)?)
+    let g = bm.json.text(got)
+    bm.ensure(g == w, "$what: expected $w, got $g")?
+}
+
+pub fn holds(text: str, part: str) fails { bm.Error } { bm.ensure(text.contains(part), "expected '$part' in: $text")? }
+
+pub fn text_at(v: std.json.Value, keys: [str]) -> str fails { bm.Error } { at(v, keys)?.as_str() ?? "" }

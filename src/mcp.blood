@@ -1,0 +1,84 @@
+/// The MCP server agents talk to: one JSON message per line on standard input and output.
+namespace bm.mcp
+
+priv const REVISIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const GUIDE: str = "Use the injected L0 context or a targeted cache_get lookup for durable facts. Use sessions_resume for project handoffs. Search sessions or episodes for historical pointers, read verbatim events, and cite L2 sequence ranges when updating memory."
+
+/// Answers until standard input ends.
+pub fn run(c: bm.Client) needs { bm.Host } fails { bm.Error } {
+    let input = std.bytes.Bytes.new()
+    loop {
+        // Every complete line first, then more input.
+        let done: u64 = 0
+        loop {
+            let bytes: [u8] = input
+            let end = done
+            while end < bytes.len && bytes[end] != '\n' { end += 1 }
+            if end == bytes.len { break }
+            let line = std.text.from_utf8_lossy(bytes[done..end])
+            done = end + 1
+            answer(c, line)?
+        }
+        input.consume(done)
+        let n = try { std.sys.Stdio.read_in(mut input)? } catch { e => fail bm.Error.io(e) }
+        if n == 0 { break }
+    }
+    if !input.is_empty() { answer(c, std.text.from_utf8_lossy(input))? }
+}
+
+priv fn answer(c: bm.Client, line: str) needs { bm.Host } fails { bm.Error } {
+    let v: Option<std.json.Value> = try bm.json.parse(line)
+    let reply = if v is .Some(message) { handle(c, message) } else { Option.Some(refusal(bm.json.null(), -32700, "Parse error")) }
+    if reply is .Some(r) {
+        try { std.sys.Stdio.write_out("${bm.json.text(r)}\n")? } catch { e => fail bm.Error.io(e) }
+    }
+}
+
+priv fn refusal(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    bm.json.obj([
+        ("jsonrpc", bm.json.s("2.0")), ("id", id.clone()),
+        ("error", bm.json.obj([("code", bm.json.int(code)), ("message", bm.json.s(message))])),
+    ])
+}
+
+/// The reply to one message, or `.None` for a notification.
+priv fn handle(c: bm.Client, v: std.json.Value) -> Option<std.json.Value> needs { bm.Host } {
+    let given = bm.json.at(v, "id").is_some()
+    let id = if bm.json.at(v, "id") is .Some(x) { x.to_owned() } else { bm.json.null() }
+    let method: Option<str> = if bm.json.at(v, "method") is .Some(m) { m.as_str() } else { .None }
+    let .Some(name) = method else { return .Some(refusal(id, -32600, "Invalid Request")) }
+    if bm.json.field(v, ["jsonrpc"]) != "2.0" { return .Some(refusal(id, -32600, "Invalid Request")) }
+    if !given { return .None }
+    let result = match name {
+        "initialize" => {
+            let revision = REVISIONS[0].clone()
+            if bm.json.path(v, ["params", "protocolVersion"]) is .Some(p) && p.as_str() is .Some(asked) {
+                for r in REVISIONS { if r == asked { revision = r.clone() } }
+            }
+            bm.json.obj([
+                ("protocolVersion", bm.json.s(revision)),
+                ("serverInfo", bm.json.obj([("name", bm.json.s("bitter-memory")), ("version", bm.json.s(bm.VERSION))])),
+                ("capabilities", bm.json.obj([("tools", bm.json.obj([]))])),
+                ("instructions", bm.json.s(GUIDE)),
+            ])
+        }
+        "ping" => bm.json.obj([]),
+        "tools/list" => bm.json.obj([("tools", bm.json.list(bm.tools.all()))]),
+        "tools/call" => {
+            let tool: Option<str> = if bm.json.path(v, ["params", "name"]) is .Some(x) { x.as_str() } else { .None }
+            let .Some(which) = tool else { return .Some(refusal(id, -32602, "Missing tool name")) }
+            if !bm.tools.exists(which) { return .Some(refusal(id, -32602, "Unknown tool")) }
+            let args = if bm.json.path(v, ["params", "arguments"]) is .Some(a) { a.to_owned() } else { bm.json.obj([]) }
+            try { said(bm.json.text(c.tool(which, args)?), false) } catch { e => said(e.msg, true) }
+        }
+        _ => return .Some(refusal(id, -32601, "Method not found")),
+    }
+    .Some(bm.json.obj([("jsonrpc", bm.json.s("2.0")), ("id", move id), ("result", move result)]))
+}
+
+priv fn said(text: str, bad: bool) -> std.json.Value {
+    bm.json.obj([
+        ("content", bm.json.list([bm.json.obj([("type", bm.json.s("text")), ("text", bm.json.s(text))])])),
+        ("isError", bm.json.bool(bad)),
+    ])
+}

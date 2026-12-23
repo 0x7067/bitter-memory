@@ -1,0 +1,405 @@
+namespace bm.db
+
+/// Runs `body` with the path of a new database.
+priv fn fresh(body: |str| -> () from { body } fails E) needs { Store, std.sys.Host } fails { bm.Error, std.sys.IoError, E } {
+    let dir = std.r#test.TempDir.with_prefix("bm-db")?
+    defer { let _ = try std.r#test.TempDir.close(move dir) }
+    let path = dir.join("memory.db")?
+    open(path)?
+    body(path)?
+}
+
+priv fn put(path: str, text: str) -> i64 needs { Store } fails { bm.Error } {
+    bm.json.int_at(ingest(path, bm.Batch.decode(move bm.json.parse(text)?)?)?, "inserted") ?? -1
+}
+
+priv fn call(path: str, name: str, args: str) -> str needs { Store } fails { bm.Error } {
+    bm.json.text(tool(path, name, bm.json.parse(args)?)?)
+}
+
+priv fn refuses(path: str, name: str, args: str) -> bool needs { Store } {
+    try { let _ = call(path, name, args)?; false } catch { _ => true }
+}
+
+/// The value at `keys` of a tool's reply, as JSON. A number in `keys` is a list index.
+priv fn pick(reply: str, keys: str) -> str fails { bm.Error } {
+    let v = bm.json.parse(reply)?
+    for k in std.text.split(keys, ".") {
+        let at: Option<u64> = try std.num.parse_u64(k)
+        let next = if at is .Some(i) { v.at_view(i) } else { v.get_view(k) }
+        v = if next is .Some(x) { x.to_owned() } else { return "missing $k" }
+    }
+    bm.json.text(v)
+}
+
+priv fn sql(path: str, text: str) -> str needs { Store } fails { bm.Error } {
+    pick(bm.json.text(tool(path, "sessions_query", bm.json.obj([("sql", bm.json.s(text))]))?), "rows")?
+}
+
+const SESSION: str = "\"sessions\":[{\"session_id\":\"s\",\"agent\":\"claude\",\"project\":\"demo\",\"title\":\"memory migrations\"}]"
+
+priv fn event(key: str, ts: i64) -> str {
+    "{\"session_id\":\"s\",\"event_type\":\"user_message\",\"content\":\"Running migrations\",\"dedupe_key\":\"$key\",\"ts_ms\":$ts}"
+}
+
+priv fn batch(events: str) -> str { "{$SESSION,\"events\":[$events]}" }
+
+test "provider probes are not stored" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            assert put(path, "{\"sessions\":[{\"session_id\":\"probe\",\"cwd\":\"/Users/x/.bb/provider-maintenance-workspace\"},{\"session_id\":\"windows\",\"cwd\":\"C:\\\\bb\\\\provider-maintenance-workspace\\\\\"},{\"session_id\":\"real\",\"cwd\":\"/work/provider-maintenance-workspace-docs\"}],\"events\":[{\"session_id\":\"probe\",\"event_type\":\"user_message\",\"content\":\"ping\"},{\"session_id\":\"real\",\"event_type\":\"user_message\",\"content\":\"hi\"}]}")? == 1
+            assert sql(path, "SELECT group_concat(session_id) FROM sessions")? == "[[\"real\"]]"
+        }?
+    }
+}
+
+test "historical replay preserves current metadata and counts" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            let older = batch(event("a", 20))
+            assert put(path, older)? == 1
+            assert put(path, batch(event("b", 40)).replace("\"demo\"", "\"current\""))? == 1
+            assert put(path, older)? == 0
+            assert put(path, batch(event("late", 10)))? == 1
+            assert sql(path, "SELECT project,event_count,started_at,last_event_at FROM sessions")? == "[[\"current\",3,10,40]]"
+        }?
+    }
+}
+
+test "aliases survive a restart and update session search" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            let old = batch(event("a", 20)).replace("\"agent\"", "\"host\":\"oldhost\",\"agent\"")
+            assert put(path, old)? == 1
+            assert rename_host(path, "oldhost", "middle")? == 1
+            assert rename_host(path, "middle", "newhost")? == 1
+            let cycle: Option<i64> = try rename_host(path, "newhost", "oldhost")
+            assert cycle.is_none()
+            open(path)?
+            assert put(path, old.replace(event("a", 20), ""))? == 0
+            assert pick(call(path, "sessions_search", "{\"query\":\"newhost\",\"layer\":\"sessions\"}")?, "0.host")? == "\"newhost\""
+            assert pick(call(path, "sessions_read", "{\"session_id\":\"s\"}")?, "events.0.content")? == "\"Running migrations\""
+        }?
+    }
+}
+
+test "repairs mixed timestamp units without rewriting events" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            assert put(path, batch("${event("a", 1_790_000_000)},${event("b", 1_790_000_001_001)}"))? == 2
+            assert sql(path, "SELECT started_at,last_event_at FROM sessions")? == "[[1790000000000,1790000001001]]"
+            with(path) { d =>
+                d.script("UPDATE sessions SET started_at=1790000000;
+                    UPDATE events SET ts_ms=1790000000 WHERE seq=1;
+                    DROP TABLE host_aliases;
+                    DROP INDEX cache_history_key;
+                    PRAGMA user_version=2;")?
+            }?
+            open(path)?
+            assert sql(path, "SELECT started_at FROM sessions")? == "[[1790000000000]]"
+            assert pick(call(path, "sessions_read", "{\"session_id\":\"s\"}")?, "events.0.ts_ms")? == "1790000000"
+        }?
+    }
+}
+
+test "ingest is one transaction and feeds search" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            let both = batch("${event("a", 50).replace("\"ts_ms\"", "\"seq\":4,\"ts_ms\"")},${event("b", 20)}")
+            assert put(path, both)? == 2
+            assert put(path, both)? == 0
+            // The second event repeats a sequence number, so the first must not stay either.
+            let bad: Option<i64> = try put(path, batch("${event("c", 55)},${event("bad", 60).replace("\"ts_ms\"", "\"seq\":5,\"ts_ms\"")}"))
+            assert bad.is_none()
+            let list = call(path, "sessions_list", "{\"agent\":\"claude\",\"host\":\"\",\"project\":\"demo\",\"from_ts\":49,\"to_ts\":21}")?
+            assert pick(list, "0.event_count")? == "2"
+            assert pick(list, "0.turn_count")? == "2"
+            assert pick(list, "0.last_event_at")? == "50"
+            for q in ["run", "run:", "\\\"run"] {
+                assert pick(call(path, "sessions_search", "{\"query\":\"$q\"}")?, "1.session_id")? == "\"s\""
+            }
+            let one = call(path, "sessions_read", "{\"session_id\":\"s\",\"from_seq\":5,\"to_seq\":5}")?
+            assert pick(one, "events.0.content")? == "\"Running migrations\""
+            assert pick(one, "events.0.seq")? == "5"
+            assert pick(call(path, "sessions_search", "{\"query\":\"migration\",\"layer\":\"sessions\"}")?, "0.session_id")? == "\"s\""
+        }?
+    }
+}
+
+test "a batch of many statements keeps every event's own usage" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            let events: Vec<str> = []
+            for i in 0..600 {
+                events.push("{\"session_id\":\"${if i % 2 == 0 { "s" } else { "t" }}\",\"event_type\":\"assistant_message\",\"content\":\"word $i\",\"dedupe_key\":\"k$i\",\"ts_ms\":${1000 + i},\"metadata\":{\"usage\":{\"output_tokens\":$i}}}")
+            }
+            // The same event again, once within its statement and once long after it.
+            events.push(events[599].clone())
+            events.push(events[0].clone())
+            assert put(path, "{\"sessions\":[],\"events\":[${std.text.join(events, ",")}]}")? == 600
+            assert sql(path, "SELECT count(*),sum(e.content='word '||u.output_tokens),sum(e.session_id=u.session_id),max(e.seq) FROM events e JOIN event_usage u ON u.event_id=e.id")? == "[[600,600,600,300]]"
+            assert sql(path, "SELECT session_id,event_count FROM sessions ORDER BY 1")? == "[[\"s\",300],[\"t\",300]]"
+            // The short way without filters finds what the long way does.
+            for q in ["word", "wor*", "word 7*"] {
+                let short = call(path, "sessions_search", "{\"query\":\"$q\",\"limit\":40}")?
+                assert bm.json.parse(short)?.len() == (if q == "word 7*" { 11 } else { 40 })
+                assert short == call(path, "sessions_search", "{\"query\":\"$q\",\"limit\":40,\"from_ts\":0}")?
+            }
+            let stolen: Option<i64> = try put(path, batch("${event("new", 5)},${event("new", 6).replace("\"s\"", "\"t\"")}"))
+            assert stolen.is_none()
+        }?
+    }
+}
+
+test "a server's connections stay open but keep nothing from their last use" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        let dir = std.r#test.TempDir.with_prefix("bm-db")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = dir.join("memory.db")?
+        open(path)?
+        provide { bm.sqlite.Pooled(path.clone()) } {
+            assert put(path, batch(event("a", 20)))? == 1
+            assert bm.files.exists("$path-wal")
+            // Storing events turns full syncs on.
+            assert with(path) { d => d.value("PRAGMA synchronous", [])?.as_int() }? == 1
+            with(path) { d => d.script("BEGIN; UPDATE sessions SET title='lost'")? }?
+            assert with(path) { d => d.value("SELECT title FROM sessions", [])?.as_text() }? == "memory migrations"
+            let failed: Option<()> = try with(path) { d => d.script("BEGIN; UPDATE sessions SET title='lost'; nonsense")? }
+            assert failed.is_none()
+            assert put(path, batch(event("b", 30)))? == 1
+            assert with(path) { d => d.value("SELECT group_concat(title) FROM sessions", [])?.as_text() }? == "memory migrations"
+            bm.sqlite.Pool.clear()
+            assert !bm.files.exists("$path-wal")
+            assert sql(path, "SELECT count(*) FROM events")? == "[[2]]"
+            bm.sqlite.Pool.clear()
+        }
+    }
+}
+
+test "a plain question falls back to its subject words" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            assert put(path, batch("${event("a", 50)},${event("b", 60)}"))? == 2
+            assert pick(call(path, "sessions_search", "{\"query\":\"which migrations were running?\"}")?, "1.session_id")? == "\"s\""
+            assert call(path, "sessions_search", "{\"query\":\"which giraffes were running?\"}")? == "[]"
+            assert call(path, "sessions_search", "{\"query\":\"which AND migrations AND running\"}")? == "[]"
+        }?
+    }
+}
+
+test "a caller's query is read-only and bounded" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            assert put(path, batch(event("x", 1)))? == 1
+            for bad in [
+                "delete from events", "pragma user_version", "attach ':memory:' as other", "create temp table x(i)",
+                "select load_extension('no')", "select 1;select 2", "begin", "insert into events_fts(events_fts) values('rebuild')",
+            ] {
+                assert refuses(path, "sessions_query", "{\"sql\":\"$bad\"}")
+            }
+            for good in [
+                "WITH x(n) AS (SELECT 3) SELECT n FROM x", "EXPLAIN SELECT id FROM events", "SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH 'run'",
+            ] {
+                assert !refuses(path, "sessions_query", "{\"sql\":\"$good\"}")
+            }
+            let count = "WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM x WHERE n<1002) SELECT n FROM x"
+            for (limit, last) in [("null", 199u64), ("3000", 999u64)] {
+                let r = call(path, "sessions_query", "{\"sql\":\"$count\",\"limit\":$limit}")?
+                assert pick(r, "rows.$last")? != "missing $last"
+                assert pick(r, "rows.${last + 1}")? == "missing ${last + 1}"
+                assert pick(r, "truncated")? == "true"
+            }
+            let big = call(path, "sessions_query", "{\"sql\":\"SELECT hex(zeroblob(40000))\"}")?
+            assert big.len() <= 65536
+            assert pick(big, "truncated")? == "true"
+            let endless = try { call(path, "sessions_query", "{\"sql\":\"WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM x) SELECT sum(n) FROM x\"}")? } catch { e => e.msg.clone() }
+            assert endless.contains("interrupt")
+        }?
+    }
+}
+
+test "cache pages bound a flood and touch only what they return" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            assert put(path, batch(event("a", 2)))? == 1
+            with(path) { d =>
+                d.script("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3992)
+                    INSERT INTO hot_cache(scope,key,value,refs_json,last_accessed_at,created_at,updated_at,source,access_count)
+                    SELECT 'global','noise.'||i,'Noise','[]',1,1,1,'consolidator',1000 FROM n")?
+                let _ = d.run("UPDATE hot_cache SET value=? WHERE key IN ('noise.3992','noise.3991','noise.3990')", [bm.sqlite.text(std.text.repeat("🧪", 1200))])?
+                let _ = d.run("UPDATE hot_cache SET value=? WHERE key='noise.3989'", [bm.sqlite.text(std.text.repeat("\u{1}", 3000))])?
+            }?
+            let _ = call(path, "cache_set", "{\"scope\":\"global\",\"key\":\"pin\",\"value\":\"Pinned\",\"refs\":[{\"session_id\":\"s\",\"from_seq\":1,\"to_seq\":1}]}")?
+
+            let first = call(path, "cache_get", "{\"project\":\"demo\"}")?
+            assert pick(first, "entries.0.key")? == "\"pin\""
+            assert pick(first, "entries.1.key")? == "\"noise.3992\""
+            assert pick(first, "entries.2")? == "missing 2"
+            assert pick(first, "truncated")? == "true"
+            assert first.len() <= PAGE_BYTES
+            assert sample_l0(path, "demo", 100)?.facts[0].text == "global / pin (1970-01-01): Pinned [s:1-1]\n"
+            assert sql(path, "SELECT count(*) FROM hot_cache WHERE last_accessed_at > 1 AND source='consolidator'")? == "[[1]]"
+
+            assert pick(call(path, "cache_get", "{\"project\":\"demo\",\"cursor\":${pick(first, "next_cursor")?}}")?, "entries.0.key")? == "\"noise.3991\""
+            assert call(path, "cache_get", "{\"key\":\"noise.3989\"}")? == "{\"entries\":[],\"next_cursor\":null,\"skipped_oversized\":1,\"truncated\":true}"
+            assert pick(call(path, "cache_get", "{\"prefix\":\"noise.\",\"limit\":1,\"cursor\":\"0:0:3990\"}")?, "next_cursor")? == "\"0:0:3989\""
+            let resumed = call(path, "cache_get", "{\"prefix\":\"noise.\",\"cursor\":\"0:0:3989\"}")?
+            assert pick(resumed, "entries.0.key")? == "\"noise.3988\""
+            assert pick(resumed, "entries.9.key")? == "\"noise.3979\""
+            assert pick(resumed, "entries.10")? == "missing 10"
+            let most = call(path, "cache_get", "{\"prefix\":\"noise.\",\"cursor\":\"0:0:3989\",\"limit\":100000}")?
+            assert pick(most, "entries.49.key")? == "\"noise.3939\""
+            assert pick(most, "entries.50")? == "missing 50"
+            assert most.len() <= PAGE_BYTES
+            assert pick(call(path, "cache_get", "{\"prefix\":\"noise%\"}")?, "entries")? == "[]"
+            assert refuses(path, "cache_get", "{\"cursor\":\"bogus\"}")
+            assert refuses(path, "cache_get", "{\"cursor\":\"0:3990\"}")
+            assert refuses(path, "cache_get", "{\"kye\":\"pin\"}")
+        }?
+    }
+}
+
+priv fn l0(path: str, project: str, n: u64) -> str needs { Store } fails { bm.Error } {
+    let s = sample_l0(path, project, n)?
+    bm.render_facts(s.facts, s.at, n)
+}
+
+test "cited facts, their history and expiry" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            assert put(path, batch(event("a", 2)))? == 1
+            let fact = "{\"scope\":\"project:demo\",\"key\":\"build\",\"value\":\"cargo\",\"refs\":[{\"session_id\":\"s\",\"from_seq\":1,\"to_seq\":1}]}"
+            assert refuses(path, "cache_set", fact.replace("\"to_seq\":1", "\"to_seq\":2"))
+            let _ = call(path, "cache_set", fact)?
+            assert l0(path, "demo", 200)?.contains("s:1-1")
+            assert l0(path, "other", 200)?.is_empty()
+            assert l0(path, "demo", 2)?.len() <= 2
+            assert pick(call(path, "cache_get", "{\"scope\":\"project:demo\"}")?, "entries.0.access_count")? == "2"
+            let _ = call(path, "cache_set", fact.replace("\"cargo\"", "\"cargo build\""))?
+            assert call(path, "cache_invalidate", "{\"scope\":\"project:demo\",\"key\":\"build\",\"event_id\":1,\"reason\":\"superseded\"}")? == "{\"invalidated\":1}"
+            assert sql(path, "select invalidated_by_event_id from hot_cache order by id")? == "[[null],[1]]"
+            let _ = call(path, "cache_set", fact.replace("\"refs\"", "\"ttl_seconds\":0,\"refs\""))?
+            assert l0(path, "demo", 200)?.is_empty()
+            assert sql(path, "SELECT count(*) FROM active_hot_cache")? == "[[0]]"
+        }?
+    }
+}
+
+test "upgrades a version 1 database and ranks facts by their evidence" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        let dir = std.r#test.TempDir.with_prefix("bm-v1")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = dir.join("v1.db")?
+        with(path) { d =>
+            // Version 1 had neither `evidence_at` nor the view and index over it.
+            let before = std.text.find(SCHEMA, "CREATE VIEW active_hot_cache")?
+            let after = std.text.find(SCHEMA, "CREATE INDEX sessions_recent")?
+            d.script(SCHEMA[0..before].replace("    evidence_at INTEGER NOT NULL DEFAULT 0,\n", ""))?
+            d.script(SCHEMA[after..SCHEMA.len()])?
+            d.script("INSERT INTO sessions(session_id,host,agent,project,started_at,last_event_at,updated_at)
+                 VALUES('s1','h','pi','demo',1000,2000,2000);
+                 INSERT INTO events(session_id,seq,ts_ms,event_type,content)
+                 VALUES('s1',1,1700000000000,'user_message','old'),
+                       ('s1',2,1750000000000,'user_message','new');
+                 INSERT INTO hot_cache(scope,key,value,refs_json,last_accessed_at,created_at,updated_at,invalidated_at,source)
+                 VALUES('project:demo','dead','Old dead','[{\"session_id\":\"s1\",\"from_seq\":1,\"to_seq\":1}]',10,1760000000000,1790000000000,1790000000000,'consolidator'),
+                       ('project:demo','newer','Newer fact','[{\"session_id\":\"s1\",\"from_seq\":2,\"to_seq\":2}]',10,1780000000000,1780000000000,NULL,'consolidator'),
+                       ('project:demo','older','Older fact','[{\"session_id\":\"s1\",\"from_seq\":1,\"to_seq\":1}]',10,1785000000000,1785000000000,NULL,'consolidator');
+                 PRAGMA user_version=1;")?
+        }?
+        open(path)?
+        assert sql(path, "SELECT key, evidence_at, updated_at, invalidated_at FROM hot_cache ORDER BY id")?
+            == "[[\"dead\",1700000000000,1760000000000,1790000000000],[\"newer\",1750000000000,1780000000000,null],[\"older\",1700000000000,1785000000000,null]]"
+        assert sql(path, "SELECT key FROM active_hot_cache ORDER BY evidence_at DESC")? == "[[\"newer\"],[\"older\"]]"
+        let page = call(path, "cache_get", "{\"project\":\"demo\"}")?
+        assert pick(page, "entries.0.key")? == "\"newer\""
+        assert pick(page, "entries.0.evidence_at")? == "1750000000000"
+        assert pick(page, "entries.1.key")? == "\"older\""
+        let lines = std.text.split(l0(path, "demo", 500)?, "\n")
+        assert lines[0].contains("newer (2025-06-15)")
+        assert lines[1].contains("older (2023-11-14)")
+        let _ = call(path, "cache_invalidate", "{\"scope\":\"project:demo\",\"key\":\"older\",\"reason\":\"stale\"}")?
+        assert sql(path, "SELECT updated_at, invalidated_at IS NOT NULL FROM hot_cache WHERE key='older'")? == "[[1785000000000,1]]"
+    }
+}
+
+test "usage is sparse, repeatable and resumes where it stopped" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            let codex = "{\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":9,\"cached_input_tokens\":4,\"output_tokens\":2,\"total_tokens\":11},\"total_token_usage\":{\"total_tokens\":999}}}}"
+            let events: Vec<str> = []
+            for m in [
+                codex.clone(), codex.clone(),
+                "{\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}",
+                "{\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}}",
+                "{\"message\":{\"usage\":{\"input\":3,\"cacheRead\":8,\"cost\":{\"total\":0.125}}}}",
+                "{\"token_usage\":{\"input_tokens\":7,\"output_tokens\":4}}",
+                "{\"tokens\":{\"input\":11,\"cache\":{\"write\":50}},\"cost\":0}",
+                "{\"message\":{\"id\":\"local\",\"model\":\"<synthetic>\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}",
+                "{\"usage\":{\"input\":-5}}",
+                "{\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"total_tokens\":999}}}}",
+            ] { events.push("{\"session_id\":\"usage\",\"event_type\":\"system_note\",\"content\":\"\",\"metadata\":$m}") }
+            assert put(path, "{\"events\":[${std.text.join(events, ",")}]}")? == 10
+            let totals = "SELECT count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(total_tokens),count(cost_usd),sum(cost_usd) FROM event_usage"
+            let expected = "[[5,35,9,12,50,11,2,0.125]]"
+            assert sql(path, totals)? == expected
+            assert sql(path, "SELECT event_id FROM event_usage WHERE source_key='codex:999'")? == "[[1]]"
+            with(path) { d => d.script("DELETE FROM event_usage WHERE event_id>2; UPDATE usage_progress SET through_id=2")? }?
+            bm.usage.backfill(path)?
+            assert sql(path, totals)? == expected
+            bm.usage.backfill(path)?
+            assert sql(path, totals)? == expected
+        }?
+    }
+}
+
+test "resume keeps to its project and points at the events" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            assert put(path, "{\"sessions\":[{\"session_id\":\"a\",\"project\":\"app\",\"host\":\"h\",\"agent\":\"codex\"},{\"session_id\":\"b\",\"project\":\"other\",\"host\":\"h\",\"agent\":\"codex\"}],\"events\":[{\"session_id\":\"a\",\"event_type\":\"user_message\",\"content\":\"fix it\"},{\"session_id\":\"a\",\"event_type\":\"user_message\",\"content\":\"[bb system] ignore\"},{\"session_id\":\"b\",\"event_type\":\"outcome\",\"content\":\"decoy\"}]}")? == 3
+            let r = call(path, "sessions_resume", "{\"project\":\"app\"}")?
+            assert pick(r, "sessions.1")? == "missing 1"
+            assert pick(r, "sessions.0.recent_evidence.1")? == "missing 1"
+            assert pick(r, "sessions.0.recent_evidence.0.seq")? == "1"
+            assert pick(r, "sessions.0.recent_evidence.0.excerpt")? == "\"fix it\""
+            assert sql(path, "EXPLAIN QUERY PLAN SELECT event_type,count(*) FROM events WHERE ts_ms>0 GROUP BY event_type")?.contains("COVERING INDEX events_dimensions")
+        }?
+    }
+}
+
+test "every secret pattern is removed and ordinary text is kept" {
+    let tail = "abcdefghijklmnopqrstuvwxyz0123456789"
+    for (secret, label) in [
+        ("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\nBBBB\n-----END OPENSSH PRIVATE KEY-----", "private-key"),
+        ("sk-ant-api03-$tail", "anthropic-key"), ("sk-proj-$tail", "openai-key"), ("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "github-token"),
+        ("github_pat_$tail", "github-token"), ("AKIAABCDEFGHIJKLMNOP", "aws-access-key"), ("xoxb-1234567890-abc", "slack-token"),
+        ("AIza$tail", "google-api-key"), ("sk_live_$tail", "stripe-key"), ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIx.SflKxwRJSMeK", "jwt"),
+        ("bm_0123456789abcdef0123456789abcdef", "bitter-memory-token"),
+    ] {
+        assert bm.redact.clean("token $secret, and $secret\nsk-learn") == "token [REDACTED:$label], and [REDACTED:$label]\nsk-learn"
+    }
+    assert bm.redact.scrub("plain output, sk-learn, task-1, eyJ").is_none()
+}
+
+test "secrets never reach the database, and older ones can be removed" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            let secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            assert put(path, "{\"sessions\":[{\"session_id\":\"s\",\"host\":\"h\",\"agent\":\"claude\",\"title\":\"pasted $secret\"}],\"events\":[{\"session_id\":\"s\",\"event_type\":\"tool_result\",\"role\":\"tool\",\"content\":\"stdout $secret done\",\"metadata\":{\"token\":\"$secret\",\"nested\":{\"list\":[\"$secret\",\"safe\"]}}}]}")? == 1
+            assert sql(path, "SELECT content,events.metadata_json,title FROM events JOIN sessions USING(session_id)")?
+                == "[[\"stdout [REDACTED:github-token] done\",\"{\\\"nested\\\":{\\\"list\\\":[\\\"[REDACTED:github-token]\\\",\\\"safe\\\"]},\\\"token\\\":\\\"[REDACTED:github-token]\\\"}\",\"pasted [REDACTED:github-token]\"]]"
+            // Rows from before redaction existed.
+            with(path) { d =>
+                d.script("INSERT INTO events(session_id,seq,dedupe_key,ts_ms,event_type,content,metadata_json) VALUES('s',2,'legacy:1',0,'tool_result','legacy $secret','{\"raw\":\"$secret\"}');
+                    INSERT INTO episodes(session_id,from_seq,to_seq,topic,summary,created_at) VALUES('s',99,99,'t','summary $secret',0);
+                    INSERT INTO hot_cache(scope,key,value,refs_json,last_accessed_at,created_at,updated_at) VALUES('global','fact','fact $secret','[]',0,0,0)")?
+            }?
+            let left = "SELECT (SELECT count(*) FROM events WHERE content LIKE '%ghp_%' OR metadata_json LIKE '%ghp_%') + (SELECT count(*) FROM episodes WHERE summary LIKE '%ghp_%') + (SELECT count(*) FROM hot_cache WHERE value LIKE '%ghp_%')"
+            let report = "\"derived_redacted\":2,\"dry_run\":true,\"events_redacted\":1,\"events_scanned\":2,\"matches\":{\"github-token\":2},\"sessions_redacted\":0}"
+            assert bm.json.text(bm.redact.existing(path, false)?) == "{$report"
+            assert sql(path, left)? == "[[3]]"
+            assert bm.json.text(bm.redact.existing(path, true)?) == "{${report.replace("true", "false")}"
+            assert sql(path, left)? == "[[0]]"
+        }?
+    }
+}

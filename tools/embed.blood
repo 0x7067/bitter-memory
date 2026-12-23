@@ -1,0 +1,24 @@
+/// Writes `src/assets.blood` from the files in `ui/`, because Blood cannot embed files itself.
+/// Run it after editing the UI: `blood run tools/embed.blood`. A test fails while the two differ.
+namespace bm.embed
+
+const FILES: [(str, str); 3] = [("PAGE", "ui/index.html"), ("SCRIPT", "ui/app.js"), ("STYLE", "ui/app.css")]
+pub const TARGET: str = "src/assets.blood"
+
+/// The text that `src/assets.blood` must hold.
+pub fn render() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: str = "/// The web UI's files. Written by `blood run tools/embed.blood` from `ui/`; do not edit.\nnamespace bm.assets\n"
+    for f in FILES {
+        out.push("\npub const ${f.0}: str = \"")
+        let text = std.sys.Fs.read_text(f.1)?
+        for c in [("\\", "\\\\"), ("\"", "\\\""), ("$$", "$$$$")] { text = std.text.replace(text, c.0, c.1) }
+        out.push(text)
+        out.push("\"\n")
+    }
+    out
+}
+
+fn main() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text: [u8] = render()?
+    std.sys.Fs.write(TARGET, text.to_vec())?
+}

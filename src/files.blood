@@ -1,0 +1,192 @@
+/// Paths and files as `bm` keeps them: private to the user, and never half written.
+namespace bm.files
+
+pub bundle Disk = { std.sys.Fs, std.sys.Random }
+
+pub fn home() -> str needs { std.sys.Env } fails { bm.Error } {
+    let dir: Option<str> = std.sys.Env.var_non_empty("HOME")
+    if dir is .Some(d) { d.clone() } else { fail bm.refused("home directory unavailable") }
+}
+
+/// `path` with a leading `~` replaced by the home directory.
+pub fn expand(path: str) -> str needs { std.sys.Env } fails { bm.Error } {
+    if path == "~" { return home()? }
+    if path.starts_with("~/") { return join(home()?, path[2..path.len()].clone()) }
+    path.clone()
+}
+
+pub fn join(dir: str, name: str) -> str { std.path.join(dir, name) }
+
+/// The last component, or `""` for a root, an empty path or one that ends in `..`.
+pub fn name(path: str) -> str {
+    let end = path.len()
+    while end > 0 {
+        if path.byte(end - 1) == '/' { end -= 1; continue }
+        if end >= 2 && path[end - 2..end] == "/." { end -= 1; continue }
+        break
+    }
+    let from = end
+    while from > 0 && path.byte(from - 1) != '/' { from -= 1 }
+    let last = path[from..end].clone()
+    if last == ".." || (last == "." && from == 0) { "" } else { last }
+}
+
+pub fn parent(path: str) -> str { std.path.parent(path) ?? "" }
+
+/// The directory that holds `path`, which for a bare name is the current one.
+pub fn folder(path: str) -> str {
+    let dir = parent(path)
+    if dir.is_empty() { "." } else { dir }
+}
+
+/// `name(path)` up to its last dot, keeping a leading dot.
+pub fn stem(path: str) -> str {
+    let base = name(path)
+    let at = base.len()
+    while at > 1 {
+        at -= 1
+        if base.byte(at) == '.' { return base[0..at].clone() }
+    }
+    base
+}
+
+/// What follows the last dot of `name(path)`, or `""`.
+pub fn extension(path: str) -> str {
+    let base = name(path)
+    let kept = stem(path).len()
+    if kept < base.len() { base[kept + 1..base.len()].clone() } else { "" }
+}
+
+pub fn sha256(text: str) -> str { sha256_bytes(text) }
+
+pub fn sha256_bytes(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    let sum = h.finish()
+    std.enc.hex_str(sum)
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The file's bytes, or `.None` when there is no such file.
+pub fn read(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { bm.Error } {
+    let into = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut into)? } catch {
+        e => if e.kind is .NotFound { return .None } else { fail bm.Error.io(e) },
+    }
+    .Some(move into)
+}
+
+/// Replaces `path` with `bytes`, readable only by the user, and returns once both the file and its
+/// name are on disk.
+pub fn replace(path: str, bytes: [u8]) needs { Disk } fails { bm.Error } { publish(path, bytes, .Replace)? }
+
+/// Like `replace`, but fails if `path` exists.
+pub fn create(path: str, bytes: [u8]) needs { Disk } fails { bm.Error } { publish(path, bytes, .Create)? }
+
+/// Like `replace`, but does not wait for the disk. After a power failure `path` may hold what it
+/// held before, though never a part of either.
+pub fn swap(path: str, bytes: [u8]) needs { Disk } fails { bm.Error } { publish(path, bytes, .Swap)? }
+
+/// Writes a new file that only the user can read and that need not outlive a crash.
+pub fn scratch(path: str, bytes: [u8]) needs { std.sys.Fs } fails { bm.Error } {
+    try {
+        std.sys.Fs.make_dir_all(folder(path))?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch { e => fail bm.Error.io(e) }
+}
+
+/// A random UUID.
+pub fn unique() -> str needs { std.sys.Random } fails { bm.Error } {
+    try { std.Uuid.v4()?.text() } catch { e => fail bm.Error.io(std.sys.io_of(e.code, "random bytes")) }
+}
+
+priv enum Publish { Replace, Create, Swap }
+
+priv fn publish(path: str, bytes: [u8], how: Publish) needs { Disk } fails { bm.Error } {
+    let temp = join(folder(path), ".tmp-${unique()?}")
+    try { publish_from(temp, path, bytes, how)? } catch { e => fail bm.Error.io(e) }
+}
+
+priv fn publish_from(temp: str, path: str, bytes: [u8], how: Publish) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = folder(path)
+    std.sys.Fs.make_dir_all(dir)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        // On macOS a barrier keeps the file ahead of its name, and the full flush of the directory
+        // covers everything already synced on that drive. On Linux, sync the file before publishing
+        // its name so power loss never leaves an empty or partial spool file.
+        if !(how is .Swap) {
+            std.sys.Fs.sync(fd, if std.os.linux() { .Stable } else { .Ordered })?
+        } else if !std.os.linux() {
+            std.sys.Fs.sync(fd, .Ordered)?
+        }
+        if how is .Create {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(path))?
+            std.sys.Fs.remove(temp)?
+        } else { std.sys.Fs.rename(temp, path)? }
+        .None
+    } catch { e => .Some(e) }
+    std.sys.Fs.close_quiet(move fd)
+    if failed is .Some(e) {
+        let _ = try std.sys.Fs.remove(temp)
+        fail e.with_path(path)
+    }
+    if !(how is .Swap) { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+}
+
+/// An exclusive advisory lock, held until `unlock`.
+pub linear struct Lock { priv fd: std.os.Fd }
+
+/// Locks the file at `path`, creating it if needed. Without `wait`, answers `.None` when another
+/// process holds it.
+pub fn lock(path: str, wait: bool) -> Option<Lock> needs { std.sys.Fs } fails { bm.Error } {
+    try {
+        std.sys.Fs.make_dir_all(folder(path))?
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, if wait { .Exclusive } else { .ExclusiveNonBlocking })?
+        .Some(Lock { fd: move fd })
+    } catch {
+        e => if e.kind is .WouldBlock { .None } else { fail bm.Error.io(e) },
+    }
+}
+
+pub fn Lock.unlock(move l: Lock) needs { std.sys.Fs } {
+    let Lock { fd } = move l
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// `path` with everything after the last dot of its name replaced by `ext`.
+pub fn with_extension(path: str, ext: str) -> str { join(parent(path), "${stem(path)}.$ext") }
+
+/// Every regular file under `root`, or `root` itself, in name order and at most `depth` levels
+/// down. Does not enter directories named in `skip` or follow links. What cannot be read is added
+/// to `failures`.
+pub fn walk(root: str, depth: u64, skip: [str], mut failures: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let kind: Option<std.sys.Stat> = try std.sys.Fs.stat(root)
+    if kind is .Some(s) && s.kind is .File { return [root.clone()] }
+    descend(root, depth, skip, mut failures, mut out)
+    out
+}
+
+priv fn descend(dir: str, depth: u64, skip: [str], mut failures: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth == 0 { return }
+    let all = try { std.sys.Fs.list(dir)? } catch { e => { failures.push("$e"); return } }
+    all.sort_by { (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering => a.name.cmp(b.name) }
+    for e in all {
+        let skipped = false
+        for s in skip { if s == e.name { skipped = true } }
+        if skipped { continue }
+        let path = join(dir, e.name)
+        match e.kind {
+            .File => { out.push(move path) }
+            .Dir => { descend(path, depth - 1, skip, mut failures, mut out) }
+            _ => {}
+        }
+    }
+}

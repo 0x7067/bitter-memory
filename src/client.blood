@@ -1,0 +1,370 @@
+/// What agents call: the memory server when one is configured, else the local database, with a
+/// spool on disk in front so that a capture never waits for either.
+namespace bm
+
+pub struct Client { pub config: Config }
+
+pub bundle Host = { web.Ways, std.sys.Stdio, std.sys.Env, sqlite.Lib, files.Disk }
+
+const REQUEST_MS: u64 = 120_000
+
+priv fn Client.is_local(c: Client) -> bool { c.config.server_url.is_empty() }
+
+priv fn Client.request(c: Client, path: str, body: Option<str>, timeout_ms: u64) -> std.json.Value needs { web.Ways } fails { Error } {
+    let base = c.config.server_url.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let small = path == "/v1/tools/cache_get"
+    let got = web.send(web.Call {
+        url: "$base$path", json: body.clone(), bearer: c.config.token.clone(), timeout_ms, proxy: c.config.proxy.clone(), scratch: c.config.cache_dir.clone(),
+    })?
+    if got.status < 200 || got.status > 299 {
+        let code = got.status
+        let status = "$code ${http.reason(code)}"
+        // Callers tell a refusal from an outage by this status.
+        if code == 401 || code == 403 || code == 413 || (path == "/v1/events/batch" && (code == 400 || code == 422)) {
+            fail Error { fault: .Status { code }, msg: "server returned $status for $base$path" }
+        }
+        fail refused("server returned $status: ${take_chars(got.body, 400)}")
+    }
+    ensure(!small || got.body.len() <= db.PAGE_BYTES, "cache_get response exceeds the byte limit; update the bm server")?
+    json.parse(got.body)?
+}
+
+pub fn Client.batch(c: Client, b: Batch) -> std.json.Value needs { Host } fails { Error } { c.batch_within(b, REQUEST_MS)? }
+
+priv fn Client.batch_within(c: Client, b: Batch, timeout_ms: u64) -> std.json.Value needs { Host } fails { Error } {
+    if c.is_local() { db.open(c.config.db_path)?; return db.ingest(c.config.db_path, b)? }
+    c.request("/v1/events/batch", .Some(b.encode()), timeout_ms)?
+}
+
+pub fn Client.tool(c: Client, name: str, args: std.json.Value) -> std.json.Value needs { Host } fails { Error } {
+    if c.is_local() { db.open(c.config.db_path)?; return db.tool(c.config.db_path, name, args)? }
+    c.request("/v1/tools/${if name == "memory_describe" { "describe" } else { name }}", .Some(json.text(args)), REQUEST_MS)?
+}
+
+pub fn Client.stats(c: Client) -> std.json.Value needs { Host } fails { Error } {
+    if c.is_local() { db.open(c.config.db_path)?; return db.with(c.config.db_path) { d => db.stats(d)? }? }
+    c.request("/v1/stats", .None, REQUEST_MS)?
+}
+
+pub fn Client.consolidate(c: Client, session: Option<str>, limit: u64) -> std.json.Value needs { Host } fails { Error } {
+    if c.is_local() { db.open(c.config.db_path)?; return summarizer.run(c.config, session, limit)? }
+    c.request("/v1/consolidate", .Some(json.text(json.obj([("session", json.opt_str(session)), ("limit", json.uint(limit))]))), REQUEST_MS)?
+}
+
+// ---- startup facts
+
+/// The startup facts for `project`, fresh from the source. Also refreshes the snapshot on disk.
+pub fn Client.l0(c: Client, project: str) -> str needs { Host } fails { Error } {
+    try { c.fetch_l0(project)? } catch {
+        e => {
+            // An explicit refusal is not an outage, so stop showing what was cached.
+            if e.denied() { let _ = try std.sys.Fs.remove(c.snapshot_path(project)) }
+            fail e
+        },
+    }
+}
+
+priv fn Error.denied(e: Error) -> bool { e.fault is .Status { code } && (code == 401 || code == 403) }
+
+priv fn Client.fetch_l0(c: Client, project: str) -> str needs { Host } fails { Error } {
+    let n = c.config.l0_max_chars
+    let observed: i64 = 0
+    let facts: Vec<Fact> = []
+    if c.is_local() {
+        db.open(c.config.db_path)?
+        facts = db.sample_l0(c.config.db_path, project, n)?.facts
+        observed = now_ms()
+    } else {
+        let started = std.sys.Clock.now()
+        let path = "/v1/l0/context?project=${web.quote(project)}&max_chars=$n&with_expiry=true"
+        let reply = c.request(path, .None, c.config.timeout_ms())?
+        observed = now_ms()
+        let round_trip = (std.sys.Clock.now() - started + 999_999) / 1_000_000
+        if json.at(reply, "entries") is .Some(list) {
+            facts = rebase(decode_facts(list)?, json.int_at(reply, "sampled_at_ms"), observed, round_trip.to_i64())
+        } else {
+            // An older server renders the text itself. Without deadlines it is not safe to keep.
+            if json.at(reply, "context") is .Some(t) && t.as_str() is .Some(text) { return take_chars(text, n) }
+            fail refused("invalid L0 response")
+        }
+    }
+    let written = std.num.max(now_ms(), observed)
+    let _ = try { c.write_snapshot(project, facts, written)? } catch { e => warn("failed to persist L0 snapshot: ${e.msg}") }
+    render_facts(facts, written, n)
+}
+
+/// Moves deadlines from the server's clock to this one. The whole round trip counts as elapsed, so
+/// time in flight never makes a fact last longer. A deadline that cannot be moved drops its fact.
+pub fn rebase(facts: Vec<Fact>, sampled_at: Option<i64>, observed: i64, round_trip_ms: i64) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    for f in facts {
+        let .Some(expiry) = f.expires_at else { out.push(f.clone()); continue }
+        let .Some(sampled) = sampled_at else { continue }
+        let moved = try {
+            let left = std.i64.checked_sub(expiry, sampled)?
+            if left <= 0 { continue }
+            std.i64.checked_add(std.i64.checked_sub(observed, round_trip_ms)?, left)?
+        } catch { _ => continue }
+        out.push(Fact { text: f.text.clone(), expires_at: .Some(moved) })
+    }
+    out
+}
+
+pub fn encode_facts(facts: Vec<Fact>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for f in facts { out.push(json.obj([("text", json.s(f.text)), ("expires_at", json.opt_int(f.expires_at))])) }
+    json.list(move out)
+}
+
+priv fn decode_facts(list: std.json.Value) -> Vec<Fact> fails { Error } {
+    ensure(list.is_array(), "invalid L0 entries")?
+    let out: Vec<Fact> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(f) {
+            out.push(Fact { text: json.need_str(f, "text")?, expires_at: json.want_int(f, "expires_at")? })
+        }
+    }
+    out
+}
+
+/// The name says which server, database, token and project the facts came from. `v3` because
+/// older snapshots had no deadlines, or had them on the server's clock.
+pub fn Client.snapshot_path(c: Client, project: str) -> str {
+    let key = files.sha256("${c.config.server_url}\u{0}${c.config.db_path}\u{0}${c.config.token}\u{0}$project")
+    files.join(c.config.cache_dir, "l0-${key[0..32]}.v3.json")
+}
+
+pub fn Client.write_snapshot(c: Client, project: str, facts: Vec<Fact>, written: i64) needs { files.Disk } fails { Error } {
+    files.swap(c.snapshot_path(project), json.text(json.obj([("written_at_ms", json.int(written)), ("entries", encode_facts(facts))])))?
+}
+
+pub struct Snapshot { pub text: str, pub fresh: bool }
+
+/// The startup facts on disk, unless they are too old to show.
+pub fn Client.read_snapshot(c: Client, project: str) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Clock } {
+    c.read_snapshot_at(project, now_ms())
+}
+
+pub fn Client.read_snapshot_at(c: Client, project: str, now: i64) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Clock } {
+    let path = c.snapshot_path(project)
+    try {
+        let modified = std.sys.Fs.stat(path)?.modified.ns
+        let age = now_ms() - modified / 1_000_000
+        if std.sys.Clock.wall().ns < modified || age > c.config.max_stale_ms() { return .None }
+        let saved = json.parse(std.sys.Fs.read_text(path)?)?
+        let .Some(written) = json.int_at(saved, "written_at_ms") else { return .None }
+        let .Some(list) = json.at(saved, "entries") else { return .None }
+        let facts = decode_facts(list)?
+        // Copying a file can reset its time without refreshing the facts in it.
+        age = std.num.max(age, std.i64.saturating_sub(now, written))
+        if age > c.config.max_stale_ms() { return .None }
+        // With the clock behind the snapshot no deadline can be trusted, so keep only lasting facts.
+        let at = if now < written { 9_223_372_036_854_775_807 } else { now }
+        let expired = false
+        for f in facts { if f.expires_at is .Some(t) && t <= at { expired = true } }
+        .Some(Snapshot { text: render_facts(facts, at, c.config.l0_max_chars), fresh: age <= c.config.ttl_ms() && !expired })
+    } catch { _ => .None }
+}
+
+/// The startup facts, or the last ones seen when the source cannot answer in time.
+pub fn Client.cached_l0(c: Client, project: str) -> str needs { Host } {
+    try { return c.l0(project)? } catch { e => if e.denied() { return "" } }
+    if c.read_snapshot(project) is .Some(last) { last.text.clone() } else { "" }
+}
+
+// ---- the spool
+
+/// Queues `b` as one new file. Returns once it is on disk. `metadata`, if given, is the JSON that
+/// every event has as its metadata.
+pub fn Client.spool(c: Client, move b: Batch, metadata: Option<str> = .None) needs { files.Disk, std.sys.Clock } fails { Error } {
+    if b.is_empty() { return }
+    let size: u64 = 0
+    for s in b.sessions { size += s.size() }
+    for e in b.events { size += e.size() + (if metadata is .Some(m) { m.len() } else { 0 }) }
+    let out = std.bytes.Bytes.with_capacity(size)
+    for s in b.sessions {
+        out.push_str("{\"session\":")
+        s.encode(mut out)
+        out.push_str("}\n")
+    }
+    for e in mut b.events {
+        if e.dedupe_key is .None { e.dedupe_key = .Some(files.unique()?) }
+        if e.ts_ms is .None { e.ts_ms = .Some(now_ms()) }
+        out.push_str("{\"event\":")
+        if metadata is .Some(m) { e.encode_with(mut out, m) } else { e.encode(mut out) }
+        out.push_str("}\n")
+    }
+    let stamp = "${std.sys.Clock.wall().ns}"
+    let zeros = std.text.repeat("0", 32 - stamp.len())
+    files.replace(files.join(c.config.spool_dir, "$zeros$stamp-${files.unique()?}.jsonl"), out)?
+}
+
+priv fn is_queued(name: str) -> bool { files.extension(name) == "jsonl" || files.extension(name) == "sending" }
+
+/// The names of queued files, oldest first.
+pub fn Client.queued(c: Client) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    let all = try { std.sys.Fs.list(c.config.spool_dir)? } catch { e => fail Error.io(e) }
+    for f in all { if is_queued(f.name) { out.push(f.name.clone()) } }
+    out.sort_by { (a: str, b: str) -> Ordering => a.cmp(b) }
+    out
+}
+
+priv fn read_queued(path: str) -> Batch needs { std.sys.Fs } fails { Error } {
+    let out = Batch {}
+    let .Some(bytes) = files.read(path)? else { fail refused("$path is gone") }
+    let text = try { bytes.to_str()? } catch { _ => fail refused("spool file is not UTF-8") }
+    for line in std.text.lines(text) {
+        let v = json.parse(line)?
+        if json.take(mut v, "event") is .Some(found) {
+            let e = move found
+            out.events.push(Event.decode(mut e)?)
+        } else if json.at(v, "session") is .Some(s) { out.sessions.push(Session.decode(s)?) }
+        else { fail refused("unknown spool line") }
+    }
+    ensure(!out.is_empty(), "empty spool file")?
+    out
+}
+
+/// A run of queued files, sent as one transaction.
+priv struct Shipment { paths: Vec<str> = [], batch: Batch = Batch {}, bytes: u64 = 0, with_events: std.SecureMap<str, bool>, with_metadata: std.SecureMap<str, bool> }
+
+priv fn Shipment.new() -> Shipment needs { std.sys.Random } fails { Error } {
+    try { Shipment { with_events: std.SecureMap.new()?, with_metadata: std.SecureMap.new()? } } catch { e => fail Error.io(e) }
+}
+
+const MAX_BATCH_EVENTS: u64 = 500
+const MAX_BATCH_BYTES: u64 = 4_194_304
+
+/// Sends everything queued. In the background, leaves the work to whoever already does it. Stops
+/// waiting at `until_ns` if given. Answers how many files went out.
+pub fn Client.flush(c: Client, background: bool, until_ns: Option<u64> = .None) -> u64 needs { Host } fails { Error } {
+    let failed: std.OrderedMap<str, Error> = std.OrderedMap.new()
+    let sent: u64 = 0
+    loop {
+        let held = loop {
+            if files.lock(files.join(c.config.spool_dir, "flush.lock"), false)? is .Some(l) { break move l }
+            if background { return sent }
+            left_ms(until_ns)?
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        let done = try { c.ship_all(mut failed, until_ns)? } catch {
+            e => { held.unlock(); fail e },
+        }
+        held.unlock()
+        sent += done
+        // A hook may have queued a file after the listing and found the lock taken, so look again.
+        let pending = false
+        for name in c.queued()? { if failed.get_view(name).is_none() { pending = true } }
+        if !pending { break }
+    }
+    if !failed.is_empty() {
+        let first = failed.keys()
+        first.sort_by { (a: str, b: str) -> Ordering => a.cmp(b) }
+        let why = if failed.get_view(first[0]) is .Some(e) { e.msg.clone() } else { "" }
+        fail refused("flushed $sent files, retained ${failed.len()} failed files, first failure at ${files.join(c.config.spool_dir, first[0])}: $why")
+    }
+    sent
+}
+
+priv fn left_ms(until_ns: Option<u64>) -> u64 needs { std.sys.Clock } fails { Error } {
+    let .Some(end) = until_ns else { return REQUEST_MS }
+    let now = std.sys.Clock.now()
+    if now >= end { fail Error { fault: .Offline, msg: "timed out" } }
+    (end - now) / 1_000_000 + 1
+}
+
+priv fn Client.ship_all(c: Client, mut failed: std.OrderedMap<str, Error>, until_ns: Option<u64>) -> u64 needs { Host } fails { Error } {
+    let sent: u64 = 0
+    let next = Shipment.new()?
+    for name in c.queued()? {
+        if failed.get_view(name).is_some() { continue }
+        let path = files.join(c.config.spool_dir, name)
+        let one: Batch = try { read_queued(path)? } catch {
+            e => { let _ = failed.insert(name.clone(), e); continue },
+        }
+        let len = try { std.sys.Fs.stat(path)?.len } catch { e => fail Error.io(e) }
+        // Replays and event times decide metadata per session within one transaction, so an upsert
+        // never shares one with another file's events for the same session.
+        let overlap = false
+        for s in one.sessions { if next.with_events.contains(s.id) { overlap = true } }
+        for e in one.events { if next.with_metadata.contains(e.session_id) { overlap = true } }
+        if !next.paths.is_empty() && (overlap || next.batch.events.len() + one.events.len() > MAX_BATCH_EVENTS || next.bytes + len > MAX_BATCH_BYTES) {
+            sent += c.ship(next.paths, next.batch, mut failed, until_ns)?
+            next = Shipment.new()?
+        }
+        for s in one.sessions { let _ = next.with_metadata.insert(s.id.clone(), true) }
+        for e in one.events { let _ = next.with_events.insert(e.session_id.clone(), true) }
+        next.paths.push(name.clone())
+        next.bytes += len
+        let Batch { sessions, events } = move one
+        next.batch.sessions.append_move(move sessions)
+        next.batch.events.append_move(move events)
+    }
+    if !next.paths.is_empty() { sent += c.ship(next.paths, next.batch, mut failed, until_ns)? }
+    sent
+}
+
+/// Sends files as one batch and removes them. When the batch itself is refused, sends each alone,
+/// so one bad file holds back only itself.
+priv fn Client.ship(c: Client, names: Vec<str>, batch: Batch, mut failed: std.OrderedMap<str, Error>, until_ns: Option<u64>) -> u64 needs { Host } fails { Error } {
+    let refusal: Option<Error> = try {
+        let reply = c.batch_within(batch, left_ms(until_ns)?)?
+        let n: Option<u64> = if json.at(reply, "inserted") is .Some(x) { x.as_u64() } else { .None }
+        if !(n is .Some(k) && k <= batch.events.len()) {
+            fail Error { fault: .Offline, msg: "invalid batch acknowledgement, retaining spool" }
+        }
+        .None
+    } catch { e => .Some(e) }
+    let .Some(e) = refusal else {
+        for name in names {
+            try { std.sys.Fs.remove(files.join(c.config.spool_dir, name))? } catch { e => fail Error.io(e) }
+        }
+        return names.len()
+    }
+    let ours = match e.fault {
+        .Status { code } => code == 400 || code == 413 || code == 422,
+        .Refused => c.is_local(),
+        _ => false,
+    }
+    if !ours { fail e }
+    if names.len() == 1 {
+        let _ = failed.insert(names[0].clone(), e)
+        return 0
+    }
+    let sent: u64 = 0
+    for name in names {
+        sent += c.ship([name.clone()], read_queued(files.join(c.config.spool_dir, name))?, mut failed, until_ns)?
+    }
+    sent
+}
+
+/// Starts a background flush that outlives this process, first refreshing `project`'s facts if given.
+pub fn Client.kick(c: Client, refresh: Option<str>) needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    if refresh is .None {
+        // Whoever holds the lock looks for new files after letting go of it, or starts a flush.
+        let .Some(free) = files.lock(files.join(c.config.spool_dir, "flush.lock"), false)? else { return }
+        free.unlock()
+    }
+    try {
+        let args: Vec<str> = ["flush", "--background"]
+        if refresh is .Some(project) {
+            args.push("--refresh-l0")
+            args.push(project.clone())
+        }
+        let cmd = std.sys.Command { program: std.sys.Process.self_path()?, args, cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 0 }
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        match child.detach() {
+            .Ok(_) => {},
+            .Err(stuck) => {
+                let std.sys.IoDetachError { child: left, error } = move stuck
+                left.abort()
+                fail error
+            },
+        }
+    } catch { e => fail Error.io(e).context("launching spool flush") }
+}
+
+/// One line on standard error.
+pub fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("WARN $text") }

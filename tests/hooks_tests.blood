@@ -1,0 +1,11 @@
+namespace bm.hooks
+
+test "an event ID gives one key under every spelling, and a blank one gives none" {
+    let keys: Vec<Option<str>> = []
+    for text in ["{\"event_id\":\" \"}", "{\"event_id\":\"42\"}", "{\"eventId\":42}", "{\"event-id\":\"42\"}"] {
+        keys.push(event_key(bm.json.parse(text)?, "claude", "s", "user-prompt"))
+    }
+    let expected: Option<str> = .Some(bm.files.sha256("claude:s:user-prompt:42"))
+    assert keys[0] is .None
+    for i in 1u64..4 { assert keys[i] == expected }
+}

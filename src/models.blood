@@ -1,0 +1,219 @@
+/// The records agents send and `bm` stores, and their JSON forms.
+namespace bm
+
+pub const EVENT_TYPES: [str; 8] = [
+    "user_message", "assistant_message", "tool_call", "tool_result",
+    "system_note", "compaction", "outcome", "error",
+]
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+pub struct Session {
+    pub id: str = ""
+    pub host: str = ""
+    pub agent: str = ""
+    pub project: str = ""
+    pub cwd: str = ""
+    pub branch: str = ""
+    pub title: str = ""
+    pub started_at: Option<i64> = .None
+    pub tags: Option<Vec<str>> = .None
+    pub metadata: Option<std.json.Value> = .None
+}
+
+pub struct Event {
+    pub session_id: str
+    pub kind: str
+    pub content: str
+    pub role: str = ""
+    pub tool_name: str = ""
+    pub ts_ms: Option<i64> = .None
+    pub seq: Option<i64> = .None
+    pub dedupe_key: Option<str> = .None
+    pub metadata: std.json.Value = .Null
+}
+
+pub struct Batch {
+    pub sessions: Vec<Session> = []
+    pub events: Vec<Event> = []
+}
+
+pub fn Batch.is_empty(b: Batch) -> bool { b.sessions.is_empty() && b.events.is_empty() }
+
+/// The spool's form, with fields in the order every version has written them.
+pub fn Session.encode(s: Session, mut out: std.bytes.Bytes) {
+    out.push_str("{\"session_id\":")
+    json.push_str(mut out, s.id)
+    out.push_str(",\"host\":")
+    json.push_str(mut out, s.host)
+    out.push_str(",\"agent\":")
+    json.push_str(mut out, s.agent)
+    out.push_str(",\"project\":")
+    json.push_str(mut out, s.project)
+    out.push_str(",\"cwd\":")
+    json.push_str(mut out, s.cwd)
+    out.push_str(",\"branch\":")
+    json.push_str(mut out, s.branch)
+    out.push_str(",\"title\":")
+    json.push_str(mut out, s.title)
+    out.push_str(",\"started_at\":")
+    push_opt(mut out, s.started_at)
+    out.push_str(",\"tags\":")
+    if s.tags is .Some(tags) { out.push_str(json.text(json.strs(tags))) } else { out.push_str("null") }
+    out.push_str(",\"metadata\":")
+    if s.metadata is .Some(m) { out.push_str(json.text(m)) } else { out.push_str("null") }
+    out.push_str("}")
+}
+
+/// About how many bytes `encode` adds, for making room.
+pub fn Session.size(s: Session) -> u64 { 512 + s.title.len() + s.cwd.len() }
+
+pub fn Event.size(e: Event) -> u64 { 512 + e.content.len() / 8 * 9 }
+
+pub fn Event.encode(e: Event, mut out: std.bytes.Bytes) { e.encode_with(mut out, json.text(e.metadata)) }
+
+/// Like `encode`, with `metadata` as the JSON of the event's metadata.
+pub fn Event.encode_with(e: Event, mut out: std.bytes.Bytes, metadata: str) {
+    out.push_str("{\"session_id\":")
+    json.push_str(mut out, e.session_id)
+    out.push_str(",\"event_type\":")
+    json.push_str(mut out, e.kind)
+    out.push_str(",\"content\":")
+    json.push_str(mut out, e.content)
+    out.push_str(",\"role\":")
+    json.push_str(mut out, e.role)
+    out.push_str(",\"tool_name\":")
+    json.push_str(mut out, e.tool_name)
+    out.push_str(",\"ts_ms\":")
+    push_opt(mut out, e.ts_ms)
+    out.push_str(",\"seq\":")
+    push_opt(mut out, e.seq)
+    out.push_str(",\"dedupe_key\":")
+    if e.dedupe_key is .Some(k) { json.push_str(mut out, k) } else { out.push_str("null") }
+    out.push_str(",\"metadata\":")
+    out.push_str(metadata)
+    out.push_str("}")
+}
+
+priv fn push_opt(mut out: std.bytes.Bytes, n: Option<i64>) {
+    if n is .Some(v) { out.push_str("$v") } else { out.push_str("null") }
+}
+
+/// The body of `POST /v1/events/batch`.
+pub fn Batch.encode(b: Batch) -> str {
+    let size: u64 = 64
+    for s in b.sessions { size += s.size() }
+    for e in b.events { size += e.size() }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("{\"sessions\":[")
+    for i in 0..b.sessions.len() {
+        if i > 0 { out.push_str(",") }
+        b.sessions[i].encode(mut out)
+    }
+    out.push_str("],\"events\":[")
+    for i in 0..b.events.len() {
+        if i > 0 { out.push_str(",") }
+        b.events[i].encode(mut out)
+    }
+    out.push_str("]}")
+    (move out).into_str_lossy()
+}
+
+pub fn Session.decode(v: std.json.Value) -> Session fails { Error } {
+    ensure(v.is_object(), "a session must be an object")?
+    let tags: Option<Vec<str>> = .None
+    if json.at(v, "tags") is .Some(t) && !t.is_null() {
+        let all: Vec<str> = []
+        ensure(t.is_array(), "tags must be a list of strings")?
+        for i in 0..t.len() {
+            if t.at_view(i) is .Some(x) && x.as_str() is .Some(tag) { all.push(move tag) }
+            else { fail refused("tags must be a list of strings") }
+        }
+        tags = .Some(move all)
+    }
+    Session {
+        id: json.want_str(v, "session_id", "")?,
+        host: json.want_str(v, "host", "")?,
+        agent: json.want_str(v, "agent", "")?,
+        project: json.want_str(v, "project", "")?,
+        cwd: json.want_str(v, "cwd", "")?,
+        branch: json.want_str(v, "branch", "")?,
+        title: json.want_str(v, "title", "")?,
+        started_at: json.want_int(v, "started_at")?,
+        tags,
+        metadata: if json.at(v, "metadata") is .Some(m) && !m.is_null() { .Some(m.to_owned()) } else { .None },
+    }
+}
+
+/// Takes the text and the metadata out of `v`, since they can be large.
+pub fn Event.decode(mut v: std.json.Value) -> Event fails { Error } {
+    ensure(v.is_object(), "an event must be an object")?
+    Event {
+        session_id: json.need_str(v, "session_id")?,
+        kind: json.need_str(v, "event_type")?,
+        content: json.take_str(mut v, "content")?,
+        role: json.want_str(v, "role", "")?,
+        tool_name: json.want_str(v, "tool_name", "")?,
+        ts_ms: json.want_int(v, "ts_ms")?,
+        seq: json.want_int(v, "seq")?,
+        dedupe_key: json.want_opt_str(v, "dedupe_key")?,
+        metadata: json.take(mut v, "metadata") ?? .Null,
+    }
+}
+
+pub fn Batch.decode(move v: std.json.Value) -> Batch fails { Error } {
+    let out = Batch {}
+    if json.at(v, "sessions") is .Some(all) {
+        ensure(all.is_array(), "sessions must be a list")?
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(s) { out.sessions.push(Session.decode(s)?) }
+        }
+    }
+    let events = json.take(mut v, "events") ?? .Null
+    ensure(events.is_array(), "missing field `events`")?
+    let list = json.into_list(move events)
+    for e in mut list { out.events.push(Event.decode(mut e)?) }
+    out
+}
+
+/// One startup fact, already rendered, and when it stops being true.
+pub struct Fact { pub text: str, pub expires_at: Option<i64> }
+
+/// The facts that have not expired at `now`, joined and cut to `max_chars` characters.
+pub fn render_facts(facts: Vec<Fact>, now: i64, max_chars: u64) -> str {
+    let out: str = ""
+    for f in facts {
+        if f.expires_at is .Some(t) && t <= now { continue }
+        out.push(f.text)
+    }
+    take_chars(out, max_chars)
+}
+
+/// The first `n` Unicode scalars of `text`.
+pub fn take_chars(text: str, n: u64) -> str {
+    if text.len() <= n { return text.clone() }
+    text[0..char_offset(text, 0, n)].clone()
+}
+
+/// The byte offset `n` scalars after byte `from`, or the end of `text`.
+pub fn char_offset(text: str, from: u64, n: u64) -> u64 {
+    let bytes: [u8] = text
+    if from >= bytes.len || bytes.len - from <= n { return bytes.len }
+    let at = from
+    let left = n
+    while at < bytes.len {
+        if (bytes[at] & 0xc0) != 0x80 {
+            if left == 0 { return at }
+            left -= 1
+        }
+        at += 1
+    }
+    at
+}
+
+pub fn count_chars(text: str) -> u64 {
+    let bytes: [u8] = text
+    let n: u64 = 0
+    for b in bytes { if (b & 0xc0) != 0x80 { n += 1 } }
+    n
+}

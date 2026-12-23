@@ -1,0 +1,70 @@
+/// The memory tools as agents see them.
+namespace bm.tools
+
+/// Every tool's name, description and JSON Schema.
+pub fn all() -> Vec<std.json.Value> {
+    let time = maybe("integer", "int64")
+    let count = maybe("integer", "uint")
+    let words = maybe("string", "")
+    let word = bm.json.obj([("type", bm.json.s("string"))])
+    let number = bm.json.obj([("type", bm.json.s("integer")), ("format", bm.json.s("int64"))])
+    [
+        tool("memory_describe", "Describe", "Inspect the schema, fleet coverage, event types and sample records before planning a retrieval.", [], [], []),
+        tool("sessions_resume", "Resume", "Resume a project. Get the latest episode and cited user, assistant, error and outcome excerpts from the last 80 events of each recent session. Exclude the current session. Verify with sessions_read.",
+            [("project", word.clone()), ("exclude_session", words.clone()), ("limit", count.clone())], ["project"], []),
+        tool("sessions_list", "List", "Browse L1 session metadata by agent, host, project or epoch-millisecond window. Follow a session ID into sessions_read.",
+            [("agent", words.clone()), ("host", words.clone()), ("project", words.clone()), ("from_ts", time.clone()), ("to_ts", time.clone()), ("limit", count.clone()), ("offset", count.clone())], [], []),
+        tool("sessions_search", "Search", "Find BM25-ranked evidence. Choose events for verbatim L2 hits, or episodes/sessions for L1 pointers. Read neighboring sequence numbers before citing.",
+            [("query", word.clone()), ("layer", bm.json.obj([("anyOf", bm.json.list([shared("Layer"), bm.json.obj([("type", bm.json.s("null"))])]))])),
+             ("project", words.clone()), ("agent", words.clone()), ("host", words.clone()), ("from_ts", time.clone()), ("to_ts", time.clone()), ("limit", count.clone())], ["query"],
+            [("Layer", bm.json.obj([("type", bm.json.s("string")), ("enum", bm.json.strs(["events", "sessions", "episodes"]))]))]),
+        tool("sessions_read", "Read", "Read a bounded inclusive range of verbatim L2 events. Use session_id and seq as citations.",
+            [("session_id", word.clone()), ("from_seq", time.clone()), ("to_seq", time.clone()), ("max_chars", count.clone()), ("content_offset", count.clone()), ("include_metadata", maybe("boolean", "")), ("limit", count.clone())], ["session_id"], []),
+        tool("sessions_query", "Query", "Run a bounded read-only SQLite SELECT, WITH or EXPLAIN to aggregate fleet evidence. Use event_usage for reported tokens and USD cost. Check usage_progress for historical coverage. Filter events by ts_ms for indexed analytics. Use memory_describe to inspect tables; query active_hot_cache (not raw hot_cache) for live L0 facts.",
+            [("sql", word.clone()), ("limit", count.clone())], ["sql"], []),
+        tool("cache_get", "Get", "Look up active L0 facts by exact key or literal key prefix. Returns a bounded page (default 10, at most 8 KiB of JSON), pinned facts first. Project scope includes global facts. Follow next_cursor with the same filters only if needed; oversized entries are omitted. Verify relevant L2 citations.",
+            [("scope", about(words, "global, or project:<name> (includes global).")),
+             ("project", about(words, "Project name, shorthand for scope=project:<name>.")),
+             ("key", about(words, "Exact, case-sensitive key.")),
+             ("prefix", about(words, "Literal, case-sensitive key prefix.")),
+             ("limit", about(count, "Page size, default 10, clamped to 1–50.")),
+             ("cursor", about(words, "next_cursor from the previous page, with the same filters."))], [], []),
+        tool("cache_set", "Set", "Pin or replace a concise durable fact in global or project:<name>. Supply supporting L2 ranges and optionally a TTL in seconds.",
+            [("scope", word.clone()), ("key", word.clone()), ("value", word.clone()), ("refs", bm.json.obj([("type", bm.json.s("array")), ("items", shared("L2Ref"))])), ("ttl_seconds", time.clone())], ["scope", "key", "value", "refs"],
+            [("L2Ref", bm.json.obj([
+                ("type", bm.json.s("object")),
+                ("properties", bm.json.obj([("session_id", word.clone()), ("from_seq", number.clone()), ("to_seq", number.clone())])),
+                ("required", bm.json.strs(["session_id", "from_seq", "to_seq"])),
+            ]))]),
+        tool("cache_invalidate", "Invalidate", "Retire an obsolete L0 fact. Link the contradicting L2 event by global event_id and explain the reason.",
+            [("scope", word.clone()), ("key", word.clone()), ("event_id", time.clone()), ("reason", words.clone())], ["scope", "key"], []),
+    ]
+}
+
+pub fn exists(name: str) -> bool {
+    for t in all() { if bm.json.field(t, ["name"]) == name { return true } }
+    false
+}
+
+priv fn tool(name: str, title: str, text: str, move fields: Vec<(str, std.json.Value)>, required: Vec<str>, move defs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let schema: Vec<(str, std.json.Value)> = [
+        ("$$schema", bm.json.s("https://json-schema.org/draft/2020-12/schema")),
+        ("title", bm.json.s(title)), ("type", bm.json.s("object")), ("additionalProperties", bm.json.bool(false)),
+    ]
+    if !fields.is_empty() { schema.push(("properties", bm.json.obj(move fields))) }
+    if !required.is_empty() { schema.push(("required", bm.json.strs(required))) }
+    if !defs.is_empty() { schema.push(("$$defs", bm.json.obj(move defs))) }
+    bm.json.obj([("name", bm.json.s(name)), ("description", bm.json.s(text)), ("inputSchema", bm.json.obj(move schema))])
+}
+
+/// An optional argument, which may also be null.
+priv fn maybe(kind: str, format: str) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("type", bm.json.strs([kind.clone(), "null"]))]
+    if !format.is_empty() { out.push(("format", bm.json.s(format))) }
+    if format == "uint" { out.push(("minimum", bm.json.int(0))) }
+    bm.json.obj(move out)
+}
+
+priv fn shared(name: str) -> std.json.Value { bm.json.obj([("$$ref", bm.json.s("#/$$defs/$name"))]) }
+
+priv fn about(v: std.json.Value, text: str) -> std.json.Value { bm.json.with(v.clone(), "description", bm.json.s(text)) }

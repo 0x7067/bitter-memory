@@ -1,0 +1,610 @@
+/// Measures and stresses `bm` binaries on synthetic data in temporary homes:
+/// `blood run bm.contract.main -- bench <what> <paths to bm> [options]`. Build release binaries, and
+/// compare two of them on the same host.
+namespace bm.contract.bench
+
+@derive(Copy)
+@repr(C)
+priv struct Rusage { words: [i64; 18] }
+
+pub extern service Usage {
+    fn getrusage(who: i32, mut ru: Rusage) -> i32 = "getrusage";
+}
+
+const USAGE: str = "usage: bench <what>
+  hooks OLD NEW               latency of whole hook processes, runs alternating
+  backfill OLD NEW            time to read 20,000 Codex records in a dry run
+  flush OLD NEW               client CPU to send 20 batches of 500 events to a stub
+  scan OLD NEW [sessions]     queries before and after an upgrade; 2000 sessions make about 16 GB
+  memory OLD NEW              peak memory of a server with six clients at once (Linux)
+  append                      latency of one append to the spool, without a process
+  stress BM                   hooks offline, a server killed mid-upload, and every upload repeated
+  search BM [--natural]       how well search finds the evidence for 25 synthetic topics
+  trial BM                    leaves a log for testing an agent's recall, and prints how to read it"
+
+pub fn main(args: Vec<str>) -> u8 needs { bm.contract.World, Usage, std.tasks.Tasks } {
+    let what = if args.is_empty() { "" } else { args[0].clone() }
+    let two = ["hooks", "backfill", "flush", "scan", "memory"].to_vec().contains(what)
+    let one = ["stress", "search", "trial"].to_vec().contains(what)
+    if !(what == "append" || one && args.len() > 1 || two && args.len() > 2) {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let named: u64 = if two { 2 } else if one { 1 } else { 0 }
+    try {
+        let dir = bm.contract.temp_dir()?
+        defer { if what != "trial" { let _ = try std.sys.Fs.remove_tree(dir) } }
+        let bins: Vec<str> = []
+        for i in 1..named + 1 { bins.push(try { std.sys.Fs.resolve(args[i])? } catch { e => fail bm.Error.io(e) }) }
+        let more = if args.len() > named + 1 { args[named + 1].clone() } else { "" }
+        let sessions: Option<u64> = try std.num.parse_u64(more)
+        match what {
+            "hooks" => hooks(dir, bins)?,
+            "backfill" => backfill(dir, bins)?,
+            "flush" => flush(dir, bins)?,
+            "scan" => scan(dir, bins, sessions ?? 10)?,
+            "memory" => memory(dir, bins)?,
+            "append" => append(dir)?,
+            "stress" => stress(dir, bins[0])?,
+            "search" => search(dir, bins[0], more == "--natural")?,
+            _ => trial(dir, bins[0])?,
+        }
+        0
+    } catch { e => { std.sys.Stdio.eprintln("FAIL ${e.msg}"); 1 } }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// A home directory below `dir`, created if needed.
+priv fn home(bin: str, dir: str, name: str) -> bm.contract.Home needs { std.sys.Fs } fails { bm.Error } {
+    let h = bm.contract.Home { bin: bin.clone(), dir: bm.files.join(dir, name) }
+    try { std.sys.Fs.make_dir_all(h.dir)? } catch { e => fail bm.Error.io(e) }
+    h
+}
+
+/// Milliseconds with two decimals.
+priv fn ms(ns: u64) -> str {
+    let part = ns / 10_000 % 100
+    "${ns / 1_000_000}.${if part < 10 { "0" } else { "" }}$part"
+}
+
+priv fn sorted(all: Vec<u64>) -> Vec<u64> {
+    let out = all.clone()
+    out.sort_by { (a: u64, b: u64) -> Ordering => a.cmp(b) }
+    out
+}
+
+/// The value below which `per_cent` of the samples lie.
+priv fn at_percent(all: Vec<u64>, per_cent: u64) -> u64 { sorted(all)[all.len() * per_cent / 101] }
+
+priv fn spread(all: Vec<u64>) -> str { "p50 ${ms(at_percent(all, 50))} p95 ${ms(at_percent(all, 95))} p99 ${ms(at_percent(all, 99))} ms, n=${all.len()}" }
+
+/// How long `body` takes.
+priv fn timed(body: || -> () from { body } fails E) -> u64 needs { std.sys.Clock } fails { E } {
+    let from = std.sys.Clock.now()
+    body()?
+    std.sys.Clock.now() - from
+}
+
+const SPOOL: str = "data/bitter-memory/spool"
+/// A server address that refuses connections.
+const OFFLINE: [str; 1] = ["BM_SERVER_URL=http://127.0.0.1:9"]
+
+// --- Latency and throughput ------------------------------------------------------------------
+
+priv fn hooks(dir: str, bins: Vec<str>) needs { bm.contract.World } fails { bm.Error } {
+    let homes: Vec<bm.contract.Home> = [home(bins[0], dir, "old")?, home(bins[1], dir, "new")?]
+    let input = "{\"session_id\":\"s\",\"cwd\":\"/w/demo\",\"project\":\"demo\""
+    let cases: Vec<(str, str, str)> = [
+        ("prompt", "user-prompt", "$input,\"prompt\":\"${std.text.repeat("x", 2000)}\"}"),
+        ("200 KB tool output", "post-tool", "$input,\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"},\"tool_response\":{\"stdout\":\"${std.text.repeat("line of output\\n", 13_000)}\"}}"),
+        ("cached session start", "session-start", "$input}"),
+    ]
+    for h in homes {
+        // One fact in the snapshot, fresh for as long as this takes.
+        let c = bm.Client { config: bm.Config { server_url: "", token: "", host: "fixture", db_path: h.path("data/bitter-memory/memory.db"), spool_dir: h.path(SPOOL), cache_dir: h.path("cache/bitter-memory") } }
+        c.write_snapshot("demo", [bm.Fact { text: "- a fact [s:1-1]\n", expires_at: .None }], bm.now_ms())?
+    }
+    for (name, event, body) in cases {
+        let took: Vec<Vec<u64>> = [[], []]
+        for i in 0..200 {
+            for k in 0..2 {
+                let h = (i + k) % 2
+                let out: Option<bm.contract.Out> = .None
+                took[h].push(timed() { out = .Some(homes[h].exec(["hook", "claude", event.clone()], body, ["BM_L0_CACHE_TTL_SECS=3600"])?) }?)
+                bm.ensure(out is .Some(o) && o.code == 0 && (event != "session-start" || o.stdout.contains("a fact")), "$name failed")?
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        }
+        say("$name: old ${spread(took[0])}; new ${spread(took[1])}")
+    }
+}
+
+priv fn backfill(dir: str, bins: Vec<str>) needs { bm.contract.World } fails { bm.Error } {
+    let text: str = ""
+    for i in 0u64..20_000 {
+        text.push("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"$i ${std.text.repeat("sample ", 128)}\"}]},\"ts_ms\":${1_750_000_000_000 + i}}\n")
+    }
+    let _ = home("", dir, "")?.write(".codex/sessions/bench.jsonl", text)?
+    let took: Vec<Vec<u64>> = [[], []]
+    for i in 0..9 {
+        for k in 0..2 {
+            let b = (i + k) % 2
+            let got: std.json.Value = .Null
+            let ns = timed() { got = home(bins[b], dir, "")?.run(["backfill", "--source", "codex", "--dry-run"])? }?
+            bm.contract.same(got, "{\"records\":20000,\"dry_run\":true}", "records")?
+            // The first run of each warms the file cache.
+            if i > 0 { took[b].push(ns) }
+        }
+    }
+    for b in 0..2 { say("${bins[b]}: median ${ms(at_percent(took[b], 50))} ms for ${text.len() / 1_048_576} MiB") }
+}
+
+/// Accepts the one batch whose canonical JSON has the digest `want`.
+pub layer Receiver(want: str): bm.wire.Routes {
+    fn answer(move req: bm.wire.Request) -> bm.wire.Response {
+        try {
+            let v = bm.json.parse(req.body)?
+            if bm.files.sha256(bm.json.text(v)) != want { return bm.wire.empty(400) }
+            let n = if v.get_view("events") is .Some(e) { e.len() } else { 0 }
+            bm.wire.json(200, bm.json.parse("{\"inserted\":$n}")?)
+        } catch { _ => bm.wire.empty(400) }
+    }
+}
+
+/// Processor time of every finished child, in nanoseconds.
+priv fn child_cpu() -> u64 needs { Usage } {
+    let ru = Rusage { words: [0; 18] }
+    let _ = Usage.getrusage(-1, mut ru)
+    // User time, then system time, each as seconds and microseconds.
+    let us = (ru.words[0] + ru.words[2]) * 1_000_000 + (ru.words[1] & 0xffff_ffff) + (ru.words[3] & 0xffff_ffff)
+    (us * 1000).to_u64()
+}
+
+priv fn flush(dir: str, bins: Vec<str>) needs { bm.contract.World, Usage } fails { bm.Error } {
+    let parts: Vec<str> = []
+    for _ in 0..16 { parts.push("{\"text\":\"abc\"}") }
+    let events: Vec<str> = []
+    for i in 0..500 {
+        events.push("{\"session_id\":\"test\",\"event_type\":\"user_message\",\"role\":\"user\",\"content\":\"hello\",\"metadata\":{\"parts\":[${std.text.join(parts, ",")}]},\"tool_name\":\"\",\"seq\":null,\"ts_ms\":1750000000000,\"dedupe_key\":\"$i\"}")
+    }
+    let lines: str = ""
+    for e in events { lines.push("{\"event\":$e}\n") }
+    let batch = bm.json.text(bm.json.parse("{\"sessions\":[],\"events\":[${std.text.join(events, ",")}]}")?)
+    let me = try { std.sys.Process.self_path()? } catch { e => fail bm.Error.io(e) }
+    let s = bm.contract.start(me, ["receive", bm.files.sha256(batch)], [])?
+    defer s.stop()
+    let h = home("", dir, "")?
+    let used: Vec<Vec<u64>> = [[], []]
+    for b in [0u64, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0] {
+        for i in 0..20 { let _ = h.write("$SPOOL/$i.jsonl", lines)? }
+        let from = child_cpu()
+        bm.contract.same(home(bins[b], dir, "")?.run_env(["flush"], "", s.vars())?, "{\"flushed\":20}", "flush")?
+        used[b].push(child_cpu() - from)
+    }
+    for b in 0..2 { say("${bins[b]}: median client CPU ${ms(at_percent(used[b], 50))} ms") }
+}
+
+priv fn append(dir: str) needs { bm.contract.World } fails { bm.Error } {
+    let c = bm.Client { config: bm.Config { server_url: "", token: "", host: "fixture", db_path: "", spool_dir: bm.files.join(dir, "spool"), cache_dir: "" } }
+    let batch = bm.Batch.decode(move bm.json.parse("{\"sessions\":[{\"session_id\":\"s\",\"agent\":\"codex\",\"project\":\"fixture\"}],\"events\":[{\"session_id\":\"s\",\"event_type\":\"user_message\",\"content\":\"Find the last decision.\",\"metadata\":{\"prompt\":\"Find the last decision.\"}}]}")?)?
+    let took: Vec<u64> = []
+    for _ in 0..1000 { took.push(timed() { c.spool(batch.clone())? }?) }
+    bm.ensure(c.queued()?.len() == 1000, "expected 1000 queued files")?
+    say("append to the spool: ${spread(took)}")
+}
+
+// --- Query plans over a wide log --------------------------------------------------------------
+
+priv fn scan(dir: str, bins: Vec<str>, sessions: u64) needs { bm.contract.World } fails { bm.Error } {
+    bm.ensure(sessions > 0, "choose a positive number of sessions")?
+    let old = home(bins[0], dir, "")?
+    let new = home(bins[1], dir, "")?
+    let db = old.path("bench.db")
+    let vars: Vec<str> = ["BM_DB_PATH=$db"]
+    let _ = old.run_env(["status"], "", vars)?
+    let c = bm.sqlite.Conn.open(db, .Create, 5000)?
+    defer c.close()
+    // Only for generating a log that is thrown away.
+    c.script("PRAGMA synchronous=OFF;CREATE TEMP TABLE samples AS
+        WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<1000)
+        SELECT n, CASE WHEN n%100=0 THEN '{\"usage\":{\"input_tokens\":40,\"output_tokens\":10,\"cost_usd\":0.01},\"raw\":\"' ELSE '{\"raw\":\"' END
+            || '${std.text.repeat("x", 7168)}' || '\"}' AS metadata FROM nums")?
+    for i in 0..sessions {
+        if i % 10 == 0 { c.script("BEGIN")? }
+        let from = bm.sqlite.uint(1_750_000_000_000 + i * 1_000_000)
+        let id = bm.sqlite.text("session-$i")
+        let _ = c.run("INSERT INTO sessions(session_id,agent,host,started_at,last_event_at,updated_at,event_count,turn_count)
+            VALUES(?1,'codex',?2,?3,?3+999000,?3+999000,1000,250)", [id, bm.sqlite.text("host-${i % 4}"), from])?
+        let _ = c.run("INSERT INTO events(session_id,seq,dedupe_key,ts_ms,event_type,role,tool_name,content,metadata_json)
+            SELECT ?1,n,?1||'-'||n,?2+(n-1)*1000,
+                CASE n%4 WHEN 0 THEN 'assistant_message' WHEN 1 THEN 'user_message' WHEN 2 THEN 'tool_call' ELSE 'tool_result' END,
+                CASE n%4 WHEN 0 THEN 'assistant' WHEN 1 THEN 'user' ELSE 'tool' END,
+                CASE WHEN n%4>=2 THEN 'shell' ELSE '' END,
+                'check build result '||n,metadata FROM samples", [bm.sqlite.text("session-$i"), bm.sqlite.uint(1_750_000_000_000 + i * 1_000_000)])?
+        if i % 10 == 9 || i + 1 == sessions { c.script("COMMIT")? }
+    }
+    let _ = c.rows("PRAGMA wal_checkpoint(TRUNCATE)", [])?
+    say("old")
+    measure(old, vars, sessions, "SELECT round(sum(json_extract(metadata_json,'$$.usage.cost_usd')),2) FROM events", false)?
+    let before = size(db)?
+    let ns = timed() { let _ = new.run_env(["reindex", "--db", db.clone()], "", vars)? }?
+    say("reindex ${ms(ns)} ms, grew ${size(db)? - before} from $before bytes")
+    for r in c.rows("SELECT name,sum(pgsize) FROM dbstat WHERE name IN (SELECT name FROM sqlite_master WHERE type='index' AND tbl_name IN ('events','event_usage')) GROUP BY name", [])? {
+        say("  ${r[0].as_text()}: ${r[1].as_int()} bytes")
+    }
+    say("new")
+    measure(new, vars, sessions, "SELECT round(sum(cost_usd),2) FROM event_usage", true)?
+}
+
+priv fn size(path: str) -> u64 needs { std.sys.Fs } fails { bm.Error } { try { std.sys.Fs.stat(path)?.len } catch { e => fail bm.Error.io(e) } }
+
+/// Times three queries. After an upgrade none of them may run into the time limit.
+priv fn measure(h: bm.contract.Home, vars: Vec<str>, sessions: u64, cost: str, upgraded: bool) needs { bm.contract.World } fails { bm.Error } {
+    let queries: Vec<(str, str, str)> = [
+        ("recent", "SELECT tool_name,count(*) FROM events WHERE ts_ms>=${1_750_000_000_000 + (sessions - 1) * 1_000_000} AND event_type='tool_call' GROUP BY tool_name", "[[\"shell\",250]]"),
+        ("history", "SELECT role,count(*) FROM events GROUP BY role ORDER BY role", "[[\"assistant\",${sessions * 250}],[\"tool\",${sessions * 500}],[\"user\",${sessions * 250}]]"),
+        ("cost", cost.clone(), "[[${sessions / 10}.${sessions % 10}]]"),
+    ]
+    for (name, sql, want) in queries {
+        let plan = h.run_env(["query", "EXPLAIN QUERY PLAN $sql"], "", vars)?
+        let took: Vec<u64> = []
+        let stopped: u64 = 0
+        for _ in 0..5 {
+            let out: Option<bm.contract.Out> = .None
+            took.push(timed() { out = .Some(h.exec(["query", sql.clone()], "", vars)?) }?)
+            let .Some(o) = out else { continue }
+            if o.code != 0 {
+                bm.ensure(!upgraded && std.text.ascii_lower_str(o.stderr).contains("interrupt"), o.stderr)?
+                stopped += 1
+            } else { bm.contract.same(bm.contract.at(bm.json.parse(o.stdout)?, ["rows"])?, want, name)? }
+        }
+        say("  $name: median ${ms(at_percent(took, 50))} ms, $stopped of 5 hit the time limit; ${bm.json.text(bm.contract.at(plan, ["rows"])?)}")
+    }
+}
+
+// --- Server memory ----------------------------------------------------------------------------
+
+const CLIENTS: u64 = 6
+
+/// Runs each kind of request against a fresh server, over the log that the first kind stored.
+priv fn memory(dir: str, bins: Vec<str>) needs { bm.contract.World, std.tasks.Tasks } fails { bm.Error } {
+    let words = std.text.repeat("alpha beta gamma delta ", 180)
+    let bodies: Vec<str> = []
+    for k in 0..CLIENTS * 3 {
+        let events: Vec<str> = []
+        for i in 0..1500 {
+            events.push("{\"session_id\":\"s${k % CLIENTS}\",\"event_type\":\"tool_result\",\"dedupe_key\":\"$k-$i\",\"ts_ms\":${1_750_000_000_000 + k * 10_000 + i},\"content\":\"$k $i $words\",\"metadata\":{\"output\":\"${words[0..1400]}\"}}")
+        }
+        bodies.push("{\"sessions\":[],\"events\":[${std.text.join(events, ",")}]}")
+    }
+    let uploads: Vec<(str, Option<str>)> = []
+    for b in move bodies { uploads.push(("/v1/events/batch", .Some(move b))) }
+    let pages: Vec<(str, Option<str>)> = []
+    let searches: Vec<(str, Option<str>)> = []
+    for k in 0..CLIENTS * 3 {
+        pages.push(("/v1/ui/session?id=s${k % CLIENTS}", .None))
+        searches.push(("/v1/ui/find?q=gamma", .None))
+    }
+    let kinds = [("uploads", move uploads), ("conversations", move pages), ("searches", move searches)]
+    for i in 0..bins.len() {
+        let h = home(bins[i], dir, if i == 0 { "old" } else { "new" })?
+        let line = if i == 0 { "old:" } else { "new:" }
+        for (name, calls) in kinds {
+            let s = h.serve()?
+            defer s.stop()
+            let url = s.url.clone()
+            let bad = std.tasks.run_workers(CLIENTS, { me => failures(url, calls, me) })
+            for n in bad { bm.ensure(n == 0, "$n $name failed")? }
+            line.push("  $name ${peak_mb(s.child.pid())?} MB")
+        }
+        say(line)
+    }
+}
+
+/// Sends every call that is `me`'s turn, and answers how many failed.
+priv fn failures(url: str, calls: Vec<(str, Option<str>)>, me: u64) -> u64 needs { bm.web.Ways } {
+    let bad: u64 = 0
+    for i in 0..calls.len() {
+        if i % CLIENTS != me { continue }
+        let status = try { bm.web.send(bm.web.Call { url: "$url${calls[i].0}", json: calls[i].1.clone(), bearer: "test", timeout_ms: 60_000 })?.status } catch { _ => 0 }
+        if status != 200 { bad += 1 }
+    }
+    bad
+}
+
+/// The most memory that process `pid` ever had resident.
+priv fn peak_mb(pid: u32) -> u64 needs { std.sys.Fs } fails { bm.Error } {
+    let text = if bm.files.read("/proc/$pid/status")? is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+    for line in std.text.lines(text) {
+        if line.starts_with("VmHWM:") { return (std.num.parse_u64(bm.text.trim(line[6..line.len() - 3])) ?? 0) / 1024 }
+    }
+    fail bm.refused("this benchmark needs Linux")
+}
+
+// --- Loss and replay --------------------------------------------------------------------------
+
+const LANES: u64 = 4
+const EACH: u64 = 2500
+
+priv fn queue(h: bm.contract.Home, lane: u64) needs { bm.contract.World } fails { bm.Error } {
+    for file in 10u64..10 + EACH / 100 {
+        let text = "{\"session\":{\"session_id\":\"lane-$lane\",\"agent\":\"codex\",\"host\":\"host-$lane\"}}\n"
+        for i in (file - 10) * 100..(file - 9) * 100 {
+            text.push("{\"event\":{\"session_id\":\"lane-$lane\",\"event_type\":\"user_message\",\"role\":\"user\",\"dedupe_key\":\"$lane-$i\",\"content\":\"résumé 🧪 $lane-$i\",\"ts_ms\":${1_750_000_000_000 + i}}}\n")
+        }
+        bm.ensure(!h.has("$SPOOL/$file.jsonl"), "lane $lane was not drained")?
+        let _ = h.write("$SPOOL/$file.jsonl", text)?
+    }
+}
+
+/// Starts an upload from every home at once.
+priv fn launch(homes: Vec<bm.contract.Home>, vars: Vec<str>) -> Vec<std.sys.IoChild> needs { bm.contract.World } {
+    let running: Vec<std.sys.IoChild> = []
+    for h in homes { try { running.push(bm.contract.spawn(h.bin, ["flush"], h.env(vars))?) } catch { e => say("cannot start an upload: ${e.msg}") } }
+    running
+}
+
+/// How many of `running` succeeded.
+priv fn landed(move running: Vec<std.sys.IoChild>) -> u64 needs { bm.contract.World } {
+    let good: u64 = 0
+    for child in move running {
+        let ok = try { bm.contract.finish(move child, "")?.code == 0 } catch { _ => false }
+        if ok { good += 1 }
+    }
+    good
+}
+
+priv fn stress(dir: str, bin: str) needs { bm.contract.World } fails { bm.Error } {
+    let main = home(bin, dir, "server")?
+    let offline = home(bin, dir, "hooks")?
+    let took: Vec<u64> = []
+    for i in 0..200 {
+        took.push(timed() {
+            let out = offline.exec(["hook", "codex", "user-prompt"], "{\"session_id\":\"hooks\",\"prompt\":\"$i\",\"event_id\":\"$i\"}", OFFLINE)?
+            bm.ensure(out.code == 0, out.stderr)?
+        }?)
+    }
+    say("offline hooks: ${spread(took)}")
+    let lanes: Vec<bm.contract.Home> = []
+    for i in 0..LANES {
+        lanes.push(home(bin, dir, "lane$i")?)
+        queue(lanes[i], i)?
+    }
+    let db = main.path("data/bitter-memory/memory.db")
+    let doomed = main.serve()?
+    let running = launch(lanes, doomed.vars())
+    // Kill the server as soon as one transaction is committed.
+    let seen: i64 = 0
+    for _ in 0..10_000 {
+        seen = try { count(db, "SELECT count(*) FROM events")? } catch { _ => 0 }
+        if seen > 0 { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    doomed.stop()
+    let cut = LANES - landed(move running)
+    say("killed the server after $seen of ${LANES * EACH} events; $cut uploads were cut off")
+    bm.ensure(seen > 0 && seen < (LANES * EACH).to_i64() && cut > 0, "missed the moment to kill the server")?
+    let all = lanes.clone()
+    all.push(offline.clone())
+    let s = main.serve()?
+    defer s.stop()
+    bm.ensure(landed(launch(all, s.vars())) == LANES + 1, "an upload failed after the restart")?
+    let denied: u64 = 0
+    for p in ["/v1/stats", "/v1/l0/context", "/v1/ui/sessions", "/v1/nope"] {
+        for token in ["", "invalid"] {
+            let got = s.get(p, token)?
+            bm.ensure(got.status == 401 && got.body.is_empty(), "$p answered ${got.status} to a wrong token")?
+            denied += 1
+        }
+    }
+    // As if no client had ever heard back.
+    for i in 0..LANES { queue(lanes[i], i)? }
+    bm.ensure(landed(launch(lanes, s.vars())) == LANES, "a repeated upload failed")?
+    let c = bm.sqlite.Conn.open(db, .ReadOnly, 5000)?
+    defer c.close()
+    bm.ensure(c.value("PRAGMA integrity_check", [])?.as_text() == "ok", "the database is damaged")?
+    bm.ensure(c.rows("PRAGMA foreign_key_check", [])?.is_empty(), "foreign keys are broken")?
+    for lane in 0..LANES {
+        let got = c.rows("SELECT dedupe_key,content,ts_ms FROM events WHERE session_id=? ORDER BY ts_ms", [bm.sqlite.text("lane-$lane")])?
+        bm.ensure(got.len() == EACH, "lane $lane has ${got.len()} events")?
+        for i in 0..EACH {
+            let r = got[i]
+            bm.ensure(r[0].as_text() == "$lane-$i" && r[1].as_text() == "résumé 🧪 $lane-$i" && r[2].as_int() == (1_750_000_000_000 + i).to_i64(), "lane $lane lost or changed event $i")?
+        }
+        bm.ensure(c.value("SELECT event_count FROM sessions WHERE session_id=?", [bm.sqlite.text("lane-$lane")])?.as_int() == EACH.to_i64(), "lane $lane has a wrong count")?
+    }
+    bm.ensure(c.value("SELECT count(DISTINCT content) FROM events WHERE session_id='hooks'", [])?.as_int() == 200, "an offline prompt was lost")?
+    bm.ensure(c.value("SELECT count(*) FROM events", [])?.as_int() == (LANES * EACH + 200).to_i64(), "events were stored twice")?
+    say("verified ${LANES * EACH} replayed events, 200 offline prompts and $denied refusals")
+}
+
+priv fn count(db: str, sql: str) -> i64 needs { bm.sqlite.Lib } fails { bm.Error } {
+    let c = bm.sqlite.Conn.open(db, .ReadOnly, 100)?
+    defer c.close()
+    c.value(sql, [])?.as_int()
+}
+
+// --- Search quality ---------------------------------------------------------------------------
+
+/// Subsystem, symptom, retired fix, fix, check, next action, a term that never appears.
+const CARDS: str = "spool|missing tail|truncate|atomic rename|replay|interrupt a flush|redis
+consolidator|range mismatch|echo|derive bounds|window test|review model output|entropy
+cache|expired entries|mtime|absolute deadline|offline startup|rotate scope|oauth
+search|quoted punctuation|discard|token fallback|Unicode query|inspect ranking|billing
+backfill|wrong chronology|wall clock|source timestamps|import twice|compare counts|ntp
+migration|schema drift|reset|transaction|old snapshot|test rollback|postgres
+hooks|slow append|synchronous upload|local queue|latency sample|trace startup|email
+projection|wrong project|basename|canonical path|worktree test|audit aliases|purchase
+transport|retry storm|busy loop|jitter|outage drill|limit retries|kafka
+dedupe|repeated turns|content hash|stable identity|repeat prompt|inspect collisions|oracle
+summary|stale facts|overwrite|compare evidence|late delivery|inspect conflicts|invoice
+episodes|missing turns|offset|sequence cursor|sparse range|verify coverage|branding
+sqlite|locked writes|spin|busy timeout|parallel ingest|inspect checkpoint|mongodb
+pagination|broken emoji|byte offsets|character indexing|round trip|test boundaries|paypal
+metadata|empty title|replace|partial update|late upsert|check tags|smtp
+release|binary mismatch|shared target|private build|version check|stage rollout|luxury
+cluster|config drift|manual patch|reconcile|dry run|compare manifests|cosmos
+browser|missing session|fresh profile|reuse login|cookie test|confirm account|telemetry
+ssh|denied mount|remote cd|source copy|clean build|inspect permissions|stripe
+mirror|download unavailable|retry forever|alternate host|checksum|verify encoding|twilio
+desktop|window mismatch|coordinates|element reference|focus check|resize view|cloudflare
+worker|stuck job|long sleep|bounded polling|timeout test|record exit|mariadb
+sandbox|cache pollution|global home|temporary directory|clean environment|pin tools|dockerhub
+registry|dependency drift|latest|frozen lock|offline install|compare hashes|pinterest
+review|lost attribution|squash default|preserve trailers|history check|verify author|twitch"
+
+/// Topics to leave alone when tuning search, as whole topics and not as wordings of one question.
+const HELD_OUT: [u64; 5] = [1, 9, 12, 18, 23]
+const KINDS: [str; 5] = ["symptom", "verification", "change", "follow_up", "negative_control"]
+
+priv struct Question { topic: u64, kind: u64, text: str, want: Vec<str> }
+
+/// Calls `tool` once per arguments text, over one MCP connection.
+priv fn calls(h: bm.contract.Home, vars: Vec<str>, tool: str, args: Vec<str>) -> Vec<std.json.Value> needs { bm.contract.World } fails { bm.Error } {
+    let input: str = ""
+    for a in args { input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$a}}\n") }
+    let got = h.exec(["mcp"], input, vars)?
+    bm.ensure(got.code == 0, got.stderr)?
+    let out: Vec<std.json.Value> = []
+    for line in std.text.lines(got.stdout) {
+        let v = bm.json.parse(line)?
+        bm.contract.same(bm.contract.at(v, ["result", "isError"])?, "false", "isError")?
+        out.push(bm.json.parse(bm.contract.text_at(v, ["result", "content", "0", "text"])?)?)
+    }
+    bm.ensure(out.len() == args.len(), "expected ${args.len()} replies, got ${out.len()}")?
+    out
+}
+
+/// Scores search on questions with known evidence. A hit counts when its session and sequence
+/// match, and every hit is read back word for word. No model is involved, so an empty answer
+/// says something about search, not about an agent.
+priv fn search(dir: str, bin: str, natural: bool) needs { bm.contract.World } fails { bm.Error } {
+    let h = home(bin, dir, "")?
+    let s = h.serve()?
+    defer s.stop()
+    let texts: std.OrderedMap<str, str> = std.OrderedMap.new()
+    let sessions: Vec<str> = []
+    let events: Vec<str> = []
+    let asked: Vec<Question> = []
+    let topic: u64 = 0
+    for card in std.text.lines(CARDS) {
+        let c: Vec<str> = []
+        for part in std.text.split(card, "|") { c.push(part.clone()) }
+        let name = c[0]
+        let rows: Vec<(str, u64, str)> = [
+            ("$topic-old", 1, "$name failed with ${c[1]}. Tried ${c[2]}."),
+            ("$topic-new", 1, "$name replaced ${c[2]} with ${c[3]}. Verified by ${c[4]}."),
+            ("$topic-new", 2, "$name next step is to ${c[5]}."),
+        ]
+        for project in ["decoy", "actual"] {
+            for (session, seq, text) in rows {
+                let id = if project == "actual" { session.clone() } else { "$session-decoy" }
+                if seq == 1 { sessions.push("{\"session_id\":\"$id\",\"project\":\"$project\",\"agent\":\"codex\",\"host\":\"host\"}") }
+                events.push("{\"session_id\":\"$id\",\"seq\":$seq,\"content\":\"$text\",\"ts_ms\":${1_700_000_000_000 + events.len()},\"dedupe_key\":\"$id:$seq\",\"event_type\":\"assistant_message\"}")
+                let _ = texts.insert("$id:$seq", text.clone())
+            }
+        }
+        let all: Vec<(str, str, Vec<str>)> = [
+            ("What caused trouble with $name?", c[1].clone(), ["$topic-old:1"]),
+            ("How was $name verified?", "$name verified", ["$topic-new:1"]),
+            ("What replaced ${c[2]} for $name?", "$name ${c[2]}", ["$topic-old:1", "$topic-new:1"]),
+            ("Where did we leave $name?", "What is the next step for $name?", ["$topic-new:2"]),
+            ("Did $name use ${c[6]}?", "$name ${c[6]}", []),
+        ]
+        let kind: u64 = 0
+        for (question, query, want) in all {
+            asked.push(Question { topic, kind, text: if natural { question.clone() } else { query.clone() }, want: want.clone() })
+            kind += 1
+        }
+        topic += 1
+    }
+    let _ = s.post("/v1/events/batch", "{\"sessions\":[${std.text.join(sessions, ",")}],\"events\":[${std.text.join(events, ",")}]}")?
+    let queries: Vec<str> = []
+    for q in asked { queries.push("{\"query\":${bm.json.text(bm.json.s(q.text))},\"project\":\"actual\",\"limit\":5}") }
+    let found = calls(h, s.vars(), "sessions_search", queries)?
+    let refs: Vec<Vec<str>> = []
+    let reads: Vec<str> = []
+    let cited: Vec<str> = []
+    for hits in found {
+        bm.ensure(hits.len() <= 5, "more than 5 hits")?
+        let here: Vec<str> = []
+        for i in 0..hits.len() {
+            let i = "$i"
+            bm.contract.same(bm.contract.at(hits, [i.clone(), "project"])?, "\"actual\"", "project")?
+            let id = bm.contract.text_at(hits, [i.clone(), "session_id"])?
+            let seq = bm.json.text(bm.contract.at(hits, [i.clone(), "seq"])?)
+            reads.push("{\"session_id\":\"$id\",\"from_seq\":$seq,\"to_seq\":$seq}")
+            cited.push("$id:$seq")
+            here.push("$id:$seq")
+        }
+        refs.push(here)
+    }
+    let shown = calls(h, s.vars(), "sessions_read", reads)?
+    for i in 0..shown.len() {
+        bm.ensure(bm.contract.at(shown[i], ["events"])?.len() == 1, "${cited[i]} is not one event")?
+        bm.ensure(texts.get_view(cited[i]) is .Some(t) && bm.contract.text_at(shown[i], ["events", "0", "content"])? == t, "${cited[i]} reads back differently")?
+    }
+    for held in [false, true] {
+        let full: Vec<u64> = [0, 0, 0, 0, 0]
+        let of: Vec<u64> = [0, 0, 0, 0, 0]
+        let hit: u64 = 0
+        let relevant: u64 = 0
+        for i in 0..asked.len() {
+            let q = asked[i]
+            if HELD_OUT.to_vec().contains(q.topic) != held { continue }
+            let n: u64 = 0
+            for w in q.want { if refs[i].contains(w) { n += 1 } }
+            of[q.kind] += 1
+            if n == q.want.len() && (n > 0 || refs[i].is_empty()) { full[q.kind] += 1 }
+            hit += n
+            relevant += q.want.len()
+        }
+        let parts: Vec<str> = []
+        for k in 0..KINDS.len { parts.push("${KINDS[k]} ${full[k]}/${of[k]}") }
+        say("${if held { "held out" } else { "development" }}: evidence $hit/$relevant; ${std.text.join(parts, ", ")}")
+    }
+    say("read back ${shown.len()} hits word for word")
+}
+
+// --- Agent recall -----------------------------------------------------------------------------
+
+/// Project, failed approach, decision and reason, outcome, next action.
+const TRIAL: str = "harbor|We tried raising worker count, it increased duplicate shipments.|Keep one worker per warehouse since labels must remain ordered.|Replay 8,000 shipments passed.|Verify delayed refunds on staging.
+plume|Global CSS override broke right-to-left layouts.|Scope direction to the preview container to protect the editor.|Arabic snapshot passed.|Check mixed Hebrew and English paste.
+ember|Rebuilding containers had no effect on startup failures.|Rotate the fixture certificate because it expired during CI.|Three cold boots passed.|Schedule a renewal alert.
+heron|Floating point currency caused cent drift.|Use integer minor units to preserve exact totals.|Reconciled March invoices.|Audit JPY rounding.
+lens|JPEG recompression destroyed faint ink.|Preserve originals and generate lossless thumbnails for handwriting.|All 34 sample pages readable.|Measure storage growth.
+cinder|Polling every second hit provider throttling.|Use signed callbacks because polling exhausted the quota.|Replayed callback accepted once.|Test revoked signing keys.
+moss|Skipping null rows lost dormant users.|Map null dates to unknown so dormant accounts survive.|All 871 accounts matched.|Inspect archived teams.
+delta|Changing names on disk broke external links.|Use redirect aliases because permalinks are public.|Checked 220 links.|Verify query strings.
+spruce|Parallel shader builds caused out-of-memory failures.|Limit shader jobs to two to fit CI memory.|Linux build passed.|Run the Windows build.
+quill|Page numbers shifted after appendix insertion.|Use named anchors to keep references stable.|Verified all internal references.|Check screen-reader navigation."
+
+/// Give each fresh agent one group of projects and the printed command, not this file. Ask for the
+/// last decision and its reason, the failed approach to avoid, the verified outcome and the next
+/// action, with session IDs and sequence ranges. A project counts only if all four are right and
+/// both ranges are cited.
+priv fn trial(dir: str, bin: str) needs { bm.contract.World } fails { bm.Error } {
+    let env: Vec<str> = ["HOME=$dir", "BM_HOST=trial"]
+    let names: Vec<str> = []
+    let n: u64 = 31
+    for row in std.text.lines(TRIAL) {
+        let c: Vec<str> = []
+        for part in std.text.split(row, "|") { c.push(part.clone()) }
+        for (at, session, kind) in [(1u64, "0", "error"), (2, "1", "user_message"), (3, "1", "outcome"), (4, "1", "assistant_message")] {
+            plain(bin, env, ["ingest", "--project", c[0].clone(), "--session", "task-$n-$session", "--agent", "codex", "--event-type", kind.clone(), "--content", c[at].clone()])?
+        }
+        names.push(c[0].clone())
+        n += 1
+    }
+    plain(bin, env, ["flush"])?
+    say("A ${std.text.join(names[0..5].to_vec(), " ")}")
+    say("B ${std.text.join(names[5..10].to_vec(), " ")}")
+    say("env -i HOME='$dir' BM_HOST=trial '$bin'")
+}
+
+priv fn plain(bin: str, env: Vec<str>, args: [str]) needs { bm.contract.World } fails { bm.Error } {
+    let out = bm.contract.finish(bm.contract.spawn(bin, args, env)?, "")?
+    bm.ensure(out.code == 0, out.stderr)?
+}
