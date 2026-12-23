@@ -1,5 +1,11 @@
 *
-!Cargo.toml
-!Cargo.lock
+!package.blood
+!package.lock
+!workspace.blood
 !src
 !src/**
+!vendor
+!vendor/**
+!tests
+!tests/contract
+!tests/contract/**

@@ -11,7 +11,7 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
    - **L2 (Event Log)**: Lossless, append-only SQLite + FTS5 source of truth subject to local disk and SQLite limits, idempotent ingestion (`dedupe_key`), and read-only SQL + FTS5 retrieval.
 3. **Central server + local write-spool**:
    - One canonical `bm serve` HTTP server holds the fleet-wide SQLite+FTS5 database (WAL mode).
-   - Every machine runs the single `bm` Rust binary for hooks, MCP server, CLI, and backfill.
+   - Every machine runs the single `bm` binary, written in [Blood](https://github.com/anomalyco/blood), for hooks, MCP server, CLI, and backfill.
    - Hooks append to a local JSONL spool (`~/.local/share/bitter-memory/spool/`) in <5ms (never blocking the agent or losing events offline), then flush asynchronously/bounded to the central server.
    - SessionStart hooks fetch L0 context with a short timeout and cache it locally (`~/.cache/bitter-memory/l0-<scope>.txt`) as an offline fallback.
 
@@ -23,7 +23,7 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
     - The home page is one list of sessions: those working now, then each day. Runs under 2 minutes, mostly tests and app-generated requests, fold into one line per day.
     - A session reads as a conversation: each prompt, one line for the work it caused, then the reply. The line opens to the commentary, thoughts and calls, each call paired with its result. Search results open the exact event.
     - The usage page lists tokens by model and when each agent on each machine was last heard from.
-    - The browser reads view models from `GET /v1/ui/{sessions,session,usage,find}` (`src/ui.rs`), which are read-only and need the bearer token. They exist for this page and can change with it; other clients should use the tools API.
+    - The browser reads view models from `GET /v1/ui/{sessions,session,usage,find}` (`src/ui.blood`), which are read-only and need the bearer token. They exist for this page and can change with it; other clients should use the tools API.
     - Tailnet clients (`100.64.0.0/10`) fetch the token automatically from `/ui/token`; other clients enter it in the page or pass `?token=` once, stored in browser local storage.
 - `bm mcp`
   - Runs the stdio JSON-RPC 2.0 MCP server exposing the 9 closed-loop memory tools.
@@ -44,6 +44,22 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
   - Operator CLI for inspecting fleet memory, running queries, and verifying health.
 
 See [Operations](OPERATIONS.md) for coverage, host reconciliation, reindexing and recovery. See [Usage](USAGE.md) for the event_usage projection.
+
+## Building
+
+Blood is pre-alpha and changes without notice, so `package.lock` and the `Dockerfile` fix version 0.0.19. It needs Clang 16 or later and runs on Linux with glibc (x86-64 processors from about 2013 on, or arm64) and on macOS 15 or later on Apple silicon.
+
+```sh
+blood check
+blood test
+blood build --release bm.main -o bm
+blood run --release bm.contract.main -- ./bm
+```
+
+- `vendor/sqlite` holds the unmodified SQLite 3.54.1 source, called directly from `src/sqlite.blood`. `build.c` only turns off a floating-point shortcut, so that search scores are the same on every processor.
+- `blood test` runs the unit tests in `tests/`. `bm.contract.main` tests a finished binary from outside: its commands, HTTP API, MCP replies, spool files and database.
+- After editing `ui/`, run `blood run tools/embed.blood`. A test fails while `src/assets.blood` is out of date.
+- Blood's own TLS has not been audited, so requests to `https://` addresses or through an `http_proxy` go through the `curl` program, which must be installed for them. The token and the API key reach it on standard input, never as arguments.
 
 ## SQLite Schema (L2 + L1 + L0)
 

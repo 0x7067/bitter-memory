@@ -87,7 +87,13 @@ priv fn accept_all(raw: i32, signals: std.sys.SignalWatcher, conns: std.sync.Cha
         let _ = std.sys.Poll.wait(mut ready, mut events, .None)?
         if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
         loop {
-            let conn = try { std.sys.Net.accept_nonblocking(listener)? } catch { _ => break }
+            let conn = try { std.sys.Net.accept_nonblocking(listener)? } catch {
+                e => {
+                    // Out of file descriptors, say. The connection is still waiting, so do not spin.
+                    if e.kind != .WouldBlock { std.sys.Clock.sleep(std.time.millis(100)) }
+                    break
+                },
+            }
             let _ = conns.send(std.os.into_raw(move conn))
         }
     }

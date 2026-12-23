@@ -21,8 +21,8 @@ test -f "$DB"
 test ! -e "$BACKUP"
 sqlite3 "$DB" ".backup '$BACKUP'"
 test "$(sqlite3 "$BACKUP" 'PRAGMA integrity_check')" = ok
-target/release/bm reindex --db "$DB"
-target/release/bm alias-host --db "$DB" --from "$OLD_HOST" --to "$CANONICAL_HOST"
+./bm reindex --db "$DB"
+./bm alias-host --db "$DB" --from "$OLD_HOST" --to "$CANONICAL_HOST"
 test "$(sqlite3 "$DB" 'PRAGMA integrity_check')" = ok
 test -z "$(sqlite3 "$DB" 'PRAGMA foreign_key_check')"
 ```
@@ -46,37 +46,36 @@ For rollback before reopening writes, stop the new service and retain the upgrad
 
 ## Reproduce the validation
 
-Use the same host for both release builds. The large benchmark needs at least 24 GB free under the temporary directory.
+Use the same host for both release builds, and set `old` to the `bm` of an earlier release. The large scan needs at least 24 GB free under the temporary directory.
 
 ```sh
 set -eu
-old=$(mktemp -d)
-git archive be187f0 | tar -x -C "$old"
-cargo build --release --locked --manifest-path "$old/Cargo.toml" --target-dir "$old/target"
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --release --locked
-cargo build --locked --release
-python3 tests/backfill_bench.py "$old/target/release/bm" target/release/bm
-python3 tests/flush_bench.py "$old/target/release/bm" target/release/bm
-for binary in "$old/target/release/bm" target/release/bm
+blood check
+blood test
+blood build --release bm.main -o bm
+blood build --release bm.contract.main -o contract
+./contract ./bm
+./contract bench hooks "$old" ./bm
+./contract bench backfill "$old" ./bm
+./contract bench flush "$old" ./bm
+for binary in "$old" ./bm
 do
-  python3 -B tests/eval_search.py "$binary"
-  python3 -B tests/eval_search.py "$binary" --natural
-  python3 tests/stress.py "$binary"
+  ./contract bench search "$binary"
+  ./contract bench search "$binary" --natural
+  ./contract bench stress "$binary"
 done
-python3 tests/scan_bench.py "$old/target/release/bm" target/release/bm --sessions 2000
-python3 tests/eval_trial.py target/release/bm
-cargo test --release --locked --bin bm client:: -- --include-ignored --nocapture
+./contract bench scan "$old" ./bm 2000
+./contract bench append
+./contract bench trial ./bm
 ```
 
-For a performance comparison against the previous release, substitute its commit for `be187f0` and keep the two target directories separate. The backfill benchmark times a dry run over 20,000 synthetic Codex records. The Linux flush benchmark measures client CPU for 20 batches of 500 events with nested metadata. A loopback receiver validates the JSON and acknowledges each batch without SQLite. Use the stress test to check real server writes and replay.
+Nothing here reads your own configuration or reaches your server: every command runs with a clean environment in a temporary home. The hook benchmark alternates between the two binaries and times whole processes. The backfill benchmark times a dry run over 20,000 synthetic Codex records. The flush benchmark measures client CPU for 20 batches of 500 events with nested metadata. A loopback receiver checks each batch and acknowledges it without SQLite. Use the stress test to check real server writes and replay.
 
-The retrieval suite uses 25 synthetic topics with five repeated question forms and five held-out topics. The natural-language variant is exploratory. Empty negative results measure search behavior, not whether a model abstains. Follow the trial script's instructions for independent scoring. It leaves a private temporary home for the trial. Stress uses isolated spools and SIGKILL on POSIX. Measure native append latency separately from whole-process hook latency.
+The retrieval suite uses 25 synthetic topics with five repeated question forms and five held-out topics. The natural-language variant is exploratory. Empty negative results measure search behavior, not whether a model abstains. The trial leaves a private temporary home and prints how to read it. Its comment in `tests/contract/bench.blood` says how to score an agent. Stress uses isolated spools and kills the server without warning. `append` measures the durable write alone, apart from whole-process hook latency.
 
 ## Validation snapshot against be187f0
 
-Native Linux release builds on the same host. Synthetic data only. The wide-log run used the first integrated implementation, before final importer and diagnostics adjustments. A smaller smoke run exercised the later build.
+Measured on the Rust version that preceded this one. Native Linux release builds on the same host. Synthetic data only. The wide-log run used the first integrated implementation, before final importer and diagnostics adjustments. A smaller smoke run exercised the later build.
 
 | Check | Baseline | Updated |
 | --- | ---: | ---: |
