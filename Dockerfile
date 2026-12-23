@@ -1,6 +1,7 @@
-FROM debian:bookworm-slim AS build
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang-16 curl git lld-16 && rm -rf /var/lib/apt/lists/*
-ENV BLOOD_CC=clang-16 PATH=/opt/blood:$PATH
+FROM debian:trixie-slim AS build
+# Blood 0.0.19 asks for Clang 16, but what it generates needs 18 or later.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang-19 curl git lld-19 && rm -rf /var/lib/apt/lists/*
+ENV BLOOD_CC=clang-19 PATH=/opt/blood:$PATH
 ARG TARGETARCH
 # Blood is pre-alpha and changes without notice, so the version and its checksum are fixed.
 RUN set -eu; case "$TARGETARCH" in \
@@ -19,7 +20,7 @@ RUN blood pkg fetch
 COPY src ./src
 RUN blood build --release bm.main -o /tmp/bm
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 # curl reaches a summarizer model behind https.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 RUN groupadd --system --gid 8420 bm && useradd --system --uid 8420 --gid bm --home-dir /data bm && install -d -o bm -g bm /data
