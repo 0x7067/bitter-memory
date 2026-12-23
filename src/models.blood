@@ -186,6 +186,7 @@ pub fn take_chars(text: str, n: u64) -> str {
 /// The byte offset `n` scalars after byte `from`, or the end of `text`.
 pub fn char_offset(text: str, from: u64, n: u64) -> u64 {
     let bytes: [u8] = text
+    if from >= bytes.len || bytes.len - from <= n { return bytes.len }
     let at = from
     let left = n
     while at < bytes.len {

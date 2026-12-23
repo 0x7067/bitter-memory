@@ -1,7 +1,7 @@
 namespace bm.sqlite
 
 test "values, scripts, transactions and the read guard" {
-    provide { std.sys.Host, C } {
+    provide { std.sys.Host, Plain } {
         let dir = std.r#test.TempDir.with_prefix("bm-sqlite")?
         defer std.r#test.TempDir.close(move dir)?
         let c = Conn.open(dir.join("t.db"), .Create, 1000)?

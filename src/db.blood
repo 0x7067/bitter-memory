@@ -75,10 +75,21 @@ priv fn migrate(d: bm.sqlite.Conn) needs { bm.sqlite.Lib } fails { bm.Error } {
 
 /// Runs `body` with a connection to the database at `path`, which `open` has prepared.
 pub fn with<T>(path: str, body: |bm.sqlite.Conn| -> T from { body } fails E) -> T needs { bm.sqlite.Lib } fails { bm.Error, E } {
-    let d = bm.sqlite.Conn.open(path, .Create, 5000)?
-    defer d.close()
+    let d = connect(path)?
+    let done = false
+    // After a failure, start again with a new connection.
+    defer { if done { d.retire(path) } else { d.close() } }
+    let out = body(d)?
+    done = true
+    move out
+}
+
+priv fn connect(path: str) -> bm.sqlite.Conn needs { bm.sqlite.Lib } fails { bm.Error } {
+    if bm.sqlite.Conn.idle(path) is .Some(d) { return move d }
+    let d = bm.sqlite.Conn.open(path, .Create, bm.sqlite.BUSY_MS)?
+    errdefer d.close()
     d.script("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY")?
-    body(d)?
+    move d
 }
 
 // ---- storing
@@ -133,6 +144,7 @@ pub fn ingest(path: str, b: bm.Batch) -> std.json.Value needs { Store } fails { 
             // newer host or project.
             store_sessions(d, b, probes, now, deltas, replayed)?
         }?
+        d.script("PRAGMA synchronous=NORMAL")?
     }?
     bm.json.obj([("inserted", bm.json.int(inserted))])
 }
@@ -141,26 +153,69 @@ priv fn map<V>() -> std.SecureMap<str, V> needs { std.sys.Random } fails { bm.Er
     try { std.SecureMap.new()? } catch { e => fail bm.Error.io(e) }
 }
 
+/// How many events one statement may add, and how much text.
+const ROWS: u64 = 256
+const ROW_BYTES: u64 = 1_048_576
+
+/// Events that wait to be added together. SQLite writes its whole search index out before every
+/// statement that adds events, so one statement for each would leave a piece per event to merge.
+priv struct Rows {
+    /// The statement's parameters, nine for each event.
+    args: Vec<bm.sqlite.Val> = []
+    /// Which event of the batch each row is, and its time.
+    at: Vec<(u64, i64)> = []
+    /// The session of each dedupe key among them.
+    keys: std.SecureMap<str, str>
+    bytes: u64 = 0
+}
+
+/// The session that has an event with this dedupe key. `stored` finds it among those added before.
+priv fn Rows.owner(r: Rows, mut stored: bm.sqlite.Stmt, key: str) -> Option<str> needs { bm.sqlite.Lib } fails { bm.Error } {
+    if r.keys.get_view(key) is .Some(session) { return .Some(session.to_owned()) }
+    if stored.first([bm.sqlite.text(key)])? is .Some(row) { .Some(row[0].as_text()) } else { .None }
+}
+
+/// Adds the rows and what they report as used. `charge` is `bm.usage.INSERT`, prepared.
+priv fn Rows.store(mut r: Rows, d: bm.sqlite.Conn, b: bm.Batch, mut charge: bm.sqlite.Stmt) needs { bm.sqlite.Lib } fails { bm.Error } {
+    let n = r.at.len()
+    if n == 0 { return }
+    let one = "(?,?,?,?,?,?,?,?,?)"
+    let _ = d.run("INSERT INTO events(session_id,seq,dedupe_key,ts_ms,event_type,role,tool_name,content,metadata_json) VALUES$one${std.text.repeat(",$one", n - 1)}", r.args)?
+    r.args.clear()
+    // Only this transaction adds events now, so their numbers follow each other.
+    let next = d.last_rowid() - n.to_i64() + 1
+    for (i, ts) in r.at {
+        // Redaction never changes numbers or keys, so usage can come from the original.
+        bm.usage.record(mut charge, next, b.events[i].session_id, ts, b.events[i].metadata)?
+        next += 1
+    }
+    r.at.clear()
+    r.keys.clear()
+    r.bytes = 0
+}
+
 priv fn store_events(
     d: bm.sqlite.Conn, b: bm.Batch, probes: std.SecureMap<str, bool>, now: i64, mut deltas: std.SecureMap<str, Delta>, mut replayed: std.SecureMap<str, bool>,
-) -> i64 needs { bm.sqlite.Lib } fails { bm.Error } {
+) -> i64 needs { bm.sqlite.Lib, std.sys.Random } fails { bm.Error } {
     let owner = d.prepare("SELECT session_id FROM events WHERE dedupe_key=?")?
     defer owner.close()
-    let insert = d.prepare("INSERT INTO events(session_id,seq,dedupe_key,ts_ms,event_type,role,tool_name,content,metadata_json) VALUES(?,?,?,?,?,?,?,?,?)")?
-    defer insert.close()
     let charge = d.prepare(bm.usage.INSERT)?
     defer charge.close()
     let inserted: i64 = 0
-    for e in b.events {
+    let rows = Rows { keys: map<str>()? }
+    for i in 0..b.events.len() {
+        let e: view bm.Event = b.events[i]
         if probes.contains(e.session_id) { continue }
         bm.ensure(!e.session_id.is_empty() && is_event_type(e.kind), "invalid session or event type")?
-        if e.dedupe_key is .Some(key) {
+        if e.dedupe_key is .Some(given) {
+            let key = given.clone()
             bm.ensure(!key.is_empty(), "empty dedupe_key")?
-            if owner.first([bm.sqlite.text(key)])? is .Some(row) {
-                bm.ensure(row[0].as_text() == e.session_id, "dedupe key belongs to another session")?
+            if rows.owner(mut owner, key)? is .Some(session) {
+                bm.ensure(session == e.session_id, "dedupe key belongs to another session")?
                 replayed.insert(e.session_id.clone(), true)
                 continue
             }
+            rows.keys.insert(move key, e.session_id.clone())
         }
         let ts = event_ms(e.ts_ms ?? now)
         let id = bm.sqlite.text(e.session_id)
@@ -175,12 +230,19 @@ priv fn store_events(
             now_at.last_seq + 1
         }
         bm.ensure(seq > now_at.last_seq, "sequence must advance")?
-        let _ = insert.run([
-            move id, bm.sqlite.int(seq), bm.sqlite.opt_text(e.dedupe_key), bm.sqlite.int(ts), bm.sqlite.text(e.kind), bm.sqlite.text(e.role),
-            bm.sqlite.text(e.tool_name), .Text { v: bm.redact.clean(e.content) }, .Text { v: bm.redact.clean(bm.json.text(e.metadata)) },
-        ])?
-        // Redaction never changes numbers or keys, so usage can come from the original.
-        bm.usage.record(mut charge, d.last_rowid(), e.session_id, ts, e.metadata)?
+        let content = bm.redact.clean(e.content)
+        let metadata = bm.redact.clean(bm.json.text(e.metadata))
+        rows.bytes += content.len() + metadata.len()
+        rows.args.push(move id)
+        rows.args.push(bm.sqlite.int(seq))
+        rows.args.push(bm.sqlite.opt_text(e.dedupe_key))
+        rows.args.push(bm.sqlite.int(ts))
+        rows.args.push(bm.sqlite.text(e.kind))
+        rows.args.push(bm.sqlite.text(e.role))
+        rows.args.push(bm.sqlite.text(e.tool_name))
+        rows.args.push(.Text { v: move content })
+        rows.args.push(.Text { v: move metadata })
+        rows.at.push((i, ts))
         deltas.insert(e.session_id.clone(), Delta {
             last_seq: seq,
             events: now_at.events + 1,
@@ -189,7 +251,9 @@ priv fn store_events(
             last: std.num.max(now_at.last, ts),
         })
         inserted += 1
+        if rows.at.len() == ROWS || rows.bytes >= ROW_BYTES { rows.store(d, b, mut charge)? }
     }
+    rows.store(d, b, mut charge)?
     inserted
 }
 
@@ -578,6 +642,10 @@ pub fn invalidate(d: bm.sqlite.Conn, scope: str, key: str, event: Option<i64>, r
 // ---- search
 
 priv const EVENTS: str = "SELECT e.session_id,e.seq,e.event_type,e.role,e.ts_ms,s.agent,s.project,s.host,snippet(events_fts,0,'[',']','…',24) snippet,events_fts.rank rank FROM events_fts JOIN events e ON e.id=events_fts.rowid JOIN sessions s USING(session_id) WHERE events_fts MATCH ?1 AND (?2 IS NULL OR s.project=?2) AND (?3 IS NULL OR s.agent=?3) AND (?4 IS NULL OR s.host=?4) AND (?5 IS NULL OR e.ts_ms>=?5) AND (?6 IS NULL OR e.ts_ms<=?6) ORDER BY events_fts.rank LIMIT ?7"
+/// `EVENTS` without filters: finds the best rows and then reads only those. The first `+` stops
+/// SQLite from sorting all matches in memory. The second goes through the matches once more: to look
+/// each row up would expand a prefix again every time.
+priv const BEST: str = "WITH best AS MATERIALIZED (SELECT rowid AS id,rank AS score FROM events_fts WHERE events_fts MATCH ?1 ORDER BY +rank LIMIT ?2) SELECT e.session_id,e.seq,e.event_type,e.role,e.ts_ms,s.agent,s.project,s.host,snippet(events_fts,0,'[',']','…',24) snippet,best.score rank FROM events_fts CROSS JOIN best ON best.id=+events_fts.rowid CROSS JOIN events e ON e.id=best.id CROSS JOIN sessions s USING(session_id) WHERE events_fts MATCH ?1 ORDER BY best.score"
 priv const EPISODES: str = "SELECT e.*,s.agent,s.project,s.host,snippet(episodes_fts,-1,'[',']','…',24) snippet,episodes_fts.rank rank FROM episodes_fts JOIN episodes e ON e.id=episodes_fts.rowid JOIN sessions s USING(session_id) WHERE episodes_fts MATCH ?1 AND (?2 IS NULL OR s.project=?2) AND (?3 IS NULL OR s.agent=?3) AND (?4 IS NULL OR s.host=?4) AND (?5 IS NULL OR s.last_event_at>=?5) AND (?6 IS NULL OR s.started_at<=?6) ORDER BY episodes_fts.rank LIMIT ?7"
 priv const SESSIONS: str = "SELECT s.*,snippet(sessions_fts,-1,'[',']','…',24) snippet,sessions_fts.rank rank FROM sessions_fts JOIN sessions s ON s.rowid=sessions_fts.rowid WHERE sessions_fts MATCH ?1 AND (?2 IS NULL OR s.project=?2) AND (?3 IS NULL OR s.agent=?3) AND (?4 IS NULL OR s.host=?4) AND (?5 IS NULL OR s.last_event_at>=?5) AND (?6 IS NULL OR s.started_at<=?6) ORDER BY sessions_fts.rank LIMIT ?7"
 
@@ -593,6 +661,10 @@ priv fn search(d: bm.sqlite.Conn, a: std.json.Value) -> std.json.Value needs { b
         bm.sqlite.text(asked), word(a, "project")?, word(a, "agent")?, word(a, "host")?, number(a, "from_ts")?, number(a, "to_ts")?,
         bm.sqlite.uint(std.num.min(bm.json.want_uint(a, "limit")? ?? 30, 500)),
     ]
+    if sql == EVENTS && args[1].is_null() && args[2].is_null() && args[3].is_null() && args[4].is_null() && args[5].is_null() {
+        sql = BEST
+        args = [args[0].clone(), args[6].clone()]
+    }
     let hits: Vec<std.json.Value> = try { d.objects(sql, args)? } catch {
         // Not valid search syntax, so look for its words instead.
         _ => {

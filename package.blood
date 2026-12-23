@@ -11,6 +11,8 @@ Package {
             c_flags: [
                 "-O2",
                 "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+                // Counting allocations takes one lock for the whole process each time.
+                "-DSQLITE_DEFAULT_MEMSTATUS=0",
                 "-DSQLITE_ENABLE_API_ARMOR",
                 "-DSQLITE_ENABLE_COLUMN_METADATA",
                 "-DSQLITE_ENABLE_DBSTAT_VTAB",

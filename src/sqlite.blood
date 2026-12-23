@@ -10,7 +10,7 @@ pub shareable extern service C {
     fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
     fn errmsg(db: u64) -> u64 = "sqlite3_errmsg";
     fn extended_errcode(db: u64) -> i32 = "sqlite3_extended_errcode";
-    fn prepare(db: u64, sql: std.ffi.CStr, len: i32, mut st: u64, mut tail: u64) -> i32 = "sqlite3_prepare_v2";
+    fn prepare(db: u64, sql: u64, len: i32, mut st: u64, mut tail: u64) -> i32 = "sqlite3_prepare_v2";
     fn step(st: u64) -> i32 = "sqlite3_step";
     fn reset(st: u64) -> i32 = "sqlite3_reset";
     fn finalize(st: u64) -> i32 = "sqlite3_finalize";
@@ -30,6 +30,7 @@ pub shareable extern service C {
     fn changes(db: u64) -> i64 = "sqlite3_changes64";
     fn last_rowid(db: u64) -> i64 = "sqlite3_last_insert_rowid";
     fn autocommit(db: u64) -> i32 = "sqlite3_get_autocommit";
+    fn release_memory(db: u64) -> i32 = "sqlite3_db_release_memory";
     fn malloc(n: u64) -> u64 = "sqlite3_malloc64";
     fn free(p: u64) = "sqlite3_free";
     fn limit(db: u64, id: i32, value: i32) -> i32 = "sqlite3_limit";
@@ -37,6 +38,7 @@ pub shareable extern service C {
     fn authorizer(db: u64, call: std.ffi.CFn<fn(u64, i32, u64, u64, u64, u64) -> i32>, ctx: u64) -> i32 = "sqlite3_set_authorizer";
     fn text_len(at: u64) -> u64 = "strlen";
     fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+    fn copy_text(to: u64, @ptr text: [u8], n: u64) -> u64 = "memcpy";
     fn copy_in(to: u64, mut from: u64, n: u64) -> u64 = "memcpy";
     @c_symbol("bm_sqlite_deadline")
     fn deadline_call() -> std.ffi.CFn<fn(u64) -> i32>
@@ -45,12 +47,67 @@ pub shareable extern service C {
 }
 
 /// What a function that talks to the database needs.
-pub bundle Lib = { C }
+pub bundle Lib = { C, Pool }
+/// Opens and closes a connection for every use.
+pub bundle Plain = { C, NoPool }
+
+/// What the threads of a server share.
+pub shareable service Pool {
+    /// A connection to the database at `path` that is still open from an earlier use. Opening one
+    /// reads the whole schema, and closing the last one removes the write-ahead log, which
+    /// together cost far more than a small request.
+    fn take(path: str) -> Option<u64>;
+    /// Answers whether it took the connection.
+    fn keep(path: str, conn: u64) -> bool;
+    /// Closes all connections that nobody uses.
+    fn clear();
+    /// Waits until no other thread writes, or answers `false` after `BUSY_MS`. SQLite would sleep
+    /// and try again instead.
+    fn start_writing() -> bool;
+    fn stop_writing();
+}
+
+pub layer NoPool: Pool {
+    fn take(_path: str) -> Option<u64> { .None }
+    fn keep(_path: str, _conn: u64) -> bool { false }
+    fn clear() {}
+    fn start_writing() -> bool { true }
+    fn stop_writing() {}
+}
+
+struct Idle { conns: Vec<u64> = [] }
+
+/// Serves the one database at `path`.
+pub layer Pooled(path: str): Pool needs { C } {
+    let idle: std.sync.Shared<std.sync.Mutex<Idle>> = std.sync.Shared.new_mutex<Idle>(Idle {})
+    let writer: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn take(asked: str) -> Option<u64> {
+        if asked != path { return .None }
+        std.sync.Shared.with_mutex<Idle, Option<u64>>(idle, |mut s: Idle| -> Option<u64> { s.conns.try_pop() })
+    }
+    fn keep(given: str, conn: u64) -> bool {
+        if given != path { return false }
+        // A connection keeps the pages it read. The system has them too, and only once.
+        let _ = C.release_memory(conn)
+        std.sync.Shared.with_mutex<Idle, ()>(idle, |mut s: Idle| -> () { s.conns.push(conn) })
+        true
+    }
+    fn clear() {
+        let all = std.sync.Shared.with_mutex<Idle, Vec<u64>>(idle, |mut s: Idle| -> Vec<u64> { std.mem.replace(mut s.conns, []) })
+        for h in all { let _ = C.close(h) }
+    }
+    fn start_writing() -> bool { writer.acquire_timeout(1, std.time.millis(BUSY_MS.to_i64())) }
+    fn stop_writing() { writer.release(1) }
+}
 
 priv const ROW: i32 = 100
 priv const DONE: i32 = 101
 priv const TRANSIENT: i64 = -1
+priv const BUSY: i32 = 5
 pub const INTERRUPTED: i32 = 9
+/// How long a write waits for others to finish.
+pub const BUSY_MS: i32 = 5000
 
 pub linear struct Conn { priv h: u64 }
 pub linear struct Stmt { priv h: u64, priv db: u64 }
@@ -146,17 +203,34 @@ pub fn Conn.close(move c: Conn) needs { Lib } {
     let _ = C.close(h)
 }
 
+/// An open connection to the database at `path`, if there is one.
+pub fn Conn.idle(path: str) -> Option<Conn> needs { Lib } {
+    if Pool.take(path) is .Some(h) { .Some(Conn { h }) } else { .None }
+}
+
+/// Keeps `c` for the next use of the database at `path`, or closes it.
+pub fn Conn.retire(move c: Conn, path: str) needs { Lib } {
+    // Closing would end a transaction that only gave its reads one snapshot.
+    c.rollback()
+    let Conn { h } = move c
+    if !Pool.keep(path, h) { let _ = C.close(h) }
+}
+
 /// Compiles the first statement of `sql`; `rest` is where the next one starts.
 priv fn compile(db: u64, sql: str, mut rest: u64) -> Stmt needs { Lib } fails { bm.Error } {
+    bm.ensure(!sql.contains("\0"), "SQL contains a NUL byte")?
+    // Short text can move while a call runs, and `tail` points into the text.
+    let from = C.malloc(sql.len() + 1)
+    bm.ensure(from != 0, "out of memory")?
+    defer C.free(from)
+    let _ = C.copy_text(from, sql, sql.len())
+    let end: [u8; 1] = [0]
+    let _ = C.copy_text(from + sql.len(), end, 1)
     let h: u64 = 0
-    let rc: i32 = provide { std.mem.Arena } {
-        let z = try { std.ffi.CStr.from_str(sql)? } catch { std.Malformed { .. } => fail bm.refused("SQL contains a NUL byte") }
-        let tail: u64 = 0
-        let code = C.prepare(db, z, -1, mut h, mut tail)
-        rest = if tail == 0 { sql.len() } else { tail - z.as_ptr() }
-        code
-    }
+    let tail: u64 = 0
+    let rc = C.prepare(db, from, sql.len().to_i32() + 1, mut h, mut tail)
     if rc != 0 { fail fault(db) }
+    rest = if tail == 0 { sql.len() } else { tail - from }
     Stmt { h, db }
 }
 
@@ -180,7 +254,7 @@ priv fn trailing_statement(db: u64, sql: str, from: u64) -> bool needs { Lib } f
     let at = from
     while at < sql.len() {
         let rest: u64 = 0
-        let next = compile(db, sql[at..sql.len()], mut rest)?
+        let next = compile(db, sql[at..sql.len()].clone(), mut rest)?
         let found = next.h != 0
         Stmt.close(move next)
         if found { return true }
@@ -326,7 +400,7 @@ pub fn Conn.script(c: Conn, sql: str) needs { Lib } fails { bm.Error } {
     let at: u64 = 0
     while at < sql.len() {
         let rest: u64 = 0
-        let st = compile(c.h, sql[at..sql.len()], mut rest)?
+        let st = compile(c.h, sql[at..sql.len()].clone(), mut rest)?
         defer Stmt.close(move st)
         if st.h != 0 { while st.next()? {} }
         if rest == 0 { break }
@@ -338,6 +412,8 @@ pub fn Conn.last_rowid(c: Conn) -> i64 needs { Lib } { C.last_rowid(c.h) }
 
 /// Runs `body` in one transaction: commits when it returns, rolls back when it fails.
 pub fn Conn.write<T>(c: Conn, body: || -> T from { body } fails E) -> T needs { Lib } fails { bm.Error, E } {
+    if !Pool.start_writing() { fail bm.Error { fault: .Sqlite { code: BUSY }, msg: "database is locked" } }
+    defer Pool.stop_writing()
     c.script("BEGIN IMMEDIATE")?
     errdefer c.rollback()
     let out = body()?

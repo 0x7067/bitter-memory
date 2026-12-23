@@ -26,7 +26,7 @@ priv fn shown(c: Client, now: i64) -> Option<str> needs { std.sys.Fs, std.sys.Cl
 priv fn is_fresh(c: Client, now: i64) -> bool needs { std.sys.Fs, std.sys.Clock } { if c.read_snapshot_at("fixture", now) is .Some(s) { s.fresh } else { false } }
 
 test "remote deadlines use the client's clock and never last longer" {
-    provide { std.sys.Host, sqlite.C } {
+    provide { std.sys.Host, sqlite.Plain } {
         let sampled: i64 = 1_000_000
         for offset in [-300_000i64, 300_000i64] {
             let observed = sampled + offset + 100
@@ -53,7 +53,7 @@ test "remote facts without a safe deadline are dropped" {
 }
 
 test "a warm snapshot drops facts at the moment they expire" {
-    provide { std.sys.Host, sqlite.C } {
+    provide { std.sys.Host, sqlite.Plain } {
         fixture() { c, _dir =>
             c.write_snapshot("fixture", entries(10_000), 9_000)?
             assert shown(c, 9_999) == .Some("$TEMPORARY$DURABLE") && is_fresh(c, 9_999)
@@ -65,7 +65,7 @@ test "a warm snapshot drops facts at the moment they expire" {
 }
 
 test "snapshots without client deadlines are not read" {
-    provide { std.sys.Host, sqlite.C } {
+    provide { std.sys.Host, sqlite.Plain } {
         fixture() { c, _dir =>
             let path = c.snapshot_path("fixture")
             assert path.ends_with(".v3.json")
@@ -78,7 +78,7 @@ test "snapshots without client deadlines are not read" {
 }
 
 test "a refresh that fails shows the snapshot without its expired facts" {
-    provide { std.sys.Host, sqlite.C } {
+    provide { std.sys.Host, sqlite.Plain } {
         fixture() { c, dir =>
             // Opening a directory as the database fails without any network.
             let broken = Client { config: c.config.clone() }
@@ -90,7 +90,7 @@ test "a refresh that fails shows the snapshot without its expired facts" {
 }
 
 test "snapshots go by when they were written and by the credentials" {
-    provide { std.sys.Host, sqlite.C } {
+    provide { std.sys.Host, sqlite.Plain } {
         fixture() { c, _dir =>
             c.write_snapshot("fixture", entries(9_223_372_036_854_775_807), 1)?
             assert c.read_snapshot("fixture") is .None
@@ -108,7 +108,7 @@ priv fn line(key: str, kind: str) -> str { "{\"event\":{\"event_type\":\"$kind\"
 priv fn why(r: Result<u64, Error>) -> str { match r { .Ok(n) => "sent $n", .Err(e) => e.msg.clone() } }
 
 test "damaged spool files stay without holding back valid ones" {
-    provide { std.sys.Host, sqlite.C } {
+    provide { std.sys.Host, sqlite.Plain } {
         fixture() { c, _dir =>
             let put = "${c.config.spool_dir}/"
             let damaged = "${line("partial", "user_message")}\n{"
@@ -129,7 +129,7 @@ test "damaged spool files stay without holding back valid ones" {
 }
 
 test "a replayed event does not suppress a later session update" {
-    provide { std.sys.Host, sqlite.C } {
+    provide { std.sys.Host, sqlite.Plain } {
         fixture() { c, _dir =>
             let event = line("one", "system_note")
             files.replace(files.join(c.config.spool_dir, "0.jsonl"), event)?
@@ -156,7 +156,7 @@ priv layer Refusing: wire.Routes {
 }
 
 test "a refused refresh and an unacknowledged batch keep nothing and lose nothing" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sqlite.C } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sqlite.Plain } {
         fixture() { c, _dir =>
             let fd = wire.listen(std.sys.SocketAddr.localhost(0))?
             defer std.sys.Net.close_quiet(move fd)

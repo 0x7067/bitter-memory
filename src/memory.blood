@@ -6,8 +6,10 @@ pub shareable extern service Malloc {
     fn set(option: i32, value: i32) -> i32 = "mallopt";
 }
 
-/// Free memory of at least this many bytes goes back to the system.
-const KEEP: i32 = 8_388_608
+/// Free memory at the end of a thread's heap goes back to the system once it is this large.
+const TRIM: i32 = 1_048_576
+/// Blocks of at least this size come straight from the system and go straight back.
+const DIRECT: i32 = 8_388_608
 
 /// Makes glibc give free memory back as it goes. Blood tells it to keep up to 64 MiB per thread,
 /// which suits a compiler, not a server whose threads each answer a large request now and then.
@@ -16,7 +18,7 @@ const KEEP: i32 = 8_388_608
 pub fn give_back() needs { Malloc } {
     if std.os.linux() {
         // M_TRIM_THRESHOLD and M_MMAP_THRESHOLD.
-        let _ = Malloc.set(-1, KEEP)
-        let _ = Malloc.set(-3, KEEP)
+        let _ = Malloc.set(-1, TRIM)
+        let _ = Malloc.set(-3, DIRECT)
     }
 }

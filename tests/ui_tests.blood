@@ -10,6 +10,10 @@ priv fn lake(sessions: str, events: str, body: |str| -> () from { body } fails E
     body(path)?
 }
 
+priv fn shown(path: str, id: str, known: Option<str> = .None) -> std.json.Value needs { View } fails { bm.Error } {
+    bm.json.parse(std.text.join(conversation(path, id, known)?, ""))?
+}
+
 /// The value at `keys`, as JSON, or `-` when there is none. A number in `keys` is a list index.
 priv fn pick(v: std.json.Value, keys: str) -> str {
     let here = v.clone()
@@ -64,18 +68,18 @@ test "prompts are separated from harness text" {
 }
 
 test "parallel results pair by ID even out of order" {
-    provide { std.sys.Host, bm.sqlite.C, TitlesInMemory } {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
         let events = joined([
             bash("a", "slow"), bash("b", "fast"),
             event("tool_result", 2000, "Exit code 1\nno", ",\"metadata\":{\"message\":{\"content\":[{\"tool_use_id\":\"b\",\"content\":\"quoted \\\"tool_use_id\\\":\\\"a\\\"\"}]}}"),
             event("tool_result", 9000, "done", ",\"metadata\":{\"message\":{\"content\":[{\"tool_use_id\":\"a\"}]}}"),
         ])
-        lake(ONE, events) { path => assert column(session(path, "s")?, ["text", "end", "failed"]) == "\"slow\" 9000 -; \"fast\" 2000 true" }?
+        lake(ONE, events) { path => assert column(shown(path, "s")?, ["text", "end", "failed"]) == "\"slow\" 9000 -; \"fast\" 2000 true" }?
     }
 }
 
 test "results that follow text in one record keep their calls" {
-    provide { std.sys.Host, bm.sqlite.C, TitlesInMemory } {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
         let events = joined([
             bash("a", "a"), bash("b", "b"),
             event("user_message", 2000, "both are back", ",\"metadata\":{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"both are back\"},{\"type\":\"tool_result\",\"tool_use_id\":\"b\",\"is_error\":true},{\"type\":\"tool_result\",\"tool_use_id\":\"a\"}]}}"),
@@ -85,14 +89,14 @@ test "results that follow text in one record keep their calls" {
         ])
         lake(ONE, events) { path =>
             // An output whose call was never saved still has a row to link to.
-            assert column(session(path, "s")?, ["kind", "out", "failed"]) == "\"tool\" \"from a\" -; \"tool\" \"from b\" true; \"user\" - -; \"note\" - -"
-            assert pick(session(path, "s")?, "items.3.text") == "\"from nowhere\""
+            assert column(shown(path, "s")?, ["kind", "out", "failed"]) == "\"tool\" \"from a\" -; \"tool\" \"from b\" true; \"user\" - -; \"note\" - -"
+            assert pick(shown(path, "s")?, "items.3.text") == "\"from nowhere\""
         }?
     }
 }
 
 test "OpenCode results follow their completed call" {
-    provide { std.sys.Host, bm.sqlite.C, TitlesInMemory } {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
         let events: Vec<str> = []
         for (command, status, ts, out) in [
             ("slow", "running", 1000i64, ""), ("fast", "running", 1000i64, ""), ("fast", "completed", 2000i64, "fast out"),
@@ -102,7 +106,7 @@ test "OpenCode results follow their completed call" {
             if out != "" { events.push(event("tool_result", ts, out, ",\"metadata\":{\"origin\":\"r\"}")) }
         }
         lake(ONE, joined(events)) { path =>
-            assert column(session(path, "s")?, ["text", "out", "end"]) == "\"slow\" \"slow out\" 90000; \"fast\" \"fast out\" 2000; \"saved once\" \"no timing\" -"
+            assert column(shown(path, "s")?, ["text", "out", "end"]) == "\"slow\" \"slow out\" 90000; \"fast\" \"fast out\" 2000; \"saved once\" \"no timing\" -"
         }?
     }
 }
@@ -116,7 +120,7 @@ priv fn saved(kind: str, content: str, ts: i64, id: str) -> str {
 }
 
 test "an imported copy joins the live call" {
-    provide { std.sys.Host, bm.sqlite.C, TitlesInMemory } {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
         let ls = "{\"command\":\"ls\"}"
         let events = joined([
             live("running", 1000), live("completed", 2000), live("running", 30000), live("completed", 31000), live("running", 60000, "\"named\""),
@@ -125,35 +129,35 @@ test "an imported copy joins the live call" {
             saved("tool_call", ls, 59900, "named"), saved("tool_result", "third", 59900, "named"),
         ])
         lake(ONE, events) { path =>
-            assert column(session(path, "s")?, ["seq", "out", "end"]) == "1 \"first\" 1600; 3 \"second\" 30600; 5 \"third\" 60600"
+            assert column(shown(path, "s")?, ["seq", "out", "end"]) == "1 \"first\" 1600; 3 \"second\" 30600; 5 \"third\" 60600"
         }?
     }
 }
 
 test "parts of one result stay with their call" {
-    provide { std.sys.Host, bm.sqlite.C, TitlesInMemory } {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
         let events = joined([
             bash("a", "a"), bash("b", "b"),
             event("tool_result", 2000, "one", ",\"metadata\":{\"message\":{\"toolCallId\":\"b\"}}"),
             event("tool_result", 2000, "two", ",\"metadata\":{\"origin\":\"r\"}"),
         ])
-        lake(ONE, events) { path => assert column(session(path, "s")?, ["result", "rest"]) == "- -; 3 [4]" }?
+        lake(ONE, events) { path => assert column(shown(path, "s")?, ["result", "rest"]) == "- -; 3 [4]" }?
     }
 }
 
 test "a prompt sent twice shows twice" {
-    provide { std.sys.Host, bm.sqlite.C, TitlesInMemory } {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
         let hook = ",\"metadata\":{\"cwd\":\"/x\",\"hook_event_name\":\"UserPromptSubmit\"}"
         let events = joined([
             event("user_message", 1000, "continue", hook), event("user_message", 1001, "continue"), event("assistant_message", 5000, "ok"),
             event("user_message", 20000, "continue", hook), event("user_message", 20001, "continue"),
         ])
-        lake(ONE, events) { path => assert column(session(path, "s")?, ["seq"]) == "1; 3; 4" }?
+        lake(ONE, events) { path => assert column(shown(path, "s")?, ["seq"]) == "1; 3; 4" }?
     }
 }
 
 test "a page of probes does not hide older sessions" {
-    provide { std.sys.Host, bm.sqlite.C, TitlesInMemory } {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
         let all: Vec<str> = ["{\"session_id\":\"real\",\"host\":\"h\",\"agent\":\"claude\",\"title\":\"Real\"}"]
         let events: Vec<str> = ["{\"session_id\":\"real\",\"event_type\":\"user_message\",\"ts_ms\":1000,\"content\":\"hello\"}"]
         for i in 0..5 {
@@ -168,20 +172,20 @@ test "a page of probes does not hide older sessions" {
 }
 
 test "calls without arguments or a name still have a text and a label" {
-    provide { std.sys.Host, bm.sqlite.C, TitlesInMemory } {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
         let events = joined([event("tool_call", 1000, "{\"id\":\"a\",\"name\":\"Poll\",\"input\":{}}", ",\"tool_name\":\"Poll\""), event("tool_call", 2000, "{}")])
-        lake(ONE, events) { path => assert column(session(path, "s")?, ["text", "label"]) == "\"\" \"Poll\"; \"\" \"tool\"" }?
+        lake(ONE, events) { path => assert column(shown(path, "s")?, ["text", "label"]) == "\"\" \"Poll\"; \"\" \"tool\"" }?
     }
 }
 
 test "hook copies collapse but later repeats stay" {
-    provide { std.sys.Host, bm.sqlite.C, TitlesInMemory } {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
         let events = joined([
             event("user_message", 1000, "continue"), event("user_message", 1100, "continue"), event("system_note", 1200, "{}"),
             event("assistant_message", 2000, "{\"signature\":\"x\",\"thinking\":\"hm\"}"), event("user_message", 500000, "continue"),
         ])
         lake(ONE, events) { path =>
-            let v = session(path, "s")?
+            let v = shown(path, "s")?
             assert column(v, ["kind"]) == "\"user\"; \"thinking\"; \"user\""
             assert pick(v, "hidden") == "2" && pick(v, "session.title") == "\"continue\""
         }?
@@ -189,7 +193,7 @@ test "hook copies collapse but later repeats stay" {
 }
 
 test "subagents nest under parents and orphans stay visible" {
-    provide { std.sys.Host, bm.sqlite.C, TitlesInMemory } {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
         let all = "[{\"session_id\":\"p\",\"host\":\"h\",\"agent\":\"codex\"},{\"session_id\":\"c\",\"host\":\"h\",\"agent\":\"codex\",\"metadata\":{\"parent_session_id\":\"p\"}},{\"session_id\":\"o\",\"host\":\"h\",\"agent\":\"codex\",\"metadata\":{\"parent_session_id\":\"gone\"}}]"
         let call = "{\"arguments\":\"{\\\"task_name\\\":\\\"check_locks\\\"}\"}"
         let events = joined([
@@ -199,26 +203,40 @@ test "subagents nest under parents and orphans stay visible" {
         lake(all, "${events[0..events.len() - 1]},$more]") { path =>
             let roots = sessions(path, Sessions {})?
             assert count(roots, "sessions") == 2 && pick(roots, "sessions.0.session_id") == "\"p\"" && pick(roots, "sessions.1.session_id") == "\"o\""
-            let v = session(path, "p")?
+            let v = shown(path, "p")?
             assert pick(v, "children.0.session_id") == "\"c\"" && pick(v, "children.0.title") == "\"check locks\""
         }?
     }
 }
 
 test "unchanged sessions return early and search marks matches" {
-    provide { std.sys.Host, bm.sqlite.C, TitlesInMemory } {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
         lake(ONE, joined([event("user_message", 1000, "tune the llama-swap [cache]")])) { path =>
-            let version: Option<str> = .Some(bm.json.field(session(path, "s")?, ["version"]))
-            assert pick(session(path, "s", version)?, "unchanged") == "true"
+            let version: Option<str> = .Some(bm.json.field(shown(path, "s")?, ["version"]))
+            assert pick(shown(path, "s", version)?, "unchanged") == "true"
             // A summary adds no event, but the page has something new to show.
             bm.db.with(path) { d => d.script("UPDATE sessions SET summary='tuned',summary_through_seq=1")? }?
-            assert pick(session(path, "s", version)?, "session.summary") == "\"tuned\""
+            assert pick(shown(path, "s", version)?, "session.summary") == "\"tuned\""
             assert match_query("llama-swap ca") == "\"llama\" \"swap\" \"ca\""
             assert count(find(path, "llama-sw cach")?, "events") == 0
             let hits = find(path, "llama-swap cach")?
             assert pick(hits, "events.0.seq") == "1"
             assert pick(hits, "events.0.snippet").contains("[\\u0001cache\\u0002]")
             assert pick(usage(path, .None)?, "sources.0.host") == "\"h\""
+        }?
+    }
+}
+
+test "a long conversation arrives whole, in parts" {
+    provide { std.sys.Host, bm.sqlite.Plain, TitlesInMemory } {
+        let events: Vec<str> = []
+        for i in 0i64..60 { events.push(event("assistant_message", 1000 + i, "$i \"${std.text.repeat("é\n", 3000)}")) }
+        lake(ONE, joined(events)) { path =>
+            let parts = conversation(path, "s")?
+            assert parts.len() > 2
+            let v = shown(path, "s")?
+            assert count(v, "items") == 60 && pick(v, "items.59.seq") == "60" && pick(v, "items.0.more") == "true" && pick(v, "hidden") == "0"
+            assert bm.json.text(bm.json.parse(std.text.join(parts, ""))?) == std.text.join(parts, "")
         }?
     }
 }

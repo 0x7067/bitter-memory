@@ -18,6 +18,7 @@ const TITLE_CHARS: u64 = 140
 
 /// The first `max` characters of `s`, marked when that cuts something off.
 fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
     let end = bm.char_offset(s, 0, max)
     if end == s.len() { s.clone() } else { "${s[0..end]}…" }
 }
@@ -292,21 +293,27 @@ struct Item {
     failed: bool = false
 }
 
-priv fn Item.into_json(move x: Item) -> std.json.Value {
-    let f: Vec<(str, std.json.Value)> = [
-        ("seq", bm.json.int(x.seq)), ("ts", bm.json.int(x.ts)), ("kind", bm.json.s(x.kind)), ("text", .Str { value: move x.text }), ("label", .Str { value: move x.label }),
-    ]
-    if x.more { f.push(("more", bm.json.bool(true))) }
-    if x.end is .Some(n) { f.push(("end", bm.json.int(n))) }
-    if x.result is .Some(n) { f.push(("result", bm.json.int(n))) }
-    if !x.rest.is_empty() {
-        let all: Vec<std.json.Value> = []
-        for n in x.rest { all.push(bm.json.int(n)) }
-        f.push(("rest", bm.json.list(move all)))
+/// Appends the item as JSON, with its keys in order.
+priv fn Item.encode(x: Item, mut to: str) {
+    to.push("{")
+    if x.end is .Some(n) { to.push("\"end\":$n,") }
+    if x.failed { to.push("\"failed\":true,") }
+    to.push("\"kind\":\"${x.kind}\",\"label\":")
+    bm.json.push_str(mut to, x.label)
+    if x.more { to.push(",\"more\":true") }
+    if !x.out.is_empty() {
+        to.push(",\"out\":")
+        bm.json.push_str(mut to, x.out)
     }
-    if !x.out.is_empty() { f.push(("out", .Str { value: move x.out })) }
-    if x.failed { f.push(("failed", bm.json.bool(true))) }
-    bm.json.obj(move f)
+    if !x.rest.is_empty() {
+        to.push(",\"rest\":[")
+        for i in 0..x.rest.len() { to.push(if i > 0 { ",${x.rest[i]}" } else { "${x.rest[i]}" }) }
+        to.push("]")
+    }
+    if x.result is .Some(n) { to.push(",\"result\":$n") }
+    to.push(",\"seq\":${x.seq},\"text\":")
+    bm.json.push_str(mut to, x.text)
+    to.push(",\"ts\":${x.ts}}")
 }
 
 priv struct Row {
@@ -544,15 +551,14 @@ priv fn Outline.push(mut o: Outline, r: Row) {
 }
 
 /// The items of session `id` by time, and how many events have none.
-priv fn outline(d: bm.sqlite.Conn, id: str) -> (std.json.Value, u64) needs { bm.sqlite.Lib, std.sys.Random } fails { bm.Error } {
+priv fn outline(d: bm.sqlite.Conn, id: str) -> (Vec<Item>, u64) needs { bm.sqlite.Lib, std.sys.Random } fails { bm.Error } {
     // Harness notes are the bulk of a session and never show, so leave out their text. A prompt's
     // metadata matters only when tool results follow in the same record.
     let st = d.prepare("SELECT seq,ts_ms,event_type,tool_name,
             CASE WHEN event_type='system_note' THEN '' ELSE content END,
             CASE WHEN event_type IN ('tool_call','tool_result') OR (event_type='user_message'
                 AND instr(metadata_json,'\"type\":\"tool_result\"')>0) THEN metadata_json ELSE '' END,
-            event_type='user_message'
-                AND instr(substr(metadata_json,1,4000),'\"hook_event_name\":')>0
+            CASE WHEN event_type='user_message' THEN instr(substr(metadata_json,1,4000),'\"hook_event_name\":')>0 ELSE 0 END
          FROM events WHERE session_id=? ORDER BY seq")?
     defer st.close()
     st.bind([bm.sqlite.text(id)])?
@@ -569,9 +575,7 @@ priv fn outline(d: bm.sqlite.Conn, id: str) -> (std.json.Value, u64) needs { bm.
         let c = a.ts.cmp(b.ts)
         if c is .Equal { a.seq.cmp(b.seq) } else { c }
     }
-    let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
-    for x in move items { out.push(x.into_json()) }
-    (bm.json.list(move out), hidden)
+    (move items, hidden)
 }
 
 // ---- titles
@@ -725,9 +729,13 @@ priv fn page(d: bm.sqlite.Conn, p: Sessions, limit: i64, offset: i64, mut found:
     more
 }
 
-/// Session `id` with its conversation. `known` is the `version` the caller already has: an
-/// unchanged session returns early.
-pub fn session(path: str, id: str, known: Option<str> = .None) -> std.json.Value needs { View } fails { bm.Error } {
+/// How much JSON goes into one part of a conversation, and the room for a last item above that.
+const PART: u64 = 65_536
+const SPARE: u64 = 8_192
+
+/// Session `id` with its conversation, as JSON in parts. `known` is the `version` the caller
+/// already has: an unchanged session returns early.
+pub fn conversation(path: str, id: str, known: Option<str> = .None) -> Vec<str> needs { View } fails { bm.Error } {
     bm.db.with(path) { d =>
         // One snapshot, so the header and the conversation agree while events arrive.
         d.script("BEGIN")?
@@ -743,17 +751,28 @@ pub fn session(path: str, id: str, known: Option<str> = .None) -> std.json.Value
                     WHERE event_count>0 AND $PARENT=?1)
              FROM sessions s WHERE s.session_id=?1", [key.clone()])?.as_text()
         if known is .Some(have) && have == version {
-            return bm.json.obj([("now", bm.json.int(bm.now_ms())), ("unchanged", bm.json.bool(true))])
+            return [bm.json.text(bm.json.obj([("now", bm.json.int(bm.now_ms())), ("unchanged", bm.json.bool(true))]))]
         }
         let children = add_titles(d, d.objects("SELECT session_id,host,agent,title,started_at,last_event_at,event_count,turn_count,
             json_extract(metadata_json,'$$.thread_source') source
             FROM sessions WHERE event_count>0 AND $PARENT=? ORDER BY started_at LIMIT 200", [key.clone()])?)?
         name_children(d, id, mut children)?
         let (items, hidden) = outline(d, id)?
-        bm.json.obj([
-            ("now", bm.json.int(bm.now_ms())), ("version", bm.json.s(version)), ("session", add_titles(d, found)?[0].clone()),
-            ("children", bm.json.list(children)), ("items", move items), ("hidden", bm.json.uint(hidden)),
-        ])
+        let session = add_titles(d, found)?[0].clone()
+        let out: Vec<str> = []
+        let part = std.text.with_capacity(PART + SPARE)
+        part.push("{\"children\":${bm.json.text(bm.json.list(children))},\"hidden\":$hidden,\"items\":[")
+        let first = true
+        // Each item goes as soon as it is written, so there is never a second copy of them all.
+        for x in move items {
+            if !first { part.push(",") }
+            first = false
+            x.encode(mut part)
+            if part.len() >= PART { out.push(std.mem.replace(mut part, std.text.with_capacity(PART + SPARE))) }
+        }
+        part.push("],\"now\":${bm.now_ms()},\"session\":${bm.json.text(session)},\"version\":${bm.json.text(bm.json.s(version))}}")
+        out.push(move part)
+        out
     }?
 }
 
@@ -810,6 +829,7 @@ pub fn find(path: str, q: str) -> std.json.Value needs { View } fails { bm.Error
     let query = match_query(bm.text.trim(q).to_owned())
     if query.is_empty() { return bm.json.obj([("sessions", bm.json.list([])), ("events", bm.json.list([]))]) }
     bm.db.with(path) { d =>
+        d.script("BEGIN")?
         // Control characters mark matches, since code is full of brackets.
         let sessions = d.objects("SELECT s.session_id,s.agent,s.host,s.project,s.title,s.last_event_at,s.event_count,
             snippet(sessions_fts,-1,char(1),char(2),'…',18) snippet
@@ -818,15 +838,21 @@ pub fn find(path: str, q: str) -> std.json.Value needs { View } fails { bm.Error
          ORDER BY sessions_fts.rank LIMIT 8", [bm.sqlite.text(query)])?
         // People look for what was said, and recently. Rank is negative, so scale it: prompts and
         // replies weigh more, and 90 days halves a match.
-        let hits = d.objects("SELECT e.session_id,e.seq,e.event_type,e.tool_name,e.ts_ms,s.agent,s.host,s.project,
-            s.title,s.event_count,snippet(events_fts,0,char(1),char(2),'…',22) snippet
-         FROM events_fts JOIN events e ON e.id=events_fts.rowid JOIN sessions s USING(session_id)
+        let best = d.rows("SELECT e.id FROM events_fts JOIN events e ON e.id=events_fts.rowid
          WHERE events_fts MATCH ?1 AND e.event_type<>'system_note'
          ORDER BY events_fts.rank
             * CASE e.event_type WHEN 'user_message' THEN 2.0 WHEN 'assistant_message' THEN 1.6
                 WHEN 'tool_call' THEN 1.1 ELSE 1.0 END
             / (1.0+max(0,?2-e.ts_ms)/7776000000.0)
          LIMIT 80", [bm.sqlite.text(query), bm.sqlite.int(bm.now_ms())])?
+        let ids: Vec<str> = []
+        for r in best { ids.push("${r[0].as_int()}") }
+        // The best rows in a second pass, as each statement holds every match of a prefix.
+        let hits = d.objects("WITH best AS MATERIALIZED (SELECT value AS id,key AS place FROM json_each(?2)) SELECT e.session_id,e.seq,e.event_type,e.tool_name,e.ts_ms,s.agent,s.host,s.project,
+            s.title,s.event_count,snippet(events_fts,0,char(1),char(2),'…',22) snippet
+         FROM events_fts CROSS JOIN best ON best.id=+events_fts.rowid CROSS JOIN events e ON e.id=best.id
+            CROSS JOIN sessions s USING(session_id)
+         WHERE events_fts MATCH ?1 ORDER BY best.place", [bm.sqlite.text(query), bm.sqlite.text("[${std.text.join(ids, ",")}]")])?
         let seen: Vec<str> = []
         let events: Vec<std.json.Value> = []
         for e in hits {

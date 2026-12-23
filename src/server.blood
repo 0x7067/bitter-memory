@@ -9,6 +9,14 @@ pub layer Site(c: bm.Config): bm.wire.Routes needs { Api } {
     let turn: std.sync.Shared<std.sync.Mutex<Turn>> = std.sync.Shared.new_mutex<Turn>(Turn {})
 
     fn answer(move req: bm.wire.Request) -> bm.wire.Response { answer(c, turn, move req) }
+    fn rest() { settle() }
+}
+
+/// Closes connections nobody uses, so that the database is one complete file again, and returns
+/// free memory to the system.
+priv fn settle() needs { bm.sqlite.Pool } {
+    bm.sqlite.Pool.clear()
+    let _ = std.mem.trim_heap()
 }
 
 struct Turn {}
@@ -30,13 +38,13 @@ pub fn serve(c: bm.Config, bind: str) needs { bm.memory.Malloc, bm.summarizer.Wo
         .V4 { ip, .. } => std.sys.SocketAddr.v4(ip, port),
         .V6 { ip, .. } => std.sys.SocketAddr.v6(ip, port),
     }}")
-    provide { bm.ui.TitlesInMemory } {
+    provide { bm.ui.TitlesInMemory, bm.sqlite.Pooled(c.db_path.clone()) } {
         scope {
             let background = fork { summarize_forever(c) }
             // Working out titles takes seconds the first time, so do it before anyone looks.
             let warm = fork {
                 try { bm.ui.recent(c.db_path)? } catch { e => bm.warn("preparing the session list failed: ${e.msg}") }
-                let _ = std.mem.trim_heap()
+                settle()
             }
             bm.memory.give_back()
             let failed: Option<bm.Error> = provide { Site(c.clone()) } {
@@ -45,6 +53,7 @@ pub fn serve(c: bm.Config, bind: str) needs { bm.memory.Malloc, bm.summarizer.Wo
             // Every request is answered. Don't wait for a model call that may take another minute:
             // what it would have stored is summarized again after a restart.
             if failed is .Some(e) { std.sys.Stdio.eprintln("Error: ${e.msg}") }
+            settle()
             std.sys.Process.exit(if failed is .Some(_) { 1 } else { 0 })
             background.cancel()
             warm.cancel()
@@ -67,6 +76,7 @@ priv fn summarize_forever(c: bm.Config) needs { bm.summarizer.Work } {
         try { let _ = bm.summarizer.run(c, .None, c.consolidate_batch, bm.now_ms() - secs.to_i64() * 1000)? } catch {
             e => bm.warn("background consolidation failed: ${e.msg}"),
         }
+        settle()
     }
 }
 
@@ -127,6 +137,12 @@ priv fn api(c: bm.Config, turn: std.sync.Shared<std.sync.Mutex<Turn>>, move req:
 
 priv fn reply(c: bm.Config, read: bool, route: str, move req: bm.wire.Request) -> bm.wire.Response needs { Api } {
     try {
+        if route == "ui/session" {
+            let .Some(id) = param(req.query, "id")? else { fail turned(400, "missing field `id`") }
+            let parts = bm.ui.conversation(c.db_path, id, param(req.query, "known")?)?
+            let first = parts.try_remove(0) ?? ""
+            return bm.wire.Response { status: 200, content_type: "application/json", body: move first, more: move parts }
+        }
         let out = if read { look(c, route, req.query)? } else {
             // Also what makes a browser ask first before another site's page can post here.
             if !is_json(req.content_type) { fail turned(415, "expected content-type: application/json") }
@@ -206,10 +222,6 @@ priv fn look(c: bm.Config, name: str, query: str) -> std.json.Value needs { Api 
             agent: param(query, "agent")? ?? "", host: param(query, "host")? ?? "", project: param(query, "project")? ?? "",
             offset: number(query, "offset")?, limit: number(query, "limit")?,
         })?,
-        "ui/session" => {
-            let .Some(id) = param(query, "id")? else { fail turned(400, "missing field `id`") }
-            bm.ui.session(path, id, param(query, "known")?)?
-        }
         "ui/usage" => bm.ui.usage(path, number(query, "hours")?)?,
         _ => {
             let .Some(q) = param(query, "q")? else { fail turned(400, "missing field `q`") }

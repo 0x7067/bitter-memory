@@ -12,7 +12,7 @@
 
 ## Controlled upgrade
 
-Use an approved maintenance window. Test on a private copy first. Keep clients offline or spooling and stop server writers. Preserve the previous executable, configuration, per-host checkpoints and spools. Use an unused backup path with sufficient space and restrictive permissions. On the server set DB and BACKUP to absolute paths. Use SQLite's backup API so committed WAL contents are included.
+Use an approved maintenance window. Test on a private copy first. Keep clients offline or spooling and stop server writers. Preserve the previous executable, configuration, per-host checkpoints and spools. Use an unused backup path with sufficient space and restrictive permissions. On the server set DB and BACKUP to absolute paths. Use SQLite's backup API so committed WAL contents are included. The server keeps the WAL open until five seconds after its last request, so a plain copy of a running server's database file can miss recent events.
 
 ```sh
 set -eu

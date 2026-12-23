@@ -19,7 +19,15 @@ pub struct Response {
     pub status: u16
     pub content_type: str
     pub body: str
+    /// What follows `body`, in parts, so that a long answer never needs one large buffer.
+    pub more: Vec<str> = []
     pub no_cache: bool = false
+}
+
+priv fn Response.len(r: Response) -> u64 {
+    let n = r.body.len()
+    for part in r.more { n += part.len() }
+    n
 }
 
 pub fn json(status: u16, v: std.json.Value) -> Response {
@@ -30,6 +38,8 @@ pub fn empty(status: u16) -> Response { Response { status, content_type: "", bod
 
 pub shareable service Routes {
     fn answer(move req: Request) -> Response;
+    /// Called when no connection came for a while.
+    fn rest() {}
 }
 
 pub bundle Sockets = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc }
@@ -39,8 +49,12 @@ pub const MAX_BODY: u64 = 134_217_728
 const READ_MS: u64 = 60_000
 /// Connections answered at once; more wait their turn.
 const WORKERS: u64 = 48
+/// How long without a connection until `Routes.rest`.
+const REST_NS: u64 = 5_000_000_000
 /// Give memory back after a request or an answer of more bytes than this.
 const LARGE: u64 = 262_144
+/// The same after a request that took this long. A search needs much memory for a small answer.
+const SLOW_NS: u64 = 20_000_000
 /// Answers up to this size leave in one piece with their head.
 const SMALL: u64 = 16_384
 const LISTENER: std.sys.Token = std.sys.Token { raw: 1 }
@@ -69,8 +83,9 @@ pub fn run(move listener: std.os.Fd, signals: std.sys.SignalWatcher) needs { Rou
         let pool: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         let why: Option<str> = try {
             let ready = watch(fd, signals)?
+            let busy = false
             defer { let _ = try std.sys.Poll.close(mut ready) }
-            while next_conn(fd, mut ready, signals)? is .Some(conn) {
+            while next_conn(fd, mut ready, signals, mut busy, { => desk.is_quiet(pool.len()) })? is .Some(conn) {
                 let given = desk.give(conn, pool.len())
                 while given is .Full {
                     if std.sys.Signals.try_recv(signals)? is .Some(_) { break }
@@ -142,6 +157,11 @@ priv fn Desk.next(desk: Desk, me: u64) -> Option<i32> {
     try { .Some(desk.doors[me].recv()?) } catch { _ => .None }
 }
 
+/// Whether all of the `hired` workers wait for something to do.
+priv fn Desk.is_quiet(desk: Desk, hired: u64) -> bool {
+    std.sync.Shared.with_mutex<Waiting, bool>(desk.line, |mut w: Waiting| -> bool { w.idle.len() == hired })
+}
+
 priv fn Desk.close(desk: Desk) {
     std.sync.Shared.with_mutex<Waiting, ()>(desk.line, |mut w: Waiting| -> () { w.closed = true })
     for i in 0..WORKERS { desk.doors[i].close() }
@@ -163,17 +183,28 @@ priv fn watch(listener: i32, signals: std.sys.SignalWatcher) -> std.sys.Poller n
     ready
 }
 
-/// The next connection, or `.None` once a signal says to stop.
-priv fn next_conn(raw: i32, mut ready: std.sys.Poller, signals: std.sys.SignalWatcher) -> Option<i32> needs { Sockets, std.sys.Signals } fails { std.sys.IoError } {
+/// The next connection, or `.None` once a signal says to stop. `busy` is whether anything was
+/// answered since the last rest.
+priv fn next_conn(
+    raw: i32, mut ready: std.sys.Poller, signals: std.sys.SignalWatcher, mut busy: bool, is_quiet: || -> bool,
+) -> Option<i32> needs { Routes, Sockets, std.sys.Signals } fails { std.sys.IoError } {
     let listener = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move listener) }
     let events: Vec<std.sys.PollEvent> = []
     loop {
         if std.sys.Signals.try_recv(signals)? is .Some(_) { return .None }
-        let full = try { return .Some(std.os.into_raw(move std.sys.Net.accept_nonblocking(listener)?)) } catch { e => e.kind != .WouldBlock }
+        let full = try {
+            let conn = std.os.into_raw(move std.sys.Net.accept_nonblocking(listener)?)
+            busy = true
+            return .Some(conn)
+        } catch { e => e.kind != .WouldBlock }
         // Out of file descriptors, say. The connection is still waiting, so do not spin.
         if full { std.sys.Clock.sleep(std.time.millis(100)); continue }
-        let _ = std.sys.Poll.wait(mut ready, mut events, .None)?
+        let n = std.sys.Poll.wait(mut ready, mut events, if busy { .Some(REST_NS) } else { .None })?
+        if n == 0 && busy && is_quiet() {
+            Routes.rest()
+            busy = false
+        }
     }
 }
 
@@ -183,10 +214,12 @@ priv fn answer_all(desk: Desk, me: u64, first: i32) needs { Routes, Sockets } {
 }
 
 priv fn serve_one(move conn: std.os.Fd) needs { Routes, Sockets } {
+    let from = std.sys.Clock.now()
     let bytes = try { exchange(conn)? } catch { _ => 0 }
+    let slow = std.sys.Clock.now() - from > SLOW_NS
     std.sys.Net.close_quiet(move conn)
     // Each worker keeps what its largest answer needed, which adds up over all of them.
-    if bytes > LARGE { let _ = std.mem.trim_heap() }
+    if bytes > LARGE || slow { let _ = std.mem.trim_heap() }
 }
 
 /// Answers one request, and says how many bytes went either way.
@@ -208,12 +241,18 @@ priv fn exchange(conn: std.os.Fd) -> u64 needs { Routes, Sockets } fails { std.s
         Stop.Refuse { status } => empty(status),
         Stop.Io { e } => fail e,
     }
-    bytes += res.body.len()
+    let size = res.len()
+    bytes += size
     std.sys.Net.set_nonblocking(conn, false)?
-    let head = head_of(res)
-    if !head_only && res.body.len() <= SMALL { head.push_str(res.body) }
+    let head = head_of(res, size)
+    let Response { body, more: parts, .. } = move res
+    let whole = body.len() <= SMALL
+    if !head_only && whole { head.push_str(body) }
     std.sys.Net.send(conn, head.view_of())?
-    if !head_only && res.body.len() > SMALL { std.sys.Net.send(conn, res.body)? }
+    if !head_only {
+        if !whole { std.sys.Net.send(conn, body)? }
+        for part in move parts { std.sys.Net.send(conn, part)? }
+    }
     std.sys.Net.shutdown_write(conn)?
     // Read what the peer still sends, so closing does not reset an answer it has not read yet.
     std.sys.Net.set_nonblocking(conn, true)?
@@ -347,12 +386,12 @@ priv fn read_chunks(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, 
     }
 }
 
-priv fn head_of(res: Response) -> std.bytes.Bytes needs { std.sys.Clock } {
+priv fn head_of(res: Response, size: u64) -> std.bytes.Bytes needs { std.sys.Clock } {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("HTTP/1.1 ${res.status} ${http.reason(res.status)}\r\n")
     out.push_bytes(http.date_header(std.sys.Clock.wall()))
     if !res.content_type.is_empty() { out.push_str("content-type: ${res.content_type}\r\n") }
     if res.no_cache { out.push_str("cache-control: no-cache\r\n") }
-    out.push_str("content-length: ${res.body.len()}\r\nconnection: close\r\n\r\n")
+    out.push_str("content-length: $size\r\nconnection: close\r\n\r\n")
     out
 }

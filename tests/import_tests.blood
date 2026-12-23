@@ -36,7 +36,7 @@ priv fn events(c: bm.Client) -> Vec<std.json.Value> needs { std.sys.Fs } fails {
 priv fn number(path: str, sql: str) -> i64 needs { bm.sqlite.Lib } fails { bm.Error } { bm.db.with(path) { d => d.value(sql, [])?.as_int() }? }
 
 test "both OpenCode schemas import once and full batches are checkpointed" {
-    provide { std.sys.Host, bm.sqlite.C } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fixture() { c, root =>
             let path = bm.files.join(root, "opencode.db")
             source(path, "
@@ -64,7 +64,7 @@ test "both OpenCode schemas import once and full batches are checkpointed" {
 }
 
 test "only the latest usage of an OpenCode message counts" {
-    provide { std.sys.Host, bm.sqlite.C } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fixture() { c, root =>
             let path = bm.files.join(root, "source.db")
             source(path, "
@@ -102,7 +102,7 @@ test "an archived Codex transcript keeps its identity" {
 }
 
 test "a bad file does not stop the rest, and replays keep their own progress" {
-    provide { std.sys.Host, bm.sqlite.C } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fixture() { c, root =>
             let bad = bm.files.join(root, ".claude/projects/bad.jsonl")
             put(bad, [255u8, 10u8])?
@@ -166,7 +166,7 @@ test "Codex event messages keep their speaker and text" {
 }
 
 test "lines without a time take the one before" {
-    provide { std.sys.Host, bm.sqlite.C } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fixture() { c, root =>
             let path = bm.files.join(root, "sess.jsonl")
             put(path, "{\"sessionId\":\"s1\",\"type\":\"user\",\"timestamp\":\"2026-11-02T03:10:32Z\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}
@@ -182,7 +182,7 @@ test "lines without a time take the one before" {
 }
 
 test "a corrupt Cursor store does not block a later one" {
-    provide { std.sys.Host, bm.sqlite.C } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fixture() { c, root =>
             let state = bm.files.join(root, "progress")
             let stores = bm.files.join(root, ".cursor/acp-sessions")
@@ -205,7 +205,7 @@ test "a corrupt Cursor store does not block a later one" {
 }
 
 test "Cursor imports only messages and picks up changed ones" {
-    provide { std.sys.Host, bm.sqlite.C } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fixture() { c, root =>
             let state = bm.files.join(root, "progress")
             let acp = bm.files.join(root, ".cursor/acp-sessions/example")
@@ -243,7 +243,7 @@ priv fn snapshot(messages: [str]) -> str {
 }
 
 test "jcode snapshots follow appended and rewritten messages" {
-    provide { std.sys.Host, bm.sqlite.C } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fixture() { c, root =>
             let path = bm.files.join(root, "s.json")
             let state = bm.files.join(root, "progress")
@@ -281,7 +281,7 @@ test "jcode snapshots follow appended and rewritten messages" {
 }
 
 test "changing usage keeps every revision but counts each message once" {
-    provide { std.sys.Host, bm.sqlite.C } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fixture() { c, _root =>
             let db = c.config.db_path.clone()
             bm.db.open(db)?
