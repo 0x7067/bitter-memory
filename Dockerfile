@@ -1,15 +1,15 @@
 FROM debian:trixie-slim AS build
-# Blood 0.0.19 asks for Clang 16, but what it generates needs 18 or later.
+# Blood 0.0.20 asks for Clang 16, but what it generates needs 18 or later.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang-19 curl git lld-19 && rm -rf /var/lib/apt/lists/*
 ENV BLOOD_CC=clang-19 PATH=/opt/blood:$PATH
 ARG TARGETARCH
 # Blood is pre-alpha and changes without notice, so the version and its checksum are fixed.
 RUN set -eu; case "$TARGETARCH" in \
-      amd64) arch=x86_64 sum=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;; \
-      arm64) arch=arm64 sum=248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90 ;; \
+      amd64) arch=x86_64 sum=84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7 ;; \
+      arm64) arch=arm64 sum=0a743a752bc9577bb88f3b4a73ca159025f5397d893754c868adaec1799b280c ;; \
       *) echo "Blood has no build for $TARGETARCH" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL -o /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-$arch.tar.gz"; \
+    curl -fsSL -o /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-linux-$arch.tar.gz"; \
     echo "$sum  /tmp/blood.tar.gz" | sha256sum -c -; \
     mkdir /opt/blood; tar -xzf /tmp/blood.tar.gz -C /opt/blood; rm /tmp/blood.tar.gz
 WORKDIR /src
