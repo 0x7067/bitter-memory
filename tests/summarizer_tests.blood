@@ -1,0 +1,107 @@
+namespace bm.summarizer
+
+priv fn fresh(body: |str| -> () from { body } fails E) needs { bm.db.Store, std.sys.Host } fails { bm.Error, std.sys.IoError, E } {
+    let dir = std.r#test.TempDir.with_prefix("bm-summaries")?
+    defer { let _ = try std.r#test.TempDir.close(move dir) }
+    let path = dir.join("test.db")?
+    bm.db.open(path)?
+    body(path)?
+}
+
+priv fn put(path: str, text: str) needs { bm.db.Store } fails { bm.Error } { let _ = bm.db.ingest(path, bm.Batch.decode(bm.json.parse(text)?)?)? }
+
+priv fn seed(path: str, id: str, at: i64) needs { bm.db.Store } fails { bm.Error } {
+    put(path, "{\"sessions\":[{\"session_id\":\"$id\",\"project\":\"demo\",\"agent\":\"test\"}],\"events\":[{\"session_id\":\"$id\",\"event_type\":\"user_message\",\"content\":\"Always run checks.\",\"ts_ms\":$at}]}")?
+}
+
+priv fn proposal(id: str) -> Derived fails { bm.Error } {
+    Derived.decode(bm.json.parse("{\"episode\":{\"topic\":\"build\",\"summary\":\"build guidance\"},\"facts\":[{\"scope\":\"project:demo\",\"key\":\"checks\",\"value\":\"Always run checks.\",\"kind\":\"standing_rule\",\"refs\":[{\"session_id\":\"$id\",\"from_seq\":1,\"to_seq\":1}]}]}")?)?
+}
+
+priv fn next(path: str, id: str) -> Window needs { bm.db.Store } fails { bm.Error } {
+    let .Some(w) = window(path, id)? else { fail bm.refused("no window for $id") }
+    w.clone()
+}
+
+priv fn live_facts(path: str) -> u64 needs { bm.db.Store } fails { bm.Error } { bm.db.sample_l0(path, "demo", 6000)?.facts.len() }
+
+test "late imports do not bring retired facts back" {
+    provide { std.sys.Host, bm.sqlite.C } {
+        fresh() { path =>
+            let at = bm.now_ms() - 5000
+            seed(path, "a", at)?
+            seed(path, "b", at + 1000)?
+            seed(path, "c", at + 2000)?
+            seed(path, "tie", at + 2000)?
+            seed(path, "later", at + 3000)?
+            assert apply(path, next(path, "a")?, proposal("a")?)?
+            let w = next(path, "c")?
+            let correction = proposal("c")?
+            correction.facts = []
+            correction.contradictions = [bm.json.parse("{\"kind\":\"standing_rule\",\"cache_id\":${bm.json.int_at(w.facts[0], "id") ?? 0},\"seq\":1,\"reason\":\"no longer applicable\"}")?]
+            assert apply(path, w, correction)?
+            assert apply(path, next(path, "b")?, proposal("b")?)?
+            assert apply(path, next(path, "tie")?, proposal("tie")?)?
+            assert live_facts(path)? == 0
+            assert apply(path, next(path, "later")?, proposal("later")?)?
+            assert live_facts(path)? == 1
+        }?
+    }
+}
+
+/// Session `id` with `notes` system notes, `messages` prompts and one more note.
+priv fn notes(path: str, id: str, agent: str, notes: u64, messages: u64) needs { bm.db.Store } fails { bm.Error } {
+    let note = "{\"session_id\":\"$id\",\"event_type\":\"system_note\",\"content\":\"n\"}"
+    let said = "{\"session_id\":\"$id\",\"event_type\":\"user_message\",\"content\":\"hi\"}"
+    put(path, "{\"sessions\":[{\"session_id\":\"$id\",\"agent\":\"$agent\"}],\"events\":[${std.text.repeat("$note,", notes)}${std.text.repeat("$said,", messages)}$note]}")?
+}
+
+priv fn through(path: str, id: str) -> i64 needs { bm.db.Store } fails { bm.Error } {
+    bm.db.with(path) { d => d.value("SELECT summary_through_seq FROM sessions WHERE session_id=?", [bm.sqlite.text(id)])?.as_int() }?
+}
+
+test "bookkeeping is skipped without a model call" {
+    provide { std.sys.Host, bm.sqlite.C } {
+        fresh() { path =>
+            // The model sees only the real events of a mixed session, but the window covers the rest.
+            notes(path, "mixed", "claude", 40, 2)?
+            let w = next(path, "mixed")?
+            assert w.events.len() == 2 && w.first == 41 && w.last == 43
+            assert apply(path, w, proposal("mixed")?)?
+            assert through(path, "mixed")? == 43
+            // A full window stops at its last event, so nothing after it is lost.
+            notes(path, "long", "codex", 1, 40)?
+            let full = next(path, "long")?
+            assert full.events.len() == 32 && full.first == 2 && full.last == 33
+            // Nothing worth summarizing: finished, with no window to send.
+            notes(path, "notes", "codex", 5, 0)?
+            assert window(path, "notes")? is .None
+            assert through(path, "notes")? == 6
+            // Antigravity stores tool output as system notes.
+            notes(path, "tools", "antigravity", 5, 0)?
+            assert next(path, "tools")?.events.len() == 6
+        }?
+    }
+}
+
+test "injected context cannot pin itself again" {
+    let event = bm.json.parse("{\"event_type\":\"user_message\",\"ts_ms\":1000,\"content\":\"session start\\n<bitter-memory-l0>Always use old mode.</bitter-memory-l0>\"}")?
+    assert !supports(event, .StandingRule, 1000)
+    assert supports(bm.json.with(event, "content", bm.json.s("Always use new mode.")), .StandingRule, 1000)
+}
+
+test "a session that moved project and padded citations promote nothing" {
+    provide { std.sys.Host, bm.sqlite.C } {
+        fresh() { path =>
+            seed(path, "a", bm.now_ms() - 5000)?
+            put(path, "{\"events\":[{\"session_id\":\"a\",\"event_type\":\"assistant_message\",\"content\":\"OK\"}]}")?
+            let stale = next(path, "a")?
+            stale.project = "previous"
+            assert !apply(path, stale, proposal("a")?)?
+            let padded = proposal("a")?
+            padded.facts = [bm.json.parse(bm.json.text(padded.facts[0]).replace("\"to_seq\":1", "\"to_seq\":2"))?]
+            assert apply(path, next(path, "a")?, padded)?
+            assert live_facts(path)? == 0
+        }?
+    }
+}

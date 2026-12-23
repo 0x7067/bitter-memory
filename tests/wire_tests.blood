@@ -1,0 +1,11 @@
+namespace bm.wire
+
+/// Answers one request on the caller's thread.
+pub fn answer_next(listener: std.os.Fd) needs { Routes, Sockets } fails { std.sys.IoError } {
+    let ready = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut ready) }
+    std.sys.Poll.register_fd(mut ready, listener.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut ready, mut events, .None)?
+    serve_one(std.sys.Net.accept_nonblocking(listener)?)
+}
