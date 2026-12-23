@@ -1,0 +1,149 @@
+/// Settings, from `config.toml` with `BM_*` variables on top.
+namespace bm
+
+pub struct Config {
+    pub server_url: str
+    pub token: str
+    pub host: str
+    pub db_path: str
+    pub spool_dir: str
+    pub cache_dir: str
+    pub llm_url: str = ""
+    pub llm_api_key: str = ""
+    pub llm_model: str = "local-model"
+    pub consolidate_interval_secs: u64 = 300
+    /// Most model calls the background summarizer makes per interval.
+    pub consolidate_batch: u64 = 8
+    pub l0_max_chars: u64 = 6000
+    pub l0_cache_ttl_secs: u64 = 60
+    pub l0_cache_max_stale_secs: u64 = 3600
+    pub hook_timeout_ms: u64 = 1500
+}
+
+/// The directory an XDG variable names, or its default under the home directory.
+priv fn base_dir(variable: str, fallback: str) -> str needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.var(variable) is .Some(dir) { return dir }
+    files.join(files.home()?, fallback)
+}
+
+pub fn Config.path() -> str needs { std.sys.Env } fails { Error } {
+    files.join(base_dir("XDG_CONFIG_HOME", ".config")?, "bitter-memory/config.toml")
+}
+
+pub fn Config.default() -> Config needs { std.sys.Env } fails { Error } {
+    let data = files.join(base_dir("XDG_DATA_HOME", ".local/share")?, "bitter-memory")
+    Config {
+        server_url: "",
+        token: "",
+        host: std.sys.Env.hostname() ?? "",
+        db_path: files.join(data, "memory.db"),
+        spool_dir: files.join(data, "spool"),
+        cache_dir: files.join(base_dir("XDG_CACHE_HOME", ".cache")?, "bitter-memory"),
+    }
+}
+
+pub fn Config.load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let c = Config.default()?
+    if files.read(Config.path()?)? is .Some(bytes) {
+        let doc = try { toml.parse_bytes(bytes.view_of())? } catch {
+            bad => fail refused("invalid bitter-memory config: line ${bad.line}: ${bad.msg}"),
+        }
+        if doc is .Table { entries } {
+            for e in entries { c.set(e.key, scalar(e.value), "invalid bitter-memory config")? }
+        }
+    }
+    let names: [str; 13] = [
+        "server_url", "token", "db_path", "host", "llm_url", "llm_api_key", "llm_model",
+        "consolidate_interval_secs", "consolidate_batch", "l0_max_chars", "l0_cache_ttl_secs",
+        "l0_cache_max_stale_secs", "hook_timeout_ms",
+    ]
+    for name in names {
+        if std.sys.Env.var("BM_${std.text.ascii_upper_str(name)}") is .Some(value) {
+            c.set(name, if Config.is_count(name) { count(value) } else { .Text { v: value } }, "BM_${std.text.ascii_upper_str(name)}")?
+        }
+    }
+    c.db_path = files.expand(c.db_path)?
+    c.spool_dir = files.expand(c.spool_dir)?
+    c.cache_dir = files.expand(c.cache_dir)?
+    c
+}
+
+priv enum Setting { Text { v: str }, Count { n: u64 }, Bad }
+
+priv fn scalar(v: toml.Value) -> Setting {
+    match v {
+        .Str { v: t } => .Text { v: t.clone() },
+        .Int { v: n } if n >= 0 => .Count { n: n.to_u64() },
+        _ => .Bad,
+    }
+}
+
+priv fn count(text: str) -> Setting {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    if n is .Some(v) { .Count { n: v } } else { .Bad }
+}
+
+priv fn Config.is_count(name: str) -> bool {
+    name.starts_with("consolidate_") || name.starts_with("l0_") || name == "hook_timeout_ms"
+}
+
+priv fn Config.set(mut c: Config, name: str, value: Setting, source: str) fails { Error } {
+    match value {
+        .Text { v } => match name {
+            "server_url" => c.server_url = v.clone(),
+            "token" => c.token = v.clone(),
+            "host" => c.host = v.clone(),
+            "db_path" => c.db_path = v.clone(),
+            "spool_dir" => c.spool_dir = v.clone(),
+            "cache_dir" => c.cache_dir = v.clone(),
+            "llm_url" => c.llm_url = v.clone(),
+            "llm_api_key" => c.llm_api_key = v.clone(),
+            "llm_model" => c.llm_model = v.clone(),
+            _ => fail refused("$source: `$name` is unknown or not text"),
+        },
+        .Count { n } => match name {
+            "consolidate_interval_secs" => c.consolidate_interval_secs = n,
+            "consolidate_batch" => c.consolidate_batch = n,
+            "l0_max_chars" => c.l0_max_chars = n,
+            "l0_cache_ttl_secs" => c.l0_cache_ttl_secs = n,
+            "l0_cache_max_stale_secs" => c.l0_cache_max_stale_secs = n,
+            "hook_timeout_ms" => c.hook_timeout_ms = n,
+            _ => fail refused("$source: `$name` is unknown or not a number"),
+        },
+        .Bad => fail refused("$source: invalid $name"),
+    }
+}
+
+/// `c` as the text of a config file.
+pub fn Config.encode(c: Config) -> str {
+    let out: str = ""
+    for f in [
+        ("server_url", c.server_url.clone()), ("token", c.token.clone()), ("host", c.host.clone()), ("db_path", c.db_path.clone()),
+        ("spool_dir", c.spool_dir.clone()), ("cache_dir", c.cache_dir.clone()), ("llm_url", c.llm_url.clone()),
+        ("llm_api_key", c.llm_api_key.clone()), ("llm_model", c.llm_model.clone()),
+    ] { out.push("${f.0} = ${toml.format_toml_string(f.1)}\n") }
+    for f in [
+        ("consolidate_interval_secs", c.consolidate_interval_secs), ("consolidate_batch", c.consolidate_batch),
+        ("l0_max_chars", c.l0_max_chars), ("l0_cache_ttl_secs", c.l0_cache_ttl_secs),
+        ("l0_cache_max_stale_secs", c.l0_cache_max_stale_secs), ("hook_timeout_ms", c.hook_timeout_ms),
+    ] { out.push("${f.0} = ${f.1}\n") }
+    out
+}
+
+pub fn Config.timeout_ms(c: Config) -> u64 { if c.hook_timeout_ms == 0 { 1 } else { c.hook_timeout_ms } }
+
+/// How old a startup snapshot may be and still be shown.
+pub fn Config.max_stale_ms(c: Config) -> i64 {
+    let secs = if c.l0_cache_max_stale_secs > c.l0_cache_ttl_secs { c.l0_cache_max_stale_secs } else { c.l0_cache_ttl_secs }
+    seconds_ms(secs)
+}
+
+pub fn Config.ttl_ms(c: Config) -> i64 { seconds_ms(c.l0_cache_ttl_secs) }
+
+/// `secs` in milliseconds, or the largest `i64` when that does not fit.
+pub fn seconds_ms(secs: u64) -> i64 {
+    if secs > 9_223_372_036_854_775 { 9_223_372_036_854_775_807 } else { secs.to_i64() * 1000 }
+}
+
+/// Where a file that sits beside the spool directory lives.
+pub fn Config.state(c: Config, name: str) -> str { files.join(files.parent(c.spool_dir), name) }

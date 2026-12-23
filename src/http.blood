@@ -1,0 +1,96 @@
+/// One HTTP request with one overall deadline. Plain `http://` only: Blood's TLS is unaudited, so
+/// the summarizer reaches `https://` through `curl` instead.
+namespace bm.web
+
+pub struct Reply {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+}
+
+pub struct Call {
+    pub url: str
+    /// `.None` sends a GET, a value a JSON POST.
+    pub json: Option<str> = .None
+    pub bearer: str = ""
+    pub timeout_ms: u64 = 120_000
+    pub max_bytes: u64 = 268_435_456
+}
+
+pub fn send(call: Call) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { bm.Error } {
+    bm.ensure(call.url.starts_with("http://"), "only http:// server URLs are supported")?
+    let wait = http.ClientTimeout { connect_ms: call.timeout_ms, headers_ms: call.timeout_ms, total_ms: call.timeout_ms, idle_ms: call.timeout_ms }
+    let req = if call.json is .Some(body) {
+        http.ClientRequest.post(call.url).with_json_body(body)
+    } else { http.ClientRequest.get(call.url) }
+    req = (move req).with_timeout(wait).with_max_response_bytes(call.max_bytes)
+    if !call.bearer.is_empty() {
+        req = try { (move req).with_bearer(call.bearer)? } catch { _ => fail bm.refused("token contains characters HTTP does not allow") }
+    }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let got = try { http.Client.execute(req)? } catch {
+            http.ClientError.Request { kind, .. } => fail bm.Error { fault: .Offline, msg: "request to ${call.url} failed: $kind" },
+            http.ClientError.Response { status, kind, .. } => fail bm.Error { fault: .Refused, msg: "bad response ($status) from ${call.url}: $kind" },
+        }
+        Reply {
+            status: got.status,
+            content_type: got.headers.get("content-type") ?? "",
+            body: std.text.from_utf8_lossy(got.body),
+        }
+    }
+}
+
+/// `send` for an `https://` URL, through the `curl` program. The bearer token goes in on standard
+/// input, never in the arguments, which other users of the machine can read.
+///
+/// The body waits in a private file in `scratch` meanwhile.
+pub fn send_tls(call: Call, scratch: str) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { bm.Error } {
+    bm.ensure(call.url.starts_with("https://"), "expected an https:// URL")?
+    let body = bm.files.join(scratch, ".request-${bm.files.unique()?}.json")
+    bm.files.create(body, call.json ?? "")?
+    defer { let _ = try std.sys.Fs.remove(body) }
+    let secs = std.num.max(call.timeout_ms / 1000, 1)
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: ["-q", "--silent", "--show-error", "--proto", "=https", "--max-time", "$secs", "--write-out", "\n%{http_code}", "--config", "-"],
+        cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: (secs + 5) * 1_000_000_000,
+    }
+    let settings: str = ""
+    setting(mut settings, "url", call.url)
+    setting(mut settings, "header", "content-type: application/json")
+    if !call.bearer.is_empty() { setting(mut settings, "header", "authorization: Bearer ${call.bearer}") }
+    if call.json.is_some() { setting(mut settings, "data-binary", "@$body") }
+    let out = try {
+        let child = std.sys.spawn_stdin(cmd)?
+        // If curl stopped early, its own message says more than the broken pipe.
+        let _ = try child.write_all(settings)
+        (move child).close()?
+    } catch { e => fail bm.Error.io(e).context("running curl") }
+    if !(out.status is .Code { code } && code == 0) {
+        fail bm.Error { fault: .Offline, msg: "request to ${call.url} failed: ${std.text.trim(out.stderr)}" }
+    }
+    let cut = std.text.rfind(out.stdout, "\n") ?? 0
+    let code: Option<u16> = try std.num.parse_u16(std.text.trim(out.stdout[cut..out.stdout.len()]))
+    Reply { status: code ?? 0, content_type: "", body: out.stdout[0..cut].clone() }
+}
+
+/// Adds one line to a curl config file.
+priv fn setting(mut out: str, name: str, value: str) {
+    let safe = value.clone()
+    for c in [("\\", "\\\\"), ("\"", "\\\""), ("\n", "\\n"), ("\r", "\\r")] { safe = std.text.replace(safe, c.0, c.1) }
+    out.push("$name = \"$safe\"\n")
+}
+
+/// `text` as one query-string value.
+pub fn quote(text: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = text
+    for b in bytes {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if plain { out.push_byte(b) } else {
+            out.push("%")
+            std.enc.push_hex_in(mut out, [b], 1, .Upper)
+        }
+    }
+    out
+}

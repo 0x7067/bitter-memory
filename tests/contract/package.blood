@@ -1,0 +1,9 @@
+/// Drives a `bm` binary from outside.
+Package {
+    name: "bm.contract"
+    entry: "bm.contract.main"
+    src: "."
+    // Fixtures go straight into SQLite, through `bm.sqlite`.
+    ffi: Ffi { symbols: ["sqlite3_*"], common: Link { c_sources: ["sqlite.c"], c_flags: ["-O1", "-DSQLITE_ENABLE_FTS5", "-DSQLITE_OMIT_LOAD_EXTENSION"] } }
+    deps: [Dep { name: "bm", source: .Path { path: "../.." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+}

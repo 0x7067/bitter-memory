@@ -1,0 +1,251 @@
+/// A small HTTP/1.1 server loop: a fixed set of workers, one request per connection. It exists
+/// because `/ui/token` needs the caller's address, which Blood's own server does not pass on.
+namespace bm.wire
+
+pub struct Request {
+    /// `GET` (also for a HEAD request), `POST` or `other`.
+    pub method: str
+    /// Percent-encoded, without the query.
+    pub path: str
+    pub query: str
+    pub authorization: str
+    pub content_type: str
+    /// The caller's IPv4 address in host byte order, `.None` for any other family.
+    pub peer: Option<u32>
+    pub body: str
+}
+
+pub struct Response {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+    pub no_cache: bool = false
+}
+
+pub fn json(status: u16, v: std.json.Value) -> Response {
+    Response { status, content_type: "application/json", body: bm.json.text(v) }
+}
+
+pub fn empty(status: u16) -> Response { Response { status, content_type: "", body: "" } }
+
+pub shareable service Routes {
+    fn answer(req: Request) -> Response;
+}
+
+pub bundle Sockets = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc }
+
+pub const MAX_BODY: u64 = 134_217_728
+/// How long a peer may take to send its whole request.
+const READ_MS: u64 = 60_000
+/// Connections answered at once; more wait their turn.
+const WORKERS: u64 = 48
+const LISTENER: std.sys.Token = std.sys.Token { raw: 1 }
+const SIGNAL: std.sys.Token = std.sys.Token { raw: 2 }
+
+pub fn listen(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { bm.Error } {
+    let fd = try { std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })? } catch { e => fail bm.Error.io(e) }
+    errdefer std.sys.Net.close_quiet(move fd)
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => fail bm.Error.io(e) }
+    fd
+}
+
+/// Watches for the signals that end `run`. Open it before starting any thread: only threads that
+/// start later leave these signals to the watcher, and any other would die of them.
+pub fn stop_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { bm.Error } {
+    try { std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])? } catch { e => fail bm.Error.io(e) }
+}
+
+/// Serves until SIGTERM or SIGINT, then lets requests in progress finish.
+pub fn run(move listener: std.os.Fd, signals: std.sys.SignalWatcher) needs { Routes, Sockets, std.sys.Signals, std.tasks.Tasks } fails { bm.Error } {
+    let fd = std.os.into_raw(move listener)
+    defer std.sys.Net.close_quiet(move std.os.from_raw(fd))
+    let conns: std.sync.Channel<i32> = std.sync.Channel.new(WORKERS)
+    defer std.sync.Channel.release(move conns)
+    let failed: Option<str> = scope {
+        let pool = fork { std.tasks.run_workers(WORKERS, { _ => answer_all(conns) }) }
+        let why: Option<str> = try { accept_all(fd, signals, conns)?; .None } catch { e => .Some("$e") }
+        std.sync.Channel.close(conns)
+        let _ = pool.join()
+        why
+    }
+    if failed is .Some(msg) { fail bm.Error { fault: .Io, msg: move msg } }
+}
+
+priv fn accept_all(raw: i32, signals: std.sys.SignalWatcher, conns: std.sync.Channel<i32>) needs { Sockets, std.sys.Signals } fails { std.sys.IoError } {
+    let listener = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move listener) }
+    let ready = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut ready) }
+    std.sys.Poll.register(mut ready, raw, LISTENER, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut ready, fd, SIGNAL, std.sys.Interest.of(.Readable))?
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let _ = std.sys.Poll.wait(mut ready, mut events, .None)?
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
+        loop {
+            let conn = try { std.sys.Net.accept_nonblocking(listener)? } catch { _ => break }
+            let _ = conns.send(std.os.into_raw(move conn))
+        }
+    }
+}
+
+priv fn answer_all(conns: std.sync.Channel<i32>) needs { Routes, Sockets } {
+    loop {
+        let raw = try { conns.recv()? } catch { _ => return }
+        serve_one(std.os.from_raw(raw))
+    }
+}
+
+priv fn serve_one(move conn: std.os.Fd) needs { Routes, Sockets } {
+    let _ = try exchange(conn)
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn exchange(conn: std.os.Fd) needs { Routes, Sockets } fails { std.sys.IoError } {
+    let peer: Option<u32> = try { .Some(std.os.peer_addr(conn)?) } catch { _ => .None }
+    std.sys.Net.set_nonblocking(conn, true)?
+    let ready = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut ready) }
+    std.sys.Poll.register_fd(mut ready, conn.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
+    let line = Line { rx: std.bytes.Bytes.new(), until: std.sys.Clock.now() + READ_MS * 1_000_000 }
+    let head_only = false
+    let res = try { 
+        let req = read(conn, mut ready, mut line, peer, mut head_only)?
+        Routes.answer(req)
+    } catch {
+        Stop.Gone => return,
+        Stop.Refuse { status } => empty(status),
+        Stop.Io { e } => fail e,
+    }
+    std.sys.Net.set_nonblocking(conn, false)?
+    std.sys.Net.send(conn, render(res, head_only).view_of())?
+    std.sys.Net.shutdown_write(conn)?
+    // Read what the peer still sends, so closing does not reset an answer it has not read yet.
+    std.sys.Net.set_nonblocking(conn, true)?
+    line.until = std.sys.Clock.now() + 2_000_000_000
+    let _ = try drain(conn, mut ready, mut line)
+}
+
+priv fn drain(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line) needs { Sockets } fails { Stop } {
+    while true {
+        line.rx.clear()
+        more(conn, mut ready, mut line)?
+    }
+}
+
+priv struct Line { rx: std.bytes.Bytes, until: u64 }
+
+priv enum Stop {
+    /// The peer left, or ran out of time.
+    Gone
+    Refuse { status: u16 }
+    Io { e: std.sys.IoError }
+}
+
+/// Waits for more bytes and appends them to `line.rx`.
+priv fn more(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line) needs { Sockets } fails { Stop } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= line.until { fail Stop.Gone }
+        let n = try { std.sys.Poll.wait(mut ready, mut events, .Some(line.until - now))? } catch { e => fail Stop.Io { e } }
+        if n == 0 {
+            if std.tasks.scope_cancelled() { fail Stop.Gone }
+            continue
+        }
+        let got = try { std.sys.Net.recv_upto(conn, mut line.rx, 1_048_576)? } catch {
+            e => if e.kind is .WouldBlock { continue } else { fail Stop.Gone },
+        }
+        if got == 0 { fail Stop.Gone }
+        return
+    }
+}
+
+priv fn read(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, peer: Option<u32>, mut head_only: bool) -> Request needs { Sockets } fails { Stop } {
+    let seen: u64 = 0
+    let end = loop {
+        let at: Option<u64> = try { .Some(http.scan_head(line.rx.view_of(), mut seen)?) } catch { _ => .None }
+        if at is .Some(n) { break n }
+        if line.rx.len() > http.MAX_HEAD { fail Stop.Refuse { status: 431 } }
+        more(conn, mut ready, mut line)?
+    }
+    let head = try { http.parse_head(line.rx.view_of(), end)? } catch { bad => fail Stop.Refuse { status: bad.status } }
+    head_only = head.method == .Head
+    if head.content_length > MAX_BODY { fail Stop.Refuse { status: 413 } }
+    if head.expect_continue {
+        try {
+            std.sys.Net.set_nonblocking(conn, false)?
+            std.sys.Net.send(conn, "HTTP/1.1 100 Continue\r\n\r\n")?
+            std.sys.Net.set_nonblocking(conn, true)?
+        } catch { e => fail Stop.Io { e } }
+    }
+    let body = std.bytes.Bytes.new()
+    if head.chunked {
+        read_chunks(conn, mut ready, mut line, end, mut body)?
+    } else {
+        while line.rx.len() < end + head.content_length { more(conn, mut ready, mut line)? }
+        body.push_bytes(line.rx.view_range(end, end + head.content_length))
+    }
+    let target = span_text(line.rx, head.target)
+    let path_len = head.path_len.to_u64()
+    Request {
+        method: match head.method { .Get | .Head => "GET", .Post => "POST", _ => "other" },
+        path: target[0..path_len].clone(),
+        query: if path_len < target.len() { target[path_len + 1..target.len()].clone() } else { "" },
+        authorization: header(line.rx, head, "authorization"),
+        content_type: header(line.rx, head, "content-type"),
+        peer,
+        body: try { std.text.from_utf8_slice(body.view_of())? } catch { _ => fail Stop.Refuse { status: 400 } },
+    }
+}
+
+priv fn header(rx: std.bytes.Bytes, head: http.RequestHead, name: str) -> str {
+    try { span_text(rx, http.header_in(rx.view_of(), head.headers, name)?) } catch { _ => "" }
+}
+
+priv fn span_text(rx: std.bytes.Bytes, at: std.bytes.Span) -> str { std.text.from_utf8_lossy(rx.view_span(at)) }
+
+/// Joins a `Transfer-Encoding: chunked` body that starts at `from` of `line.rx`.
+priv fn read_chunks(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, from: u64, mut body: std.bytes.Bytes) needs { Sockets } fails { Stop } {
+    let at = from
+    loop {
+        let size: u64 = 0
+        let digits: u64 = 0
+        loop {
+            while at >= line.rx.len() { more(conn, mut ready, mut line)? }
+            let c = line.rx.view_of()[at]
+            let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+                else if (c | 0x20) >= 'a' && (c | 0x20) <= 'f' { ((c | 0x20) - 'a').to_u64() + 10 }
+                else { break }
+            size = size * 16 + d
+            digits += 1
+            at += 1
+            if size > MAX_BODY { fail Stop.Refuse { status: 413 } }
+        }
+        if digits == 0 { fail Stop.Refuse { status: 400 } }
+        // Skip any extension, up to the line's end.
+        loop {
+            while at >= line.rx.len() { more(conn, mut ready, mut line)? }
+            at += 1
+            if line.rx.view_of()[at - 1] == '\n' { break }
+        }
+        if size == 0 { return }
+        if body.len() + size > MAX_BODY { fail Stop.Refuse { status: 413 } }
+        while line.rx.len() < at + size + 2 { more(conn, mut ready, mut line)? }
+        body.push_bytes(line.rx.view_range(at, at + size))
+        at += size + 2
+    }
+}
+
+priv fn render(res: Response, head_only: bool) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(res.body.len() + 256)
+    out.push_str("HTTP/1.1 ${res.status} ${http.reason(res.status)}\r\n")
+    out.push_bytes(http.date_header(std.sys.Clock.wall()))
+    if !res.content_type.is_empty() { out.push_str("content-type: ${res.content_type}\r\n") }
+    if res.no_cache { out.push_str("cache-control: no-cache\r\n") }
+    out.push_str("content-length: ${res.body.len()}\r\nconnection: close\r\n\r\n")
+    if !head_only { out.push_str(res.body) }
+    out
+}

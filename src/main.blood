@@ -1,0 +1,181 @@
+namespace bm
+
+/// Also what MCP clients see.
+pub const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+@cli.Command(name: "bm", about: "Fleet-wide evidence-backed agent memory")
+enum Cmd {
+    Serve {
+        @cli.Command(default: "127.0.0.1:8420") bind: str,
+        db: Option<str>,
+        token: Option<str>,
+    },
+    /// Build the event covering index and resume historical usage extraction.
+    Reindex { db: str },
+    /// Persist a canonical host name for existing sessions and future imports.
+    AliasHost { db: str, from: str, to: str },
+    /// Redact secret-shaped values in stored payloads; reports unless --apply.
+    Redact { db: Option<str>, apply: bool },
+    /// Retrieve recent project evidence, optionally excluding the current session.
+    Resume { @cli.Command(positional: true) project: str, exclude_session: Option<str> },
+    Mcp,
+    Hook { @cli.Command(positional: true) agent: str, @cli.Command(positional: true) event: str },
+    Ingest {
+        session: str,
+        agent: str,
+        cwd: Option<str>,
+        project: Option<str>,
+        @cli.Command(default: "system_note") event_type: str,
+        @cli.Command(default: "") role: str,
+        @cli.Command(default: "") tool_name: str,
+        content: Option<str>,
+        dedupe_key: Option<str>,
+        transcript_record: bool,
+    },
+    Flush {
+        @cli.Command(hidden: true) background: bool,
+        @cli.Command(hidden: true) refresh_l0: Option<str>,
+    },
+    Backfill {
+        @cli.Command(default: "all") source: str,
+        /// Use a separate checkpoint set to recover missing data. Reuse the ID to resume.
+        replay_id: Option<str>,
+        dry_run: bool,
+        limit: Option<u64>,
+    },
+    Consolidate { session: Option<str>, @cli.Command(default: "8") limit: u64 },
+    Status,
+    /// Report populated and empty sessions, turns and latest capture per host and agent.
+    Coverage,
+    /// Aggregate reported usage, including the number of priced reports, over recent days.
+    Usage { @cli.Command(default: "7") days: u32 },
+    Query { @cli.Command(positional: true) sql: str, limit: Option<u64> },
+    Search { @cli.Command(positional: true) query: str, layer: Option<str> },
+    L0 { @cli.Command(default: "") project: str },
+    Init,
+    /// Invoke a memory tool with a JSON arguments object on stdin.
+    Tool { @cli.Command(positional: true) name: str },
+    /// Print MCP tool definitions for native plugin adapters.
+    Tools,
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sqlite.C } {
+        cli.run_as("bm", "bm $VERSION") { (cmd: Cmd) -> u8 =>
+            try { run(cmd)?; 0 } catch { e => { std.sys.Stdio.eprintln("Error: ${e.msg}"); 1 } }
+        }
+    }
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { Error } {
+    let all = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut all)? } catch { e => fail Error.io(e) }
+        if n == 0 { break }
+    }
+    try { (move all).into_str()? } catch { _ => fail refused("stream did not contain valid UTF-8") }
+}
+
+priv fn write(text: str) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out(text)? } catch { e => fail Error.io(e) }
+}
+
+priv fn print(v: std.json.Value) needs { std.sys.Stdio } fails { Error } { write("${json.text(v)}\n")? }
+
+/// Upgrades the database at `path`, which must be there: a mistyped path must not make a new one.
+priv fn existing(path: str) needs { db.Store } fails { Error } {
+    ensure(files.exists(path), "expected existing database")?
+    db.open(path)?
+}
+
+priv fn one_of(value: str, allowed: [str], what: str) fails { Error } {
+    for a in allowed { if a == value { return } }
+    fail refused("unknown $what '$value'")
+}
+
+priv fn run(cmd: Cmd) needs { Host, wire.Sockets, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+    let c = Client { config: Config.load()? }
+    match cmd {
+        .Hook { agent, event } => {
+            one_of(agent, hooks.AGENTS, "agent")?
+            one_of(event, hooks.EVENTS, "event")?
+            let v = try { json.parse(read_stdin()?)? } catch { e => fail e.context("invalid hook JSON") }
+            if hooks.run(c, agent, event, v)? is .Some(out) { print(out)? }
+        }
+        .Flush { background, refresh_l0 } => {
+            if refresh_l0 is .Some(project) { let _ = try c.l0(project) }
+            print(json.obj([("flushed", json.uint(c.flush(background)?))]))?
+        }
+        .Reindex { db: path } => {
+            existing(path)?
+            print(analytics.reindex(path)?)?
+        }
+        .AliasHost { db: path, from, to } => {
+            existing(path)?
+            print(json.obj([("sessions_updated", json.int(db.rename_host(path, from, to)?))]))?
+        }
+        .Redact { db: path, apply } => {
+            let at = path ?? c.config.db_path
+            db.open(at)?
+            print(redact.existing(at, apply)?)?
+        }
+        .Resume { project, exclude_session } => {
+            print(c.tool("sessions_resume", json.obj([("project", json.s(project)), ("exclude_session", json.opt_str(exclude_session))]))?)?
+        }
+        .Mcp => mcp.run(c)?,
+        .Ingest { session, agent, cwd, project, event_type, role, tool_name, content, dedupe_key, transcript_record } => {
+            let dir: str = if cwd is .Some(given) { given.clone() } else { std.sys.Fs.resolve(".") ?? "" }
+            let s = Session { id: session.clone(), agent: agent.clone(), host: c.config.host.clone(), project: if project is .Some(p) { p.clone() } else { backfill.project(dir) }, cwd: dir }
+            let data = if content is .Some(given) { given.clone() } else { read_stdin()? }
+            ensure(!session.is_empty(), "missing session")?
+            let events: Vec<Event> = if transcript_record {
+                let key = if dedupe_key is .Some(k) { k.clone() } else { files.unique()? }
+                backfill.parse_record(mut s, json.parse(data)?, key)
+            } else {
+                one_of(event_type, EVENT_TYPES, "event type")?
+                [Event {
+                    session_id: session.clone(), kind: event_type.clone(), content: data, role: role.clone(), tool_name: tool_name.clone(),
+                    ts_ms: .Some(now_ms()), dedupe_key: dedupe_key.clone(),
+                }]
+            }
+            c.spool(Batch { sessions: [s], events })?
+            kick(.None)?
+            print(json.obj([("spooled", json.bool(true))]))?
+        }
+        .Backfill { source, replay_id, dry_run, limit } => print(backfill.run(c, source, limit, dry_run, replay_id)?)?,
+        .Status => {
+            let waiting: u64 = if files.exists(c.config.spool_dir) { c.queued()?.len() } else { 0 }
+            print(json.with(c.stats()?, "local_pending_files", json.uint(waiting)))?
+        }
+        .Coverage => print(c.tool("sessions_query", json.obj([
+            ("sql", json.s("SELECT host,agent,count(*) sessions,sum(event_count=0) empty_sessions,sum(turn_count>0) with_user_turns,sum(event_count) events,max(last_event_at) FILTER (WHERE event_count>0) latest_event_ms FROM sessions GROUP BY host,agent ORDER BY host,agent")),
+            ("limit", json.int(1000)),
+        ]))?)?,
+        .Usage { days } => {
+            let stats = c.stats()?
+            let since = now_ms() - days.to_i64() * 86_400_000
+            let rows = c.tool("sessions_query", json.obj([("sql", json.s("SELECT host,agent,count(*) reports,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cache_read_tokens) cache_read_tokens,sum(cache_write_tokens) cache_write_tokens,sum(reasoning_tokens) reasoning_tokens,count(cost_usd) priced_reports,sum(cost_usd) reported_usd,sum(CASE WHEN agent='codex' THEN max(coalesce(input_tokens,0)-coalesce(cache_read_tokens,0),0) ELSE input_tokens END) uncached_input_tokens FROM event_usage JOIN sessions USING(session_id) WHERE ts_ms >= $since AND coalesce(model,'')<>'<synthetic>' GROUP BY host,agent ORDER BY reported_usd DESC"))]))?
+            print(json.with(rows, "historical_index_complete", json.bool(json.int_at(stats, "usage_through_id") == json.int_at(stats, "usage_target_id"))))?
+        }
+        .Query { sql, limit } => print(c.tool("sessions_query", json.obj([("sql", json.s(sql)), ("limit", if limit is .Some(n) { json.uint(n) } else { json.null() })]))?)?,
+        .Search { query, layer } => print(c.tool("sessions_search", json.obj([("query", json.s(query)), ("layer", json.opt_str(layer))]))?)?,
+        .L0 { project } => write(c.cached_l0(project))?,
+        .Init => {
+            let path = Config.path()?
+            try { files.create(path, Config.default()?.encode())? } catch { e => fail e.context("creating config (existing configs are preserved)") }
+            print(json.obj([("config", json.s(path))]))?
+        }
+        .Tool { name } => {
+            print(c.tool(name, json.parse(read_stdin()?)?)?)?
+        }
+        .Tools => print(json.list(tools.all()))?,
+        .Consolidate { session, limit } => print(c.consolidate(session, limit)?)?,
+        .Serve { bind, db: path, token } => {
+            let used = c.config.clone()
+            if path is .Some(given) { used.db_path = given.clone() }
+            if token is .Some(given) { used.token = given.clone() }
+            server.serve(used, bind)?
+        }
+    }
+}

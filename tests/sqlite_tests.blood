@@ -1,0 +1,38 @@
+namespace bm.sqlite
+
+test "values, scripts, transactions and the read guard" {
+    provide { std.sys.Host, C } {
+        let dir = std.r#test.TempDir.with_prefix("bm-sqlite")?
+        defer std.r#test.TempDir.close(move dir)?
+        let c = Conn.open(dir.join("t.db"), .Create, 1000)?
+        defer Conn.close(move c)
+        c.script("CREATE TABLE t(a,b,c); CREATE VIRTUAL TABLE f USING fts5(x, tokenize='porter unicode61'); -- end\n")?
+        assert c.run("INSERT INTO t VALUES(?1,?2,?3)", [int(7), text("λ🍊\n"), .Null])? == 1
+        assert c.run("INSERT INTO t VALUES(?1,?2,?3)", [.Real { v: 0.25 }, text(""), int(-1)])? == 1
+        let rows = c.objects("SELECT a,b,c,x'0aff' h FROM t", [])?
+        assert bm.json.text(rows[0]) == "{\"a\":7,\"b\":\"λ🍊\\n\",\"c\":null,\"h\":{\"hex\":\"0aff\"}}"
+        assert bm.json.text(rows[1]) == "{\"a\":0.25,\"b\":\"\",\"c\":-1,\"h\":{\"hex\":\"0aff\"}}"
+
+        let failed: Option<()> = try c.write() {
+            let _ = c.run("DELETE FROM t", [])?
+            fail bm.refused("no")
+        }
+        assert failed.is_none()
+        assert c.value("SELECT count(*) FROM t", [])?.as_int() == 2
+
+        let g = c.guard(std.sys.Clock.now() + 200_000_000)?
+        defer Guard.close(move g)
+        let _ = c.value("SELECT EXISTS(SELECT 1 FROM f WHERE f MATCH 'x')", [])?
+        g.lock()
+        assert c.value("SELECT count(*) FROM t", [])?.as_int() == 2
+        for bad in ["DELETE FROM t", "SELECT 1; SELECT 2", "PRAGMA user_version", "", "SELECT * FROM pragma_table_info('t')"] {
+            let refused = try { let st = c.prepare_read(bad)?; Stmt.close(move st); false } catch { bm.Error { .. } => true }
+            assert refused
+        }
+        let stopped = try {
+            let _ = c.value("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n) SELECT count(*) FROM n", [])?
+            false
+        } catch { bm.Error { fault, .. } => fault is .Sqlite { code: 9 } }
+        assert stopped
+    }
+}

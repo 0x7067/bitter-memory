@@ -1,0 +1,128 @@
+/// Imports OpenCode's database, in its old and new layouts.
+namespace bm.opencode
+
+pub fn collect(c: bm.Client, path: str, marks: str, limit: u64, dry: bool) -> u64 needs { bm.backfill.Import } fails { bm.Error } {
+    let d = bm.sqlite.Conn.open(path, .ReadOnly, 5000)?
+    defer d.close()
+    let old = has_table(d, "part")?
+    let new = has_table(d, "session_message")?
+    bm.ensure(old || new, "unrecognized OpenCode schema: $path")?
+    let count: u64 = 0
+    if old && limit > 0 { count += rows(c, d, "opencode:$path", OLD, false, marks, limit, dry)? }
+    if new && count < limit { count += rows(c, d, "opencode-v2:$path", NEW, true, marks, limit - count, dry)? }
+    count
+}
+
+pub fn has_table(d: bm.sqlite.Conn, name: str) -> bool needs { bm.sqlite.Lib } fails { bm.Error } {
+    d.value("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)", [bm.sqlite.text(name)])?.as_int() == 1
+}
+
+priv const NEW: str = "SELECT t.ts,t.k,t.data,t.session_id,s.directory,coalesce(s.title,''),t.created,t.role,t.kind
+         FROM (
+             SELECT m.time_updated ts, 'm:'||m.id k, m.data, m.session_id,
+                    m.time_created created, m.type role, 'message' kind
+             FROM session_message m
+             UNION ALL
+             SELECT p.time_updated, 'p:'||p.message_id||':'||p.ordinal, p.data, p.session_id,
+                    p.time_created, m.type, p.type
+             FROM session_part p JOIN session_message m ON m.id=p.message_id
+         ) t JOIN session_v2 s ON s.id=t.session_id
+         WHERE (t.ts,t.k)>(?1,?2) ORDER BY t.ts,t.k LIMIT ?3"
+
+priv const OLD: str = "SELECT t.ts,t.k,t.data,t.session_id,s.directory,s.title,t.created,t.role,NULL
+         FROM (
+             SELECT m.time_updated ts, 'm:'||m.id k, m.data, m.session_id,
+                    m.time_created created, json_extract(m.data,'$.role') role
+             FROM message m
+             UNION ALL
+             SELECT p.time_updated, 'p:'||p.id, p.data, p.session_id,
+                    p.time_created, json_extract(m.data,'$.role')
+             FROM part p JOIN message m ON m.id=p.message_id
+         ) t JOIN session s ON s.id=t.session_id
+         WHERE (t.ts,t.k)>(?1,?2) ORDER BY t.ts,t.k LIMIT ?3"
+
+/// Rows are read in the order they changed, so an edited message comes round again.
+priv fn rows(c: bm.Client, d: bm.sqlite.Conn, key: str, sql: str, new: bool, marks: str, limit: u64, dry: bool) -> u64 needs { bm.backfill.Import } fails { bm.Error } {
+    let marks = bm.backfill.marks(marks, dry)?
+    defer marks.close()
+    let mark = marks.get(key)? ?? bm.backfill.Mark {}
+    let st = d.prepare(sql)?
+    defer st.close()
+    st.bind([bm.sqlite.int(mark.row_ts), bm.sqlite.text(mark.row_key), bm.sqlite.uint(std.num.min(limit, 9_223_372_036_854_775_807))])?
+    let count: u64 = 0
+    let batch = bm.Batch {}
+    let bytes: u64 = 0
+    while st.next()? {
+        let row = st.row()
+        mark.row_ts = row[0].as_int()
+        mark.row_key = row[1].as_text()
+        bytes += row[2].as_text().len()
+        read_row(c, row, new, mut batch)?
+        count += 1
+        if batch.events.len() >= 64 || bytes >= 1_048_576 {
+            let full = std.mem.replace(mut batch, bm.Batch {})
+            if !dry {
+                c.spool(move full)?
+                marks.put(key, mark)?
+            }
+            bytes = 0
+        }
+    }
+    if !dry && !batch.events.is_empty() {
+        c.spool(move batch)?
+        marks.put(key, mark)?
+    }
+    count
+}
+
+priv fn read_row(c: bm.Client, row: Vec<bm.sqlite.Val>, new: bool, mut batch: bm.Batch) fails { bm.Error } {
+    let k = row[1].as_text()
+    let raw = row[2].as_text()
+    let v = bm.json.parse(raw)?
+    let cwd = row[4].as_text()
+    let created = row[6].as_int()
+    let role = row[7].as_text()
+    let kind = row[8].as_opt_text() ?? bm.json.field(v, ["type"])
+    batch.sessions.push(bm.Session {
+        id: row[3].as_text(), agent: "opencode", host: c.config.host.clone(), project: bm.backfill.project(cwd), cwd,
+        title: row[5].as_text(), started_at: .Some(created),
+    })
+    let key = bm.files.sha256("${if new { "opencode-v2" } else { "opencode" }}:$k:${row[0].as_int()}:${bm.files.sha256(raw)}")
+    // A message and its closing part report the same usage, so parts are marked and not charged.
+    // The new layout keeps a part's kind outside `data`.
+    let meta = v.clone()
+    if v.is_object() {
+        if k.starts_with("p:") {
+            meta = bm.json.with(move meta, "bm_opencode_kind", bm.json.s("part"))
+            if new && bm.json.at(v, "type").is_none() { meta = bm.json.with(move meta, "type", bm.json.s(kind)) }
+        } else {
+            meta = bm.json.with(bm.json.with(move meta, "bm_opencode_kind", bm.json.s("message")), "bm_usage_key", bm.json.s("opencode:$k"))
+        }
+    }
+    let content = raw
+    if bm.json.at(v, "text") is .Some(x) { content = bm.json.content(x) }
+    else if bm.json.path(v, ["state", "input"]) is .Some(x) { content = bm.json.content(x) }
+    else if new && kind == "message" && bm.json.at(v, "content") is .Some(x) { content = bm.json.content(x) }
+    let event = bm.Event {
+        session_id: row[3].as_text(),
+        kind: if kind == "tool" { "tool_call" }
+            else if kind == "text" || (kind == "message" && (role == "user" || role == "assistant")) { bm.backfill.role_kind(role) }
+            else { "system_note" },
+        content, role,
+        tool_name: if new && kind == "tool" { bm.json.field(v, ["tool", "name"]) } else { bm.json.field(v, ["tool"]) },
+        ts_ms: .Some(created), dedupe_key: .Some(key.clone()), metadata: move meta,
+    }
+    let result: Option<str> = .None
+    if kind == "tool" {
+        if bm.json.path(v, ["state", "output"]) is .Some(x) { result = .Some(bm.json.content(x)) }
+        else if bm.json.path(v, ["state", "error"]) is .Some(x) { result = .Some(bm.json.content(x)) }
+    }
+    batch.events.push(event.clone())
+    if result is .Some(text) {
+        event.kind = "tool_result"
+        event.role = "tool"
+        event.content = text.clone()
+        event.dedupe_key = .Some("$key:result")
+        batch.events.push(move event)
+    }
+}

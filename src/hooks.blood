@@ -1,0 +1,131 @@
+/// What agents run on their lifecycle events. A hook only queues what happened and prints the
+/// startup facts, so it never waits on the server unless there is no snapshot yet.
+namespace bm.hooks
+
+pub const AGENTS: [str; 6] = ["claude", "codex", "antigravity", "grok", "cursor", "devin"]
+pub const EVENTS: [str; 4] = ["session-start", "user-prompt", "stop", "post-tool"]
+
+/// Whether this is a subagent or worker session, which gets no startup facts.
+priv fn is_worker(v: std.json.Value, transcript: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("BM_SKIP_L0") == .Some("1") || std.sys.Env.var("CLAUDE_CODE_HEADLESS") == .Some("1") { return true }
+    if std.sys.Env.var_non_empty("CLAUDE_CODE_CHILD_SESSION").is_some() { return true }
+    if !bm.json.field(v, ["agent_id", "agentId", "agent_type", "agentType"]).is_empty() { return true }
+    let side = if bm.json.at(v, "is_sidechain").is_some() { "is_sidechain" } else { "isSidechain" }
+    bm.json.is_true(v, side) || transcript.contains("/subagents/") || transcript.contains("\\subagents\\")
+}
+
+/// The replay key an event ID gives. Without a usable ID repeated prompts are not known to be
+/// duplicates, so they get none and the spool gives each its own.
+pub fn event_key(v: std.json.Value, agent: str, session: str, event: str) -> Option<str> {
+    for name in ["event_id", "eventId", "event-id"] {
+        let .Some(found) = bm.json.at(v, name) else { continue }
+        if found.as_str() is .Some(text) {
+            if !std.text.trim_view(text).is_empty() { return .Some(bm.files.sha256("$agent:$session:$event:$text")) }
+        } else if found.as_u64() is .Some(n) { return .Some(bm.files.sha256("$agent:$session:$event:$n")) }
+    }
+    .None
+}
+
+/// The first of `keys` that `v` has.
+priv fn pick(v: std.json.Value, keys: [str]) -> Option<view std.json.Value> from { v } {
+    for k in keys { if v.get_view(k) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// Handles one hook call. Answers what to print, if anything.
+pub fn run(c: bm.Client, agent: str, event: str, v: std.json.Value) -> Option<std.json.Value> needs { bm.Host } fails { bm.Error } {
+    let cwd = bm.json.field(v, ["cwd", "workspace_root", "project_dir"])
+    if cwd.is_empty() && bm.json.at(v, "workspace_roots") is .Some(roots) && roots.at_view(0) is .Some(first) {
+        cwd = first.as_str() ?? ""
+    }
+    let project = bm.json.field(v, ["project"])
+    if project.is_empty() { project = bm.files.name(cwd) }
+    let transcript = bm.json.field(v, ["transcript_path", "transcriptPath"])
+    let id = bm.json.field(v, ["session_id", "sessionId", "conversation_id", "conversationId", "thread_id", "thread-id"])
+    if id.is_empty() { id = bm.files.stem(transcript) }
+    let session = bm.Session {
+        id: id.clone(),
+        agent: agent.clone(),
+        host: c.config.host.clone(),
+        cwd: cwd.clone(),
+        project: project.clone(),
+        branch: bm.json.field(v, ["branch", "gitBranch"]),
+    }
+    if event == "session-start" {
+        if !id.is_empty() { c.spool(bm.Batch { sessions: [move session] })? }
+        if is_worker(v, transcript) {
+            let _ = try bm.kick(.None)
+            return .None
+        }
+        let text = startup_facts(c, project)
+        let page = "<bitter-memory-l0>\n$text</bitter-memory-l0>"
+        // Cursor reads its startup context from the top level.
+        if agent == "cursor" { return .Some(bm.json.obj([("additional_context", bm.json.s(page))])) }
+        return .Some(bm.json.obj([("hookSpecificOutput", bm.json.obj([
+            ("hookEventName", bm.json.s("SessionStart")), ("additionalContext", bm.json.s(page)),
+        ]))]))
+    }
+    bm.ensure(!id.is_empty(), "hook requires session_id or transcript_path")?
+    let key = event_key(v, agent, id, event)
+    let tool = bm.json.field(v, ["tool_name", "toolName"])
+    let now = bm.now_ms()
+    let events: Vec<bm.Event> = []
+    let make = Maker { id: id.clone(), tool, now, key, whole: v.clone() }
+    match event {
+        "user-prompt" => events.push(make.event("user_message", "user", pick(v, ["prompt", "user_prompt", "message"]) ?? v)),
+        "post-tool" => {
+            if pick(v, ["tool_input", "input"]) is .Some(input) { events.push(make.event("tool_call", "assistant", input)) }
+            events.push(make.event("tool_result", "tool", pick(v, ["tool_response", "tool_output", "tool_result", "result"]) ?? v))
+        }
+        "stop" => {
+            let missed = transcript.is_empty()
+            if !missed {
+                try { let _ = bm.backfill.tail(c, agent, transcript, .Some(session.clone()), c.config.state("hook-cursors.json"), .None, false)? } catch {
+                    e => {
+                        missed = true
+                        bm.warn("transcript tail failed: ${e.msg}")
+                    },
+                }
+            }
+            if missed && pick(v, ["last_assistant_message", "last-assistant-message"]) is .Some(text) {
+                events.push(make.event("assistant_message", "assistant", text))
+            }
+            events.push(make.event("outcome", "system", v))
+        }
+        _ => fail bm.refused("unknown hook event"),
+    }
+    c.spool(bm.Batch { sessions: [move session], events })?
+    bm.kick(.None)?
+    .None
+}
+
+priv struct Maker { id: str, tool: str, now: i64, key: Option<str>, whole: std.json.Value }
+
+priv fn Maker.event(m: Maker, kind: str, role: str, data: std.json.Value) -> bm.Event {
+    bm.Event {
+        session_id: m.id.clone(),
+        kind: kind.clone(),
+        content: bm.json.content(data),
+        role: role.clone(),
+        tool_name: m.tool.clone(),
+        ts_ms: .Some(m.now),
+        dedupe_key: if m.key is .Some(k) { .Some("$k:$kind") } else { .None },
+        metadata: m.whole.clone(),
+    }
+}
+
+priv fn startup_facts(c: bm.Client, project: str) -> str needs { bm.Host } {
+    if std.sys.Env.var("BM_SYNC_L0") == .Some("1") {
+        // One deadline covers both: the facts first, then as much of the backlog as time allows.
+        let until = std.sys.Clock.now() + c.config.timeout_ms() * 1_000_000
+        let text = c.cached_l0(project)
+        let _ = try c.flush(false, .Some(until))
+        return text
+    }
+    if c.read_snapshot(project) is .Some(last) {
+        let _ = try bm.kick(if last.fresh { .None } else { .Some(project.clone()) })
+        return last.text.clone()
+    }
+    let _ = try bm.kick(.None)
+    c.cached_l0(project)
+}

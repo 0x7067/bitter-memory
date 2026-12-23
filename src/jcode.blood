@@ -1,0 +1,83 @@
+/// Imports jcode, which rewrites one JSON file per session. An offset into such a file means
+/// nothing, so a hash over the messages already taken says whether they are still the same.
+namespace bm.jcode
+
+pub fn collect(c: bm.Client, path: str, marks: str, limit: u64, dry: bool) -> u64 needs { bm.files.Disk, std.sys.Clock } fails { bm.Error } {
+    let marks = bm.backfill.marks(marks, dry)?
+    defer marks.close()
+    let key = "jcode:$path"
+    let .Some(bytes) = bm.files.read(path)? else { fail bm.refused("$path is gone") }
+    // Hashing first saves parsing an unchanged file, which can be many megabytes.
+    let whole = bm.files.sha256_bytes(bytes)
+    let mark = marks.get(key)? ?? bm.backfill.Mark {}
+    if mark.row_key == whole { return 0 }
+    let file = try { bm.json.parse_bytes(bytes)? } catch { e => fail e.context("invalid jcode snapshot $path") }
+    let .Some(messages) = bm.json.at(file, "messages") else { fail bm.refused("missing jcode messages") }
+    bm.ensure(messages.is_array(), "missing jcode messages")?
+    let id = bm.json.field(file, ["id"])
+    bm.ensure(!id.is_empty(), "missing jcode session id")?
+    let started = bm.backfill.time_at(file, "created_at")
+    if started is .None && messages.at_view(0) is .Some(m) { started = bm.backfill.time_at(m, "timestamp") }
+    if started is .None { started = bm.backfill.modified_ms(path) }
+    let model = if bm.json.at(file, "model") is .Some(m) { m.to_owned() } else { bm.json.null() }
+    let parent = if bm.json.at(file, "parent_id") is .Some(p) { p.to_owned() } else { bm.json.null() }
+    let cwd = bm.json.field(file, ["working_dir"])
+    // Only these fields: the file also holds environment snapshots and system prompts.
+    let session = bm.Session {
+        id: id.clone(), host: c.config.host.clone(), agent: "jcode", project: bm.backfill.project(cwd), cwd,
+        title: bm.json.field(file, ["title"]), started_at: started, metadata: .Some(bm.json.obj([("parent_id", move parent), ("model", model.clone())])),
+    }
+    let total = messages.len()
+    let start = mark.offset
+    let chain = bm.files.sha256(id)
+    for i in 0..std.num.min(start, total) { if messages.at_view(i) is .Some(m) { chain = bm.files.sha256("$chain${bm.json.text(m)}") } }
+    if start > total || chain != mark.first {
+        // Earlier messages changed. Keys use message ids, so taking all of them again adds only
+        // what is new.
+        start = 0
+        chain = bm.files.sha256(id)
+    }
+    let end = if limit < total - start { start + limit } else { total }
+    let batch = bm.Batch {}
+    let bytes: u64 = 0
+    for i in start..end {
+        let .Some(m) = messages.at_view(i) else { break }
+        bm.ensure(m.is_object(), "invalid jcode message at index $i")?
+        let mid = bm.json.field(m, ["id"])
+        if mid.is_empty() { mid = "index:$i" }
+        let raw = bm.json.text(m)
+        bytes += raw.len()
+        chain = bm.files.sha256("$chain$raw")
+        let own = session.clone()
+        let events = bm.backfill.parse_record(mut own, m.to_owned(), mid)
+        for e in events { bm.ensure(e.session_id == id, "unexpected jcode session id at index $i")? }
+        if bm.json.at(m, "model") is .None || (bm.json.at(m, "model") is .Some(x) && x.is_null()) {
+            events[0].metadata = bm.json.with(events[0].metadata.clone(), "model", model.clone())
+        }
+        bm.usage.stamp(mut events, "jcode", mid)
+        let shown = bm.json.field(m, ["display_role"])
+        for n in 0..events.len() {
+            if events[n].ts_ms is .None { events[n].ts_ms = started }
+            let kind: str = if bm.json.at(m, "content") is .Some(parts) && parts.is_array() && parts.at_view(n) is .Some(p) { bm.json.field(p, ["type"]) } else { "" }
+            if (events[n].role == "user" && (shown == "system" || shown == "background_task"))
+                || kind == "reasoning" || kind == "open_a_i_reasoning" || kind == "reasoning_trace" {
+                events[n].role = "system"
+                events[n].kind = "system_note"
+            }
+        }
+        batch.events.append_move(move events)
+        if batch.events.len() >= 64 || bytes >= 1_048_576 || i + 1 == end {
+            let full = std.mem.replace(mut batch, bm.Batch {})
+            if !dry {
+                full.sessions.push(session.clone())
+                c.spool(move full)?
+                mark.offset = i + 1
+                mark.first = chain.clone()
+                mark.row_key = if i + 1 == total { whole.clone() } else { "" }
+                marks.put(key, mark)?
+            }
+            bytes = 0
+        }
+    }
+    end - start
+}

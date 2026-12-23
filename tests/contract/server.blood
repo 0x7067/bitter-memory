@@ -1,0 +1,160 @@
+namespace bm.contract
+
+const EVENT: str = "{\"session_id\":\"s\",\"event_type\":\"user_message\",\"content\":\"use release profiles\",\"dedupe_key\":\"s:1\"}"
+const START: [str; 3] = ["hook", "claude", "session-start"]
+
+/// Session `s` of project `demo` with one event and one cited fact, `build`.
+priv fn seed(s: Server, value: str) needs { World } fails { bm.Error } {
+    let _ = s.post("/v1/sessions/upsert", "{\"session_id\":\"s\",\"project\":\"demo\",\"agent\":\"claude\"}")?
+    same(at(s.post("/v1/events/batch", "{\"events\":[$EVENT]}")?, ["inserted"])?, "1", "inserted")?
+    pin(s, value)?
+}
+
+priv fn pin(s: Server, value: str) needs { World } fails { bm.Error } {
+    let _ = s.post("/v1/tools/cache_set", "{\"scope\":\"project:demo\",\"key\":\"build\",\"value\":\"$value\",\"refs\":[{\"session_id\":\"s\",\"from_seq\":1,\"to_seq\":1}]}")?
+}
+
+const FACTS: [str; 2] = ["hookSpecificOutput", "additionalContext"]
+
+pub fn remote_api_spool_recovery_and_offline_context(h: Home) needs { World } fails { bm.Error } {
+    let s = h.serve()?
+    let hook = "{\"session_id\":\"s\",\"project\":\"demo\"}"
+    let vars = s.vars()
+    let live: Option<std.json.Value> = .None
+    let failed: Option<bm.Error> = try {
+        bm.ensure(s.get("/health")?.status == 200, "health")?
+        let page = s.get("/ui")?
+        bm.ensure(page.status == 200, "/ui")?
+        holds(page.body, "Bitter Memory")?
+        for a in [("app.js", "text/javascript"), ("app.css", "text/css")] {
+            let got = s.get("/ui/${a.0}")?
+            bm.ensure(got.status == 200 && got.content_type == a.1, "${a.0}: ${got.status} ${got.content_type}")?
+        }
+        for p in ["usage", "sessions", "session?id=s", "find?q=x"] {
+            bm.ensure(s.get("/v1/ui/$p")?.status == 401, "$p must require the token")?
+        }
+        bm.ensure(s.get("/ui/token")?.status == 403, "/ui/token must refuse a caller outside the tailnet")?
+        bm.ensure(s.get("/v1/stats", "other")?.status == 401, "a wrong token must be refused")?
+        seed(s, "release")?
+        same(at(h.run_env(["status"], "", vars)?, ["events"])?, "1", "events")?
+        same(at(h.run_env(["consolidate"], "", vars)?, ["configured"])?, "false", "configured")?
+        bm.ensure(at(h.run_env(["tool", "memory_describe"], "{}", vars)?, ["schema"])?.is_array(), "schema")?
+        let got = h.run_env(["tool", "cache_get"], "{\"project\":\"demo\",\"key\":\"build\"}", vars)?
+        same(at(got, ["entries", "0", "value"])?, "\"release\"", "value")?
+        same(at(got, ["truncated"])?, "false", "truncated")?
+        let first = h.run_env(START, hook, vars)?
+        holds(text_at(first, FACTS)?, "release [s:1-1]")?
+        live = .Some(first)
+        .None
+    } catch { e => .Some(e) }
+    s.stop()
+    if failed is .Some(e) { fail e }
+    same(h.run_env(START, hook, vars)?, bm.json.text(live ?? .Null), "offline facts")?
+    bm.ensure(h.exec(["hook", "claude", "user-prompt"], "{\"session_id\":\"s\",\"prompt\":\"offline\"}", vars)?.code == 0, "an offline hook must succeed")?
+    bm.ensure(h.exec(["flush"], "", vars)?.code != 0, "an offline flush must fail")?
+    // A batch the server took, whose answer was lost, is still in the spool.
+    let _ = h.write("data/bitter-memory/spool/000.sending", "{\"event\":$EVENT}\n")?
+    let _ = h.run(["flush"])?
+    same(at(h.run(["status"])?, ["events"])?, "2", "events after recovery")?
+    same(at(h.run(["flush"])?, ["flushed"])?, "0", "flushed")?
+}
+
+pub fn cursor_hooks_inject_context_and_record_tool_output(h: Home) needs { World } fails { bm.Error } {
+    let s = h.serve()?
+    let vars = s.vars()
+    let failed: Option<bm.Error> = try {
+        let cursor = h.run_env(["hook", "cursor", "session-start"], "{\"session_id\":\"cursor-s\",\"workspace_roots\":[\"${h.dir}/proj\"]}", vars)?
+        holds(text_at(cursor, ["additional_context"])?, "<bitter-memory-l0>")?
+        same(at(cursor, ["hookSpecificOutput"])?, "null", "hookSpecificOutput")?
+        let claude = h.run_env(START, "{\"session_id\":\"claude-s\",\"project\":\"proj\"}", vars)?
+        bm.ensure(at(claude, FACTS)?.is_str(), "additionalContext")?
+        let _ = h.run_env(["hook", "cursor", "post-tool"], "{\"conversation_id\":\"cursor-s\",\"tool_name\":\"Shell\",\"tool_input\":{\"command\":\"npm test\"},\"tool_output\":\"{\\\"stdout\\\":\\\"ok\\\"}\"}", vars)?
+        let _ = h.run_env(["flush"], "", vars)?
+        let got = h.run_env(["query", "SELECT tool_name,content FROM events WHERE session_id='cursor-s' AND event_type='tool_result'"], "", vars)?
+        same(at(got, ["rows"])?, "[[\"Shell\",\"{\\\"stdout\\\":\\\"ok\\\"}\"]]", "tool result")?
+        .None
+    } catch { e => .Some(e) }
+    s.stop()
+    if failed is .Some(e) { fail e }
+}
+
+pub fn session_start_warm_cache_fast_and_worker_lanes_skip_l0(h: Home) needs { World } fails { bm.Error } {
+    let s = h.serve()?
+    let vars = s.vars()
+    vars.push("BM_HOOK_TIMEOUT_MS=2000")
+    let input = "{\"session_id\":\"s\",\"project\":\"demo\"}"
+    let live: std.json.Value = .Null
+    let failed: Option<bm.Error> = try {
+        seed(s, "release")?
+        live = h.run_env(START, input, vars)?
+        holds(text_at(live, FACTS)?, "release [s:1-1]")?
+        for lane in [
+            (input.clone(), "CLAUDE_CODE_CHILD_SESSION=1"),
+            (input.clone(), "BM_SKIP_L0=1"),
+            ("{\"session_id\":\"s\",\"project\":\"demo\",\"agent_id\":\"sub-1\"}", "X=1"),
+            ("{\"session_id\":\"s\",\"project\":\"demo\",\"is_sidechain\":true}", "X=1"),
+            ("{\"session_id\":\"s\",\"project\":\"demo\",\"transcript_path\":\"/tmp/p/subagents/a.jsonl\"}", "X=1"),
+        ] {
+            let env = vars.clone()
+            env.push(lane.1.clone())
+            let out = h.exec(START, lane.0, env)?
+            bm.ensure(out.code == 0 && out.stdout.is_empty(), "a worker session must get no facts, got ${out.stdout}")?
+        }
+        .None
+    } catch { e => .Some(e) }
+    s.stop()
+    if failed is .Some(e) { fail e }
+    let from = std.sys.Clock.now()
+    let cached = h.run_env(START, input, vars)?
+    let ms = (std.sys.Clock.now() - from) / 1_000_000
+    same(cached, bm.json.text(live), "cached facts")?
+    bm.ensure(ms < 500, "a warm cache must not wait for a dead server, took $ms ms")?
+}
+
+pub fn stale_l0_cache_past_max_stale_refreshes_synchronously(h: Home) needs { World } fails { bm.Error } {
+    let s = h.serve()?
+    let vars = s.vars()
+    vars.push("BM_HOOK_TIMEOUT_MS=2000")
+    vars.push("BM_L0_CACHE_TTL_SECS=0")
+    let input = "{\"session_id\":\"s\",\"project\":\"demo\"}"
+    let failed: Option<bm.Error> = try {
+        seed(s, "v1")?
+        let env = vars.clone()
+        env.push("BM_L0_CACHE_MAX_STALE_SECS=3600")
+        holds(text_at(h.run_env(START, input, env)?, FACTS)?, "v1 [s:1-1]")?
+        pin(s, "v2")?
+        std.sys.Clock.sleep(std.time.millis(20))
+        env = vars.clone()
+        env.push("BM_L0_CACHE_MAX_STALE_SECS=0")
+        holds(text_at(h.run_env(START, input, env)?, FACTS)?, "v2 [s:1-1]")?
+        .None
+    } catch { e => .Some(e) }
+    s.stop()
+    if failed is .Some(e) { fail e }
+}
+
+pub fn session_start_omits_expired_entries_without_losing_durable_ones(h: Home) needs { World } fails { bm.Error } {
+    let vars: Vec<str> = ["BM_L0_CACHE_TTL_SECS=60"]
+    let _ = h.run(["ingest", "--session", "fixture", "--agent", "claude", "--project", "fixture", "--content", "synthetic evidence"])?
+    let _ = h.run(["flush"])?
+    for f in [("temporary", "synthetic temporary fact", "3600"), ("durable", "synthetic durable fact", "null")] {
+        let _ = h.tool("cache_set", "{\"scope\":\"project:fixture\",\"key\":\"${f.0}\",\"value\":\"${f.1}\",\"refs\":[{\"session_id\":\"fixture\",\"from_seq\":1,\"to_seq\":1}],\"ttl_seconds\":${f.2}}")?
+    }
+    let first = h.exec(["l0", "--project", "fixture"], "", vars)?.stdout
+    holds(first, "synthetic temporary fact")?
+    holds(first, "synthetic durable fact")?
+    // Move the deadline into the past, as if the clock had passed it.
+    let snapshot: str = ""
+    for f in try { std.sys.Fs.list(h.path("cache/bitter-memory"))? } catch { e => fail bm.Error.io(e) } {
+        if f.name.ends_with(".v3.json") { snapshot = h.path("cache/bitter-memory/${f.name}") }
+    }
+    let .Some(raw) = bm.files.read(snapshot)? else { fail bm.refused("no startup snapshot") }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let from = std.text.find(text, "\"expires_at\":1") ?? 0
+    bm.ensure(from > 0, "no deadline in $text")?
+    let end = std.text.find_byte_from(text, from + 13) { b => b < '0' || b > '9' } ?? text.len()
+    let _ = h.write(snapshot, "${text[0..from + 14]}${text[end..text.len()]}")?
+    let out = h.exec(START, "{\"project\":\"fixture\"}", vars)?.stdout
+    bm.ensure(!out.contains("synthetic temporary fact"), "an expired fact was shown: $out")?
+    holds(out, "synthetic durable fact")?
+}

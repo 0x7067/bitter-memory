@@ -1,0 +1,70 @@
+/// Splitting text on Unicode white space, where Blood's own functions only know ASCII.
+namespace bm.text
+
+/// How many bytes the white space character at `i` takes, or 0 when there is something else.
+fn space_at(s: str, i: u64) -> u64 {
+    let c = s.byte(i)
+    if c < 0x80 { return if c == ' ' || (c >= 9 && c <= 13) { 1 } else { 0 } }
+    if c == 0xc2 { return if i + 1 < s.len() && (s.byte(i + 1) == 0x85 || s.byte(i + 1) == 0xa0) { 2 } else { 0 } }
+    if c < 0xe1 || c > 0xe3 || i + 2 >= s.len() { return 0 }
+    let b = s.byte(i + 1)
+    let d = s.byte(i + 2)
+    let blank = match c {
+        0xe1 => b == 0x9a && d == 0x80,
+        0xe2 => (b == 0x80 && (d <= 0x8a || d == 0xa8 || d == 0xa9 || d == 0xaf)) || (b == 0x81 && d == 0x9f),
+        _ => b == 0x80 && d == 0x80,
+    }
+    if blank { 3 } else { 0 }
+}
+
+/// The first byte at or after `i` that is not white space.
+pub fn skip_space(s: str, i: u64) -> u64 {
+    let at = i
+    while at < s.len() {
+        let n = space_at(s, at)
+        if n == 0 { break }
+        at += n
+    }
+    at
+}
+
+/// The end of the word that starts at `i`.
+pub fn skip_word(s: str, i: u64) -> u64 {
+    let at = i
+    while at < s.len() && space_at(s, at) == 0 { at += 1 }
+    at
+}
+
+pub fn trim(s: str) -> view str from { s } {
+    let from = skip_space(s, 0)
+    let end = s.len()
+    while end > from {
+        let n: u64 = if space_at(s, end - 1) == 1 { 1 }
+            else if end >= from + 2 && space_at(s, end - 2) == 2 { 2 }
+            else if end >= from + 3 && space_at(s, end - 3) == 3 { 3 }
+            else { break }
+        end -= n
+    }
+    s[from..end]
+}
+
+pub fn is_blank(s: str) -> bool { skip_space(s, 0) == s.len() }
+
+/// Whether `s` holds a control character.
+pub fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < s.len() && s.byte(i + 1) < 0xa0) { return true }
+    }
+    false
+}
+
+/// Where `needle` first is at or after `from`.
+pub fn find(s: str, needle: str, from: u64 = 0) -> Option<u64> {
+    try { .Some(std.text.find_from(s, needle, from)?) } catch { _ => .None }
+}
+
+pub fn contains_any(s: str, needles: [str]) -> bool {
+    for n in needles { if s.contains(n) { return true } }
+    false
+}

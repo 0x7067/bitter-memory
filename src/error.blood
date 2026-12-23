@@ -1,0 +1,34 @@
+namespace bm
+
+/// What went wrong, for the few callers that act on more than the message.
+@derive(Copy, Eq)
+pub enum Fault {
+    /// Bad input or a failed check.
+    Refused
+    /// The server answered with this status.
+    Status { code: u16 }
+    /// The server could not be reached or did not answer in time.
+    Offline
+    Sqlite { code: i32 }
+    Io
+}
+
+pub struct Error {
+    pub fault: Fault
+    pub msg: str
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) { s.push(x.msg) }
+}
+
+pub fn refused(msg: str) -> Error { Error { fault: .Refused, msg: msg.clone() } }
+
+pub fn Error.io(e: std.sys.IoError) -> Error { Error { fault: .Io, msg: "$e" } }
+
+pub fn Error.context(e: Error, what: str) -> Error { Error { fault: e.fault, msg: "$what: ${e.msg}" } }
+
+/// Fails with `msg` unless `ok`.
+pub fn ensure(ok: bool, msg: str) fails { Error } {
+    if !ok { fail refused(msg) }
+}

@@ -1,0 +1,57 @@
+/// Indexes for wide transcripts, and the project summary built on them.
+namespace bm.analytics
+
+priv const INDEX: str = "CREATE INDEX IF NOT EXISTS events_dimensions
+    ON events(ts_ms,event_type,role,tool_name,session_id,seq)"
+
+/// Indexing a large existing log takes a while, so only an empty one gets `INDEX` here.
+pub fn init(d: bm.sqlite.Conn) needs { bm.sqlite.Lib } fails { bm.Error } {
+    d.script("CREATE INDEX IF NOT EXISTS sessions_project_recent
+        ON sessions(project,last_event_at DESC,session_id);
+        CREATE INDEX IF NOT EXISTS sessions_agent_host ON sessions(agent,host,session_id)")?
+    if d.value("SELECT EXISTS(SELECT 1 FROM events)", [])?.as_int() == 0 { d.script(INDEX)? }
+}
+
+pub fn reindex(path: str) -> std.json.Value needs { bm.db.Store } fails { bm.Error } {
+    bm.db.with(path) { d => d.script(INDEX)? }?
+    bm.usage.backfill(path)?
+    bm.db.with(path) { d => bm.db.stats(d)? }?
+}
+
+/// What happened last in `project`, with sequence numbers to verify it.
+pub fn resume(d: bm.sqlite.Conn, project: str, exclude: Option<str>, limit: u64) -> std.json.Value needs { bm.sqlite.Lib } fails { bm.Error } {
+    bm.ensure(!std.text.trim(project).is_empty(), "specify a project")?
+    // One snapshot, so an ingest in between cannot move a session to another project. The caller
+    // closes the connection, which ends it.
+    d.script("BEGIN")?
+    let sessions: Vec<std.json.Value> = []
+    for s in d.objects("SELECT session_id,agent,host,last_event_at,branch,substr(title,1,180) title,
+        summary_through_seq,event_count FROM sessions WHERE project=?1 AND event_count>0
+        AND (?2 IS NULL OR session_id<>?2)
+        ORDER BY last_event_at DESC,session_id LIMIT ?3",
+        [bm.sqlite.text(project), bm.sqlite.opt_text(exclude), bm.sqlite.uint(std.num.clamp(limit, 1, 6))])? {
+        let id = bm.sqlite.text(bm.json.field(s, ["session_id"]))
+        // 80 events bounds the scan for sessions that are nearly all tool calls.
+        let evidence = d.objects("WITH tail AS MATERIALIZED (
+            SELECT seq,event_type,ts_ms,substr(content,1,600) excerpt FROM events
+            WHERE session_id=?1 ORDER BY seq DESC LIMIT 80
+        ), distinct_turns AS (
+            SELECT *, lag(ts_ms) OVER (PARTITION BY event_type,excerpt ORDER BY seq DESC) AS newer
+            FROM tail
+        ), ranked AS (
+            SELECT *,row_number() OVER(PARTITION BY event_type ORDER BY seq DESC) AS n
+            FROM distinct_turns WHERE (newer IS NULL OR abs(1.0*newer-ts_ms)>=1000) AND event_type IN ('user_message','assistant_message','outcome','error')
+            AND trim(excerpt)<>'' AND ltrim(excerpt) NOT LIKE '[bb system]%'
+            AND ltrim(excerpt) NOT LIKE '<task-notification%'
+        ) SELECT seq,event_type,ts_ms,excerpt FROM ranked WHERE n<=2 ORDER BY seq", [id.clone()])?
+        let episodes = d.objects("SELECT from_seq,to_seq,substr(summary,1,600) summary,
+            substr(decisions_json,1,500) decisions_excerpt FROM episodes WHERE session_id=? ORDER BY to_seq DESC LIMIT 1", [id])?
+        let latest = episodes.get_cloned(0) ?? bm.json.null()
+        sessions.push(bm.json.with(bm.json.with(s.clone(), "recent_evidence", bm.json.list(move evidence)), "latest_episode", move latest))
+    }
+    bm.json.obj([
+        ("project", bm.json.s(project)),
+        ("sessions", bm.json.list(move sessions)),
+        ("guidance", bm.json.s("Historical excerpts only. Verify decisions and later corrections with sessions_read before acting.")),
+    ])
+}

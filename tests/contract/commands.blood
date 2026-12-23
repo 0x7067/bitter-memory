@@ -1,0 +1,169 @@
+namespace bm.contract
+
+pub fn mcp_stream(h: Home) needs { World } fails { bm.Error } {
+    let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\nbroken\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sessions_query\",\"arguments\":{\"sql\":\"SELECT 42\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"cache_set\",\"arguments\":{}}}"
+    let out = h.exec(["mcp"], input, [])?
+    bm.ensure(out.code == 0, out.stderr)?
+    let replies: Vec<std.json.Value> = []
+    for line in std.text.lines(out.stdout) { replies.push(bm.json.parse(line)?) }
+    bm.ensure(replies.len() == 5, "expected 5 replies, got ${replies.len()}")?
+    same(at(replies[0], ["result", "protocolVersion"])?, "\"2025-03-26\"", "protocolVersion")?
+    same(at(replies[1], ["error", "code"])?, "-32700", "parse error")?
+    bm.ensure(at(replies[2], ["result", "tools"])?.len() == 9, "expected 9 tools")?
+    same(at(bm.json.parse(text_at(replies[3], ["result", "content", "0", "text"])?)?, ["rows"])?, "[[42]]", "rows")?
+    same(at(replies[4], ["result", "isError"])?, "true", "isError")?
+}
+
+pub fn hooks_tail_complete_lines_once(h: Home) needs { World } fails { bm.Error } {
+    let whole = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"verbatim\\nλ\"},{\"type\":\"tool_use\",\"name\":\"ls\",\"input\":{}}]}}\n{\"type\":\"user\""
+    let path = h.write("transcript.jsonl", whole)?
+    let input = "{\"session_id\":\"s\",\"transcript_path\":\"$path\",\"event_id\":\"finish\"}"
+    let _ = h.run(["hook", "claude", "stop"], input)?
+    let _ = h.write("transcript.jsonl", "$whole,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"result\"}]}}\n")?
+    let _ = h.run(["hook", "claude", "stop"], input)?
+    let _ = h.run(["hook", "claude", "stop"], input)?
+    let _ = h.run(["flush"])?
+    same(h.rows("SELECT content FROM events WHERE event_type='assistant_message'")?, "[[\"verbatim\\nλ\"]]", "reply")?
+    same(h.rows("SELECT event_type,count(*) FROM events GROUP BY event_type ORDER BY event_type")?,
+        "[[\"assistant_message\",1],[\"outcome\",1],[\"tool_call\",1],[\"tool_result\",1]]", "events")?
+}
+
+pub fn missing_transcript_preserves_last_reply(h: Home) needs { World } fails { bm.Error } {
+    let _ = h.run(["hook", "codex", "stop"], "{\"session_id\":\"lost\",\"event_id\":\"end\",\"transcript_path\":\"${h.dir}/missing\",\"last_assistant_message\":\"verified result\"}")?
+    let _ = h.run(["flush"])?
+    let got = h.tool("sessions_read", "{\"session_id\":\"lost\"}")?
+    same(at(got, ["events", "0", "event_type"])?, "\"assistant_message\"", "event type")?
+    same(at(got, ["events", "0", "content"])?, "\"verified result\"", "content")?
+}
+
+pub fn concurrent_hook_writes(h: Home) needs { World } fails { bm.Error } {
+    let _ = h.run(["status"])?
+    let bad: str = ""
+    let running: Vec<std.sys.IoChild> = []
+    for n in 0..16 {
+        try {
+            let child = spawn(h.bin, ["hook", "codex", "user-prompt"], h.env([]))?
+            let _ = try child.write_all("{\"session_id\":\"s\",\"prompt\":\"prompt $n\"}")
+            child.close_stdin()
+            running.push(move child)
+        } catch { e => { bad = e.msg.clone() } }
+    }
+    for child in move running {
+        try {
+            let out = finish(move child, "")?
+            if out.code != 0 { bad = out.stderr.clone() }
+        } catch { e => { bad = e.msg.clone() } }
+    }
+    bm.ensure(bad.is_empty(), bad)?
+    let _ = h.run(["flush"])?
+    same(h.rows("select count(distinct content), min(seq),max(seq) from events")?, "[[16,1,16]]", "events")?
+}
+
+pub fn config_overrides_and_hook_adapters(h: Home) needs { World } fails { bm.Error } {
+    let _ = h.write("config/bitter-memory/config.toml", "db_path='~/custom.sqlite'\nspool_dir='~/incoming'\nhost='from-config'\n")?
+    for agent in ["claude", "codex", "antigravity", "grok", "cursor", "devin"] {
+        let _ = h.run(["hook", agent.clone(), "post-tool"], "{\"session_id\":\"$agent\",\"tool_name\":\"build\",\"tool_input\":{\"fast\":true},\"tool_response\":\"OK\"}")?
+    }
+    let _ = h.run(["flush"])?
+    bm.ensure(h.has("custom.sqlite") && h.has("incoming"), "configured paths were not used")?
+    same(h.rows("SELECT DISTINCT host FROM sessions")?, "[[\"fixture\"]]", "host")?
+    same(h.rows("SELECT count(*) FROM events WHERE tool_name='build' AND event_type='tool_result' AND content='OK'")?, "[[6]]", "results")?
+    same(at(h.run_env(["status"], "", ["BM_DB_PATH=${h.dir}/override.sqlite"])?, ["events"])?, "0", "events")?
+    bm.ensure(h.has("override.sqlite"), "BM_DB_PATH was not used")?
+}
+
+pub fn verbatim_unicode_paging(h: Home) needs { World } fails { bm.Error } {
+    let msg = "λ🍊\n🍋💚"
+    let _ = h.run(["ingest", "--session", "s", "--agent", "pi", "--content", msg.clone()])?
+    let _ = h.run(["flush"])?
+    let more: str = ""
+    let read: str = ""
+    for _ in 0..3 {
+        let page = h.tool("sessions_read", "{\"session_id\":\"s\",\"max_chars\":2$more}")?
+        let text = text_at(page, ["events", "0", "content"])?
+        bm.ensure(bm.count_chars(text) <= 2, "page too long: $text")?
+        read.push(text)
+        if at(page, ["truncated"])?.as_bool() == .Some(false) { break }
+        more = ",\"from_seq\":${bm.json.text(at(page, ["next", "from_seq"])?)},\"content_offset\":${bm.json.text(at(page, ["next", "content_offset"])?)}"
+    }
+    bm.ensure(read == msg, "read back $read")?
+}
+
+pub fn operational_commands_on_an_existing_log(h: Home) needs { World } fails { bm.Error } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let _ = h.write(".jcode/sessions/a.json", "{\"id\":\"a\",\"created_at\":\"$ts\",\"working_dir\":\"/tmp/app\",\"messages\":[{\"id\":\"reply\",\"timestamp\":\"$ts\",\"role\":\"assistant\",\"content\":\"release verified\",\"token_usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cost_usd\":0.25}}]}")?
+    let db = h.path("memory.db")
+    let vars: Vec<str> = ["BM_DB_PATH=$db", "BM_HOST=old"]
+    same(at(h.run_env(["backfill", "--source", "jcode"], "", vars)?, ["records"])?, "1", "records")?
+    same(at(h.run_env(["alias-host", "--db", db.clone(), "--from", "old", "--to", "new"], "", vars)?, ["sessions_updated"])?, "1", "sessions updated")?
+    same(at(h.run_env(["coverage"], "", vars)?, ["rows", "0", "0"])?, "\"new\"", "host")?
+    for _ in 0..2 {
+        same(at(h.run_env(["reindex", "--db", db.clone()], "", vars)?, ["dimensions_index"])?, "1", "dimensions_index")?
+        let usage = h.run_env(["usage"], "", vars)?
+        same(at(usage, ["historical_index_complete"])?, "true", "historical_index_complete")?
+        same(at(usage, ["rows", "0", "3"])?, "100", "input tokens")?
+        same(at(usage, ["rows", "0", "9"])?, "0.25", "cost")?
+    }
+    same(at(h.run_env(["status"], "", vars)?, ["local_pending_files"])?, "0", "pending")?
+    same(at(h.run_env(["resume", "app"], "", vars)?, ["sessions", "0", "recent_evidence", "0", "seq"])?, "1", "evidence")?
+    same(at(h.run_env(["search", "How was the release verified?"], "", vars)?, ["0", "session_id"])?, "\"a\"", "search")?
+}
+
+pub fn backfill_sources_resume_and_replay(h: Home) needs { World } fails { bm.Error } {
+    let _ = h.write(".claude/projects/p/s.jsonl", "{\"type\":\"user\",\"sessionId\":\"claude\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n")?
+    let _ = h.write(".codex/sessions/day/c.jsonl", "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"output\":\"exit 0\"}}\n")?
+    let _ = h.write(".pi/agent/sessions/p/pi.jsonl", "{\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"content\":[{\"text\":\"pi result\"}]}}\n")?
+    let _ = h.write(".gemini/antigravity-cli/brain/ag/.system_generated/logs/transcript.jsonl", "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"ls\"}]}\n")?
+    script(h.write(".local/share/opencode/opencode.db", "")?, "CREATE TABLE session(id,directory,title);CREATE TABLE message(id,session_id,time_created,time_updated,data);CREATE TABLE part(id,message_id,session_id,time_created,time_updated,data);INSERT INTO session VALUES('open','/dev/p','title');INSERT INTO message VALUES('m','open',1,1,'{\"role\":\"user\"}');INSERT INTO part VALUES('p','m','open',1,2,'{\"type\":\"text\",\"text\":\"open input\"}');")?
+    let state = "data/bitter-memory/backfill-state.json"
+    same(at(h.run(["backfill", "--dry-run"])?, ["records"])?, "6", "dry run")?
+    bm.ensure(!h.has(state), "a dry run must not write a checkpoint")?
+    same(at(h.run(["backfill", "--limit", "2"])?, ["records"])?, "2", "limited")?
+    same(at(h.run(["backfill"])?, ["records"])?, "4", "resumed")?
+    same(at(h.run(["backfill"])?, ["records"])?, "0", "repeated")?
+    try { std.sys.Fs.remove(h.path(state))? } catch { e => fail bm.Error.io(e) }
+    let _ = h.run(["backfill"])?
+    same(h.rows("SELECT agent,event_type FROM events JOIN sessions USING(session_id) ORDER BY agent,seq")?,
+        "[[\"antigravity\",\"tool_call\"],[\"claude\",\"user_message\"],[\"codex\",\"tool_result\"],[\"opencode\",\"system_note\"],[\"opencode\",\"user_message\"],[\"pi\",\"tool_result\"]]", "events")?
+}
+
+pub fn codex_catchup_resumes_across_moves_and_replays_without_duplicates(h: Home) needs { World } fails { bm.Error } {
+    let file = "rollout-2026-01-02T11-12-13-id.jsonl"
+    let first = "custom-codex/sessions/2026/01/02/$file"
+    let _ = h.write(first, "{\"type\":\"session_meta\",\"timestamp\":1767352333,\"payload\":{\"id\":\"id\",\"cwd\":\"/work/example\"}}\n{\"type\":\"event_msg\",\"timestamp\":1767352334,\"payload\":{\"type\":\"user_message\",\"message\":\"test\"}}\n")?
+    let vars: Vec<str> = ["CODEX_HOME=${h.dir}/custom-codex"]
+    codex(h, vars, ["--dry-run"], 2)?
+    bm.ensure(!h.has("data"), "a dry run must not create the data directory")?
+    codex(h, vars, ["--limit", "1"], 1)?
+    codex(h, vars, [], 1)?
+    codex(h, vars, [], 0)?
+    let _ = h.write("custom-codex/archived_sessions/x", "")?
+    try { std.sys.Fs.rename(h.path(first), h.path("custom-codex/archived_sessions/$file"))? } catch { e => fail bm.Error.io(e) }
+    codex(h, vars, [], 2)?
+    codex(h, vars, ["--replay-id", "repair"], 2)?
+    codex(h, vars, ["--replay-id", "repair"], 0)?
+    same(h.rows("SELECT count(*),min(ts_ms) FROM events WHERE session_id='id'")?, "[[2,1767352333000]]", "events")?
+}
+
+priv fn codex(h: Home, vars: Vec<str>, extra: [str], want: u64) needs { World } fails { bm.Error } {
+    let args: Vec<str> = ["backfill", "--source", "codex"]
+    for a in extra { args.push(a.clone()) }
+    same(at(h.run_env(args, "", vars)?, ["records"])?, "$want", "records")?
+}
+
+const SESSIONS: str = "SELECT session_id,event_count,json_extract(metadata_json,'$.parent_session_id'),project FROM sessions ORDER BY session_id"
+
+pub fn claude_subagents_import_as_linked_sessions(h: Home) needs { World } fails { bm.Error } {
+    let line = "\"type\":\"user\",\"sessionId\":\"main\",\"cwd\":\"/work/demo\",\"timestamp\":\"2026-01-02T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":"
+    let _ = h.write(".claude/projects/demo/main.jsonl", "{$line\"parent prompt\"},\"isSidechain\":false}\n")?
+    let side = ",\"isSidechain\":true,\"agentId\":\"a1\"}\n"
+    let _ = h.write(".claude/projects/demo/main/subagents/agent-a1.jsonl", "{$line\"task\"}$side{$line\"more\"}$side")?
+    let _ = h.run(["backfill", "--source", "claude"])?
+    same(h.rows(SESSIONS)?, "[[\"main\",1,null,\"demo\"],[\"main:agent-a1\",2,\"main\",\"demo\"]]", "sessions")?
+}
+
+pub fn forked_codex_rollout_keeps_its_own_identity(h: Home) needs { World } fails { bm.Error } {
+    let _ = h.write(".codex/sessions/2026/01/02/rollout-2026-01-02T00-00-00-child.jsonl", "{\"type\":\"session_meta\",\"payload\":{\"id\":\"child\",\"session_id\":\"parent\",\"cwd\":\"/work/child\",\"parent_thread_id\":\"parent\",\"thread_source\":\"subagent\"}}\n{\"type\":\"session_meta\",\"payload\":{\"id\":\"parent\",\"cwd\":\"/work/parent\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"done\"}}\n")?
+    let _ = h.run(["backfill", "--source", "codex"])?
+    same(h.rows(SESSIONS)?, "[[\"child\",3,\"parent\",\"child\"]]", "sessions")?
+}

@@ -1,0 +1,106 @@
+/// The contract every `bm` binary keeps with agents, scripts and stored data:
+/// `blood run bm.contract.main -- <path to bm> [name filter]`.
+namespace bm.contract
+
+priv fn run_test(i: u64, h: Home) needs { World } fails { bm.Error } {
+    match i {
+        0 => remote_api_spool_recovery_and_offline_context(h)?,
+        1 => cursor_hooks_inject_context_and_record_tool_output(h)?,
+        2 => session_start_warm_cache_fast_and_worker_lanes_skip_l0(h)?,
+        3 => stale_l0_cache_past_max_stale_refreshes_synchronously(h)?,
+        4 => session_start_omits_expired_entries_without_losing_durable_ones(h)?,
+        5 => mcp_stream(h)?,
+        6 => hooks_tail_complete_lines_once(h)?,
+        7 => missing_transcript_preserves_last_reply(h)?,
+        8 => concurrent_hook_writes(h)?,
+        9 => config_overrides_and_hook_adapters(h)?,
+        10 => verbatim_unicode_paging(h)?,
+        11 => operational_commands_on_an_existing_log(h)?,
+        12 => backfill_sources_resume_and_replay(h)?,
+        13 => codex_catchup_resumes_across_moves_and_replays_without_duplicates(h)?,
+        14 => claude_subagents_import_as_linked_sessions(h)?,
+        15 => forked_codex_rollout_keeps_its_own_identity(h)?,
+        16 => consolidation_checks_evidence_and_retires_contradictions(h)?,
+        _ => older_session_cannot_contradict_newer_fact_or_promote_system_reminder(h)?,
+    }
+}
+
+const NAMES: [str; 18] = [
+    "remote_api_spool_recovery_and_offline_context",
+    "cursor_hooks_inject_context_and_record_tool_output",
+    "session_start_warm_cache_fast_and_worker_lanes_skip_l0",
+    "stale_l0_cache_past_max_stale_refreshes_synchronously",
+    "session_start_omits_expired_entries_without_losing_durable_ones",
+    "mcp_stream",
+    "hooks_tail_complete_lines_once",
+    "missing_transcript_preserves_last_reply",
+    "concurrent_hook_writes",
+    "config_overrides_and_hook_adapters",
+    "verbatim_unicode_paging",
+    "operational_commands_on_an_existing_log",
+    "backfill_sources_resume_and_replay",
+    "codex_catchup_resumes_across_moves_and_replays_without_duplicates",
+    "claude_subagents_import_as_linked_sessions",
+    "forked_codex_rollout_keeps_its_own_identity",
+    "consolidation_checks_evidence_and_retires_contradictions",
+    "older_session_cannot_contradict_newer_fact_or_promote_system_reminder",
+]
+
+fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, bm.sqlite.C } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "model" {
+            let kind = if args[1] == "dated" { Model.Dated } else { Model.Checked }
+            provide { std.tasks.PoolTasks, FakeModel(kind, args[2].clone()) } { return serve_model() }
+        }
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: contract <path to bm> [name filter]")
+            return 2
+        }
+        let filter = if args.len() > 1 { args[1].clone() } else { "" }
+        let bad: u64 = 0
+        let ran: u64 = 0
+        let dirs: Vec<str> = []
+        for i in 0..NAMES.len {
+            let name = NAMES[i]
+            if !name.contains(filter) { continue }
+            ran += 1
+            let from = std.sys.Clock.now()
+            let failed: Option<str> = try {
+                let h = Home { bin: args[0].clone(), dir: temp_dir()? }
+                dirs.push(h.dir.clone())
+                run_test(i, h)?
+                .None
+            } catch { e => .Some(e.msg) }
+            let ms = (std.sys.Clock.now() - from) / 1_000_000
+            if failed is .Some(why) {
+                bad += 1
+                std.sys.Stdio.eprintln("FAIL $name (${ms} ms)\n     $why")
+            } else { std.sys.Stdio.eprintln("ok   $name (${ms} ms)") }
+        }
+        // Hooks leave a background flush running, which can still create a file.
+        for _ in 0..2 {
+            std.sys.Clock.sleep(std.time.millis(100))
+            for d in dirs { let _ = try std.sys.Fs.remove_tree(d) }
+        }
+        std.sys.Stdio.eprintln("${ran - bad} passed, $bad failed")
+        if bad > 0 || ran == 0 { 1 } else { 0 }
+    }
+}
+
+priv fn temp_dir() -> str needs { World } fails { bm.Error } {
+    let dir = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/bm-contract-${bm.files.unique()?}"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail bm.Error.io(e) }
+    dir
+}
+
+priv fn serve_model() -> u8 needs { World, bm.wire.Routes, std.sys.Signals, std.tasks.Tasks } {
+    try {
+        let signals = bm.wire.stop_signals()?
+        defer { let _ = try signals.close() }
+        let fd = bm.wire.listen(std.sys.SocketAddr.localhost(0))?
+        std.sys.Stdio.eprintln("addr=127.0.0.1:${std.sys.Net.local_port(fd) ?? 0}")
+        bm.wire.run(move fd, signals)?
+        0
+    } catch { e => { std.sys.Stdio.eprintln(e.msg); 1 } }
+}
