@@ -50,6 +50,7 @@ See [Operations](OPERATIONS.md) for coverage, host reconciliation, reindexing an
 Blood is pre-alpha and changes without notice, so `package.lock` and the `Dockerfile` fix version 0.0.19. It needs Clang 16 or later and runs on Linux with glibc (x86-64 processors from about 2013 on, or arm64) and on macOS 15 or later on Apple silicon.
 
 ```sh
+blood pkg fetch
 blood check
 blood test
 blood build --release bm.main -o bm

@@ -61,6 +61,7 @@ fn main() -> u8 {
             std.sys.Stdio.eprintln("usage: contract <path to bm> [name filter] | bench")
             return 2
         }
+        let bin = try { std.sys.Fs.resolve(args[0])? } catch { e => { std.sys.Stdio.eprintln("$e"); return 2 } }
         let filter = if args.len() > 1 { args[1].clone() } else { "" }
         let bad: u64 = 0
         let ran: u64 = 0
@@ -71,7 +72,7 @@ fn main() -> u8 {
             ran += 1
             let from = std.sys.Clock.now()
             let failed: Option<str> = try {
-                let h = Home { bin: args[0].clone(), dir: temp_dir()? }
+                let h = Home { bin: bin.clone(), dir: temp_dir()? }
                 dirs.push(h.dir.clone())
                 run_test(i, h)?
                 .None

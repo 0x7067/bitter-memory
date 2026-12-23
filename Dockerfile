@@ -10,11 +10,12 @@ RUN set -eu; case "$TARGETARCH" in \
     esac; \
     curl -fsSL -o /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-$arch.tar.gz"; \
     echo "$sum  /tmp/blood.tar.gz" | sha256sum -c -; \
-    mkdir /opt/blood; tar -xzf /tmp/blood.tar.gz -C /opt/blood --strip-components=1; rm /tmp/blood.tar.gz
+    mkdir /opt/blood; tar -xzf /tmp/blood.tar.gz -C /opt/blood; rm /tmp/blood.tar.gz
 WORKDIR /src
 COPY package.blood package.lock workspace.blood ./
 COPY vendor ./vendor
 COPY tests/contract ./tests/contract
+RUN blood pkg fetch
 COPY src ./src
 RUN blood build --release bm.main -o /tmp/bm
 

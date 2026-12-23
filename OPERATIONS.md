@@ -50,6 +50,7 @@ Use the same host for both release builds, and set `old` to the `bm` of an earli
 
 ```sh
 set -eu
+blood pkg fetch
 blood check
 blood test
 blood build --release bm.main -o bm
