@@ -372,15 +372,50 @@ priv fn read_chunks(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, 
             if size > MAX_BODY { fail Stop.Refuse { status: 413 } }
         }
         if digits == 0 { fail Stop.Refuse { status: 400 } }
-        // Skip any extension, up to the line's end.
+        // Optional whitespace or `;ext` before CRLF.
+        let ext = false
+        let line_start = at
         loop {
             while at >= line.rx.len() { more(conn, mut ready, mut line, 0)? }
+            let c = line.rx.view_of()[at]
+            if c == '\r' {
+                while at + 1 >= line.rx.len() { more(conn, mut ready, mut line, 0)? }
+                if line.rx.view_of()[at + 1] != '\n' { fail Stop.Refuse { status: 400 } }
+                at += 2
+                break
+            }
+            if c == '\n' { fail Stop.Refuse { status: 400 } }
+            if !ext {
+                if c == ';' { ext = true }
+                else if c != ' ' && c != '\t' { fail Stop.Refuse { status: 400 } }
+            }
             at += 1
-            if line.rx.view_of()[at - 1] == '\n' { break }
+            if at - line_start > http.MAX_HEAD { fail Stop.Refuse { status: 431 } }
         }
-        if size == 0 { return }
+        if size == 0 {
+            // Optional trailer headers terminated by an empty CRLF line.
+            let trailers_start = at
+            loop {
+                while at + 1 >= line.rx.len() { more(conn, mut ready, mut line, 0)? }
+                if line.rx.view_of()[at] == '\r' && line.rx.view_of()[at + 1] == '\n' { return }
+                loop {
+                    while at >= line.rx.len() { more(conn, mut ready, mut line, 0)? }
+                    let c = line.rx.view_of()[at]
+                    if c == '\r' {
+                        while at + 1 >= line.rx.len() { more(conn, mut ready, mut line, 0)? }
+                        if line.rx.view_of()[at + 1] != '\n' { fail Stop.Refuse { status: 400 } }
+                        at += 2
+                        break
+                    }
+                    if c == '\n' { fail Stop.Refuse { status: 400 } }
+                    at += 1
+                    if at - trailers_start > http.MAX_HEAD { fail Stop.Refuse { status: 431 } }
+                }
+            }
+        }
         if body.len() + size > MAX_BODY { fail Stop.Refuse { status: 413 } }
         while line.rx.len() < at + size + 2 { more(conn, mut ready, mut line, at + size + 2 - line.rx.len())? }
+        if line.rx.view_of()[at + size] != '\r' || line.rx.view_of()[at + size + 1] != '\n' { fail Stop.Refuse { status: 400 } }
         body.push_bytes(line.rx.view_range(at, at + size))
         at += size + 2
     }

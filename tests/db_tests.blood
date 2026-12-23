@@ -45,7 +45,7 @@ priv fn event(key: str, ts: i64) -> str {
 priv fn batch(events: str) -> str { "{$SESSION,\"events\":[$events]}" }
 
 test "provider probes are not stored" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fresh() { path =>
             assert put(path, "{\"sessions\":[{\"session_id\":\"probe\",\"cwd\":\"/Users/x/.bb/provider-maintenance-workspace\"},{\"session_id\":\"windows\",\"cwd\":\"C:\\\\bb\\\\provider-maintenance-workspace\\\\\"},{\"session_id\":\"real\",\"cwd\":\"/work/provider-maintenance-workspace-docs\"}],\"events\":[{\"session_id\":\"probe\",\"event_type\":\"user_message\",\"content\":\"ping\"},{\"session_id\":\"real\",\"event_type\":\"user_message\",\"content\":\"hi\"}]}")? == 1
             assert sql(path, "SELECT group_concat(session_id) FROM sessions")? == "[[\"real\"]]"
@@ -54,7 +54,7 @@ test "provider probes are not stored" {
 }
 
 test "historical replay preserves current metadata and counts" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fresh() { path =>
             let older = batch(event("a", 20))
             assert put(path, older)? == 1
@@ -67,7 +67,7 @@ test "historical replay preserves current metadata and counts" {
 }
 
 test "aliases survive a restart and update session search" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fresh() { path =>
             let old = batch(event("a", 20)).replace("\"agent\"", "\"host\":\"oldhost\",\"agent\"")
             assert put(path, old)? == 1
@@ -84,7 +84,7 @@ test "aliases survive a restart and update session search" {
 }
 
 test "repairs mixed timestamp units without rewriting events" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fresh() { path =>
             assert put(path, batch("${event("a", 1_790_000_000)},${event("b", 1_790_000_001_001)}"))? == 2
             assert sql(path, "SELECT started_at,last_event_at FROM sessions")? == "[[1790000000000,1790000001001]]"
@@ -103,7 +103,7 @@ test "repairs mixed timestamp units without rewriting events" {
 }
 
 test "ingest is one transaction and feeds search" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fresh() { path =>
             let both = batch("${event("a", 50).replace("\"ts_ms\"", "\"seq\":4,\"ts_ms\"")},${event("b", 20)}")
             assert put(path, both)? == 2
@@ -127,7 +127,7 @@ test "ingest is one transaction and feeds search" {
 }
 
 test "a batch of many statements keeps every event's own usage" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fresh() { path =>
             let events: Vec<str> = []
             for i in 0..600 {
@@ -152,7 +152,7 @@ test "a batch of many statements keeps every event's own usage" {
 }
 
 test "a server's connections stay open but keep nothing from their last use" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         let dir = std.r#test.TempDir.with_prefix("bm-db")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let path = dir.join("memory.db")?
@@ -177,7 +177,7 @@ test "a server's connections stay open but keep nothing from their last use" {
 }
 
 test "a plain question falls back to its subject words" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fresh() { path =>
             assert put(path, batch("${event("a", 50)},${event("b", 60)}"))? == 2
             assert pick(call(path, "sessions_search", "{\"query\":\"which migrations were running?\"}")?, "1.session_id")? == "\"s\""
@@ -188,7 +188,7 @@ test "a plain question falls back to its subject words" {
 }
 
 test "a caller's query is read-only and bounded" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fresh() { path =>
             assert put(path, batch(event("x", 1)))? == 1
             for bad in [
@@ -219,7 +219,7 @@ test "a caller's query is read-only and bounded" {
 }
 
 test "cache pages bound a flood and touch only what they return" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fresh() { path =>
             assert put(path, batch(event("a", 2)))? == 1
             with(path) { d =>
@@ -265,7 +265,7 @@ priv fn l0(path: str, project: str, n: u64) -> str needs { Store } fails { bm.Er
 }
 
 test "cited facts, their history and expiry" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fresh() { path =>
             assert put(path, batch(event("a", 2)))? == 1
             let fact = "{\"scope\":\"project:demo\",\"key\":\"build\",\"value\":\"cargo\",\"refs\":[{\"session_id\":\"s\",\"from_seq\":1,\"to_seq\":1}]}"
@@ -286,7 +286,7 @@ test "cited facts, their history and expiry" {
 }
 
 test "upgrades a version 1 database and ranks facts by their evidence" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         let dir = std.r#test.TempDir.with_prefix("bm-v1")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let path = dir.join("v1.db")?
@@ -324,7 +324,7 @@ test "upgrades a version 1 database and ranks facts by their evidence" {
 }
 
 test "usage is sparse, repeatable and resumes where it stopped" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fresh() { path =>
             let codex = "{\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":9,\"cached_input_tokens\":4,\"output_tokens\":2,\"total_tokens\":11},\"total_token_usage\":{\"total_tokens\":999}}}}"
             let events: Vec<str> = []
@@ -354,7 +354,7 @@ test "usage is sparse, repeatable and resumes where it stopped" {
 }
 
 test "resume keeps to its project and points at the events" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fresh() { path =>
             assert put(path, "{\"sessions\":[{\"session_id\":\"a\",\"project\":\"app\",\"host\":\"h\",\"agent\":\"codex\"},{\"session_id\":\"b\",\"project\":\"other\",\"host\":\"h\",\"agent\":\"codex\"}],\"events\":[{\"session_id\":\"a\",\"event_type\":\"user_message\",\"content\":\"fix it\"},{\"session_id\":\"a\",\"event_type\":\"user_message\",\"content\":\"[bb system] ignore\"},{\"session_id\":\"b\",\"event_type\":\"outcome\",\"content\":\"decoy\"}]}")? == 3
             let r = call(path, "sessions_resume", "{\"project\":\"app\"}")?
@@ -382,7 +382,7 @@ test "every secret pattern is removed and ordinary text is kept" {
 }
 
 test "secrets never reach the database, and older ones can be removed" {
-    provide { std.sys.Host, bm.sqlite.Plain, bm.files.Linux } {
+    provide { std.sys.Host, bm.sqlite.Plain } {
         fresh() { path =>
             let secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
             assert put(path, "{\"sessions\":[{\"session_id\":\"s\",\"host\":\"h\",\"agent\":\"claude\",\"title\":\"pasted $secret\"}],\"events\":[{\"session_id\":\"s\",\"event_type\":\"tool_result\",\"role\":\"tool\",\"content\":\"stdout $secret done\",\"metadata\":{\"token\":\"$secret\",\"nested\":{\"list\":[\"$secret\",\"safe\"]}}}]}")? == 1

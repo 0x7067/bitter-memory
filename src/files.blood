@@ -1,14 +1,7 @@
 /// Paths and files as `bm` keeps them: private to the user, and never half written.
 namespace bm.files
 
-pub bundle Disk = { std.sys.Fs, std.sys.Random, Linux }
-
-pub shareable extern service Linux {
-    @target(os: "linux")
-    fn file_system(fd: i32, @ptr mut about: [u8]) -> i32 = "fstatfs";
-    @target(os: "linux")
-    fn write_out(fd: i32, from: i64, len: i64, how: u32) -> i32 = "sync_file_range";
-}
+pub bundle Disk = { std.sys.Fs, std.sys.Random }
 
 pub fn home() -> str needs { std.sys.Env } fails { bm.Error } {
     let dir: Option<str> = std.sys.Env.var_non_empty("HOME")
@@ -117,42 +110,24 @@ priv fn publish(path: str, bytes: [u8], how: Publish) needs { Disk } fails { bm.
     try { publish_from(temp, path, bytes, how)? } catch { e => fail bm.Error.io(e) }
 }
 
-/// Makes sure that what was written to `fd` reaches the disk before any later rename does. Answers
-/// whether `fd` must still be synced after the rename for both to be there for good.
-///
-/// Syncing before and after the rename costs two waits for the drive, so where the system can keep
-/// the order more cheaply there is only one, after the rename:
-/// - ext4 and XFS log a file's new size once its data is written, and keep their log in order.
-/// - On macOS a barrier keeps the order, and the full flush of the directory covers all that was
-///   synced on that drive before.
-priv fn put_in_order(fd: std.os.Fd) -> bool needs { std.sys.Fs, Linux } fails { std.sys.IoError } {
-    if std.os.linux() {
-        let raw: i32 = fd.borrow().raw_fd()
-        // `struct statfs` takes 120 bytes and starts with the number of the file system.
-        let about: [u8; 120] = [0u8; 120]
-        if Linux.file_system(raw, mut about) == 0 {
-            let ext4 = about[0] == 0x53 && about[1] == 0xef && about[2] == 0 && about[3] == 0
-            let xfs = about[0] == 'B' && about[1] == 'S' && about[2] == 'F' && about[3] == 'X'
-            // Starts writing every page and waits for all of them.
-            if (ext4 || xfs) && Linux.write_out(raw, 0, 0, 7) == 0 { return true }
-        }
-        std.sys.Fs.sync(fd, .Stable)?
-    } else { std.sys.Fs.sync(fd, .Ordered)? }
-    false
-}
-
-priv fn publish_from(temp: str, path: str, bytes: [u8], how: Publish) needs { std.sys.Fs, Linux } fails { std.sys.IoError } {
+priv fn publish_from(temp: str, path: str, bytes: [u8], how: Publish) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = folder(path)
     std.sys.Fs.make_dir_all(dir)?
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
     let failed: Option<std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, bytes)?
-        let later = put_in_order(fd)?
+        // On macOS a barrier keeps the file ahead of its name, and the full flush of the directory
+        // covers everything already synced on that drive. On Linux, sync the file before publishing
+        // its name so power loss never leaves an empty or partial spool file.
+        if !(how is .Swap) {
+            std.sys.Fs.sync(fd, if std.os.linux() { .Stable } else { .Ordered })?
+        } else if !std.os.linux() {
+            std.sys.Fs.sync(fd, .Ordered)?
+        }
         if how is .Create {
             std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(path))?
             std.sys.Fs.remove(temp)?
         } else { std.sys.Fs.rename(temp, path)? }
-        if later && !(how is .Swap) { std.sys.Fs.sync(fd, .Stable)? }
         .None
     } catch { e => .Some(e) }
     std.sys.Fs.close_quiet(move fd)

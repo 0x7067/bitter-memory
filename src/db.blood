@@ -180,14 +180,13 @@ priv fn Rows.store(mut r: Rows, d: bm.sqlite.Conn, b: bm.Batch, mut charge: bm.s
     let n = r.at.len()
     if n == 0 { return }
     let one = "(?,?,?,?,?,?,?,?,?)"
-    let _ = d.run("INSERT INTO events(session_id,seq,dedupe_key,ts_ms,event_type,role,tool_name,content,metadata_json) VALUES$one${std.text.repeat(",$one", n - 1)}", r.args)?
+    let ids = d.rows("INSERT INTO events(session_id,seq,dedupe_key,ts_ms,event_type,role,tool_name,content,metadata_json) VALUES$one${std.text.repeat(",$one", n - 1)} RETURNING id", r.args)?
     r.args.clear()
-    // Only this transaction adds events now, so their numbers follow each other.
-    let next = d.last_rowid() - n.to_i64() + 1
-    for (i, ts) in r.at {
+    bm.ensure(ids.len() == n, "unexpected inserted event count")?
+    for k in 0..n {
+        let (i, ts) = r.at[k]
         // Redaction never changes numbers or keys, so usage can come from the original.
-        bm.usage.record(mut charge, next, b.events[i].session_id, ts, b.events[i].metadata)?
-        next += 1
+        bm.usage.record(mut charge, ids[k][0].as_int(), b.events[i].session_id, ts, b.events[i].metadata)?
     }
     r.at.clear()
     r.keys.clear()
