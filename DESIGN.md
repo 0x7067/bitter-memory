@@ -59,6 +59,7 @@ blood run --release bm.contract.main -- ./bm
 
 - `vendor/sqlite` holds the unmodified SQLite 3.54.1 source, called directly from `src/sqlite.blood`. `build.c` only turns off a floating-point shortcut, so that search scores are the same on every processor.
 - `blood test` runs the unit tests in `tests/`. `bm.contract.main` tests a finished binary from outside: its commands, HTTP API, MCP replies, spool files and database.
+- `.agents/skills/verify-bitter-memory` starts a private demo server and lists what to try on it by hand.
 - After editing `ui/`, run `blood run tools/embed.blood`. A test fails while `src/assets.blood` is out of date.
 - Blood's own TLS has not been audited, so requests to `https://` addresses or through an `http_proxy` go through the `curl` program, which must be installed for them. The token and the API key reach it on standard input, never as arguments.
 

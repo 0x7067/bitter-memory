@@ -1,0 +1,65 @@
+#!/bin/sh
+# A private bm: its own home, database, port and token. Never reads your configuration.
+#   demo start BM [PORT]   start a server and add sample sessions; prints the demo directory
+#   demo run DIR ARGS...   run bm against it (standard input is passed on); DEMO_URL replaces
+#                          the server address, for example to test an unreachable server
+#   demo doctor DIR        check that the running server is this demo's
+#   demo stop DIR          stop it; deletes nothing
+set -eu
+
+die() { echo "demo: $*" >&2; exit 1; }
+
+load() {
+    dir=${1:?demo directory}
+    [ -f "$dir/demo" ] || die "$dir is not a demo directory"
+    bin=$(sed -n 1p "$dir/demo") port=$(sed -n 2p "$dir/demo") pid=$(sed -n 3p "$dir/demo")
+}
+
+# Replaces the shell, so call it in a subshell unless it is the last command.
+clean() {
+    exec env -i PATH=/usr/bin:/bin HOME="$dir/home" TMPDIR="$dir" BM_HOST=demo \
+        BM_SERVER_URL="${DEMO_URL:-http://127.0.0.1:$port}" BM_TOKEN=demo-token "$@"
+}
+
+case ${1:-} in
+start)
+    bin=$(realpath "${2:?path to bm}") port=${3:-18420}
+    ! curl -s -o /dev/null "http://127.0.0.1:$port/health" || die "port $port is in use; pass another one"
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/bm-verify.XXXXXX")
+    mkdir -p "$dir/home/garden" "$dir/evidence"
+    (clean "$bin" serve --bind "127.0.0.1:$port" --db "$dir/memory.db") </dev/null >"$dir/evidence/server.log" 2>&1 &
+    pid=$!
+    printf '%s\n' "$bin" "$port" "$pid" >"$dir/demo"
+    tries=0
+    until curl -fs -o /dev/null "http://127.0.0.1:$port/health"; do
+        tries=$((tries + 1))
+        kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 100 ] || die "server did not start: $(cat "$dir/evidence/server.log")"
+        sleep 0.1
+    done
+    echo "{\"session_id\":\"demo-1\",\"event_id\":\"p1\",\"cwd\":\"$dir/home/garden\",\"prompt\":\"Plan the tomato irrigation schedule\"}" | clean "$bin" hook claude user-prompt
+    echo "{\"session_id\":\"demo-1\",\"event_id\":\"t1\",\"cwd\":\"$dir/home/garden\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cat schedule\"},\"tool_response\":\"water at dawn\"}" | clean "$bin" hook claude post-tool
+    echo "{\"session_id\":\"demo-2\",\"event_id\":\"p2\",\"cwd\":\"$dir/home/garden\",\"prompt\":\"Prune the roses\"}" | clean "$bin" hook codex user-prompt
+    (clean "$bin" flush) >/dev/null
+    echo "$dir"
+    ;;
+run)
+    load "${2:-}"; shift 2
+    clean "$bin" "$@"
+    ;;
+doctor)
+    load "${2:-}"
+    kill -0 "$pid" 2>/dev/null || die "server $pid is not running"
+    ps -o args= -p "$pid" | grep -qF -- "--db $dir/memory.db" || die "process $pid is not this demo's server"
+    (clean "$bin" --version)
+    clean "$bin" status
+    ;;
+stop)
+    load "${2:-}"
+    if ps -o args= -p "$pid" 2>/dev/null | grep -qF -- "--db $dir/memory.db"; then
+        kill "$pid"
+        while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+    fi
+    echo "stopped; the data and evidence are still in $dir"
+    ;;
+*) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac
