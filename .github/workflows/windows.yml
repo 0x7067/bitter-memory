@@ -1,0 +1,62 @@
+name: Windows
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: 0.0.21
+  # SHA-256 of blood-<version>-windows-x86_64.zip and of the installer at that tag.
+  BLOOD_SHA256: 14a9f40f751ad9c623b910f37febeb1b6077b25432b237b0650890751e27f664
+  INSTALLER_SHA256: b4fe031d280ab43abaa4c32eff8d1601f43aeebe13f8d7436072bc6d79f40d14
+
+jobs:
+  client:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\install.ps1"
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $installer
+          if ((Get-FileHash $installer).Hash -ne $env:INSTALLER_SHA256) { throw "the installer's checksum does not match" }
+          & $installer -Version $env:BLOOD_VERSION -ExpectedSha256 $env:BLOOD_SHA256 -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\blood\bin", "$env:ProgramFiles\LLVM\bin" | Out-File $env:GITHUB_PATH -Append
+
+      - name: Fetch packages and check
+        shell: pwsh
+        run: |
+          blood --version
+          clang --version
+          blood pkg fetch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood check
+
+      - name: Unit tests
+        shell: pwsh
+        run: blood test
+
+      - name: Build bm.exe
+        shell: pwsh
+        run: blood build --release bm.main -o bm.exe
+
+      - name: Contract tests
+        shell: pwsh
+        run: blood run --release bm.contract.main -- .\bm.exe
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bm-windows-x86_64
+          path: bm.exe
+          if-no-files-found: error

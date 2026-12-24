@@ -47,7 +47,7 @@ See [Operations](OPERATIONS.md) for coverage, host reconciliation, reindexing an
 
 ## Building
 
-Blood is pre-alpha and changes without notice, so `package.lock` and the `Dockerfile` fix version 0.0.21. It needs Clang 18 or later and runs on Linux with glibc (x86-64 processors from about 2013 on, or arm64) and on macOS 15 or later on Apple silicon.
+Blood is pre-alpha and changes without notice, so `package.lock` and the `Dockerfile` fix version 0.0.21. It needs Clang 18 or later and runs on Linux with glibc (x86-64 processors from about 2013 on, or arm64) and on macOS 15 or later on Apple silicon. `bm` also builds for 64-bit Windows 10 or 11, as a client: hooks, MCP, search and backfill. The Windows build needs Clang, `lld-link` and the Visual Studio C++ tools, and running it needs the Microsoft Visual C++ runtime. GitHub Actions builds and tests it for every pull request and keeps `bm.exe` as an artifact.
 
 ```sh
 blood pkg fetch

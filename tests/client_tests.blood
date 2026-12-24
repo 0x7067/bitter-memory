@@ -193,7 +193,8 @@ test "files are private and whole, and only a new one can be created" {
             files.scratch(other, "five")?
             assert (try files.scratch(other, "six")) is .Err(_)
             assert std.sys.Fs.read_text(other)? == "five"
-            for name in [path, other] { assert std.sys.Fs.stat(name)?.mode % 512 == 0o600 }
+            // Windows has no such modes.
+            if !std.os.windows() { for name in [path, other] { assert std.sys.Fs.stat(name)?.mode % 512 == 0o600 } }
             // Nothing temporary stays behind.
             assert std.sys.Fs.list(files.join(dir, "new"))?.len() == 2
         }?

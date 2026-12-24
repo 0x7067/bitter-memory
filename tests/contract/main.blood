@@ -96,7 +96,8 @@ fn main() -> u8 {
 }
 
 pub fn temp_dir() -> str needs { World } fails { bm.Error } {
-    let dir = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/bm-contract-${bm.files.unique()?}"
+    let base: Option<str> = std.sys.Env.var_non_empty(if std.os.windows() { "TEMP" } else { "TMPDIR" })
+    let dir = bm.files.join(base ?? "/tmp", "bm-contract-${bm.files.unique()?}")
     try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail bm.Error.io(e) }
     dir
 }

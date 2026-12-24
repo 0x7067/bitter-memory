@@ -65,7 +65,7 @@ pub fn cursor_hooks_inject_context_and_record_tool_output(h: Home) needs { World
     let s = h.serve()?
     let vars = s.vars()
     let failed: Option<bm.Error> = try {
-        let cursor = h.run_env(["hook", "cursor", "session-start"], "{\"session_id\":\"cursor-s\",\"workspace_roots\":[\"${h.dir}/proj\"]}", vars)?
+        let cursor = h.run_env(["hook", "cursor", "session-start"], "{\"session_id\":\"cursor-s\",\"workspace_roots\":[\"${quoted(h.dir)}/proj\"]}", vars)?
         holds(text_at(cursor, ["additional_context"])?, "<bitter-memory-l0>")?
         same(at(cursor, ["hookSpecificOutput"])?, "null", "hookSpecificOutput")?
         let claude = h.run_env(START, "{\"session_id\":\"claude-s\",\"project\":\"proj\"}", vars)?

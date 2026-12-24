@@ -239,7 +239,9 @@ pub fn origin_path(source: str, path: str) -> str {
     let day = name[8..18].clone()
     let real: Option<std.time.Timestamp> = try std.time.parse_rfc3339("${day}T00:00:00Z")
     if real is .None { return path.clone() }
-    bm.files.join(bm.files.parent(dir), "sessions/${day.replace("-", "/")}/$name")
+    let origin = bm.files.join(bm.files.parent(dir), "sessions")
+    for part in std.text.split(day, "-") { origin = bm.files.join(origin, part) }
+    bm.files.join(origin, name)
 }
 
 /// The session a transcript is for when it does not say.
@@ -417,7 +419,7 @@ pub fn collect(c: bm.Client, home: str, codex: str, source: str, limit: Option<u
         for path in bm.files.walk(root, depth, ["node_modules", ".git"], mut t.failures) {
             if t.left() == 0 { break }
             if bm.files.extension(path) != (if name == "jcode" { "json" } else { "jsonl" }) { continue }
-            if name == "antigravity" && !path.ends_with("/.system_generated/logs/transcript.jsonl") { continue }
+            if name == "antigravity" && !bm.files.slashed(path).ends_with("/.system_generated/logs/transcript.jsonl") { continue }
             if name == "jcode" { t.add(path, try bm.jcode.collect(c, path, marks, t.left(), dry)) }
             else { t.add(path, try tail(c, name, path, .None, marks, .Some(t.left()), dry)) }
         }

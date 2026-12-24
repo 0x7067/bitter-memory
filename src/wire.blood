@@ -51,6 +51,8 @@ const READ_MS: u64 = 60_000
 const WORKERS: u64 = 48
 /// How long without a connection until `Routes.rest`.
 const REST_NS: u64 = 5_000_000_000
+/// How often to look for a signal to stop where, as on Windows, none can be polled for.
+const LOOK_NS: u64 = 250_000_000
 /// Give memory back after a request or an answer of more bytes than this.
 const LARGE: u64 = 262_144
 /// The same after a request that took this long. A search needs much memory for a small answer.
@@ -191,6 +193,7 @@ priv fn next_conn(
     let listener = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move listener) }
     let events: Vec<std.sys.PollEvent> = []
+    let idle: Option<u64> = if std.sys.Signals.poll_fd(signals).is_some() { .None } else { .Some(LOOK_NS) }
     loop {
         if std.sys.Signals.try_recv(signals)? is .Some(_) { return .None }
         let full = try {
@@ -200,7 +203,7 @@ priv fn next_conn(
         } catch { e => e.kind != .WouldBlock }
         // Out of file descriptors, say. The connection is still waiting, so do not spin.
         if full { std.sys.Clock.sleep(std.time.millis(100)); continue }
-        let n = std.sys.Poll.wait(mut ready, mut events, if busy { .Some(REST_NS) } else { .None })?
+        let n = std.sys.Poll.wait(mut ready, mut events, if busy { .Some(REST_NS) } else { idle })?
         if n == 0 && busy && is_quiet() {
             Routes.rest()
             busy = false
