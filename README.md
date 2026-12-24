@@ -58,7 +58,7 @@ Then wire up a client. `bm mcp` runs the stdio MCP server; `bm hook <agent> <eve
 | `bm consolidate` | Manually trigger L1 summarization and L0 consolidation |
 | `bm status` / `bm coverage` | Health and fleet coverage |
 | `bm usage [--days N]` | Reported token usage by host, agent and model |
-| `bm search <query>` / `bm query <sql>` / `bm l0` | Search, read-only SQL and hot-cache inspection |
+| `bm search <query>` / `bm query <sql>` / `bm l0 [--audit]` | Search, read-only SQL and hot-cache inspection; `--audit` flags pins that newer facts mark as outdated |
 | `bm resume <project>` | Recent recall for a project |
 | `bm why <file>:<line|range|symbol>` | Trace a line or symbol to Git history and ranked Bitter Memory evidence (`--deep`, `--json`, `--budget`) |
 | `bm record-intent` / `bm git-stamp` / `bm git-index` | Git hook helpers: capture a request, add a `Conversation-Id` trailer, record the commit timestamp marker |

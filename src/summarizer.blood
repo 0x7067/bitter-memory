@@ -316,6 +316,52 @@ pub fn run(c: bm.Config, session: Option<str>, limit: u64, idle_before: i64 = 9_
     bm.json.obj([("processed", bm.json.uint(processed)), ("failed", bm.json.uint(failed)), ("configured", bm.json.bool(true))])
 }
 
+/// Words marking that a newer fact has replaced an older one.
+priv const DECAY: [str; 6] = ["outdated", "superseded", "stale", "deprecated", "no longer", "replaced"]
+
+/// Flags agent pins whose evidence predates an active fact that names the pin and marks it as
+/// replaced. The consolidator never retires pins, so this audit is for humans and agents to act
+/// on, not an automatic fix.
+pub fn audit(path: str) -> std.json.Value needs { bm.db.Store } fails { bm.Error } {
+    bm.db.with(path) { d =>
+        let now = bm.now_ms()
+        let pins = d.objects("SELECT id,scope,key,evidence_at FROM hot_cache
+            WHERE source='agent' AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?1) ORDER BY id", [bm.sqlite.int(now)])?
+        let flags: Vec<std.json.Value> = []
+        for pin in pins {
+            let key = bm.json.need_str(pin, "key")?
+            let at = bm.json.int_at(pin, "evidence_at") ?? 0
+            let cands = d.objects("SELECT id,scope,key,source,evidence_at,value FROM hot_cache
+                WHERE id<>?1 AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?2)
+                  AND evidence_at>?3 AND lower(value) LIKE '%'||lower(?4)||'%' ORDER BY evidence_at LIMIT 16",
+                [bm.sqlite.opt_int(bm.json.int_at(pin, "id")), bm.sqlite.int(now), bm.sqlite.int(at), bm.sqlite.text(key)])?
+            for cand in cands {
+                let value = std.text.ascii_lower_str(bm.json.need_str(cand, "value")?)
+                let marker: Option<str> = .None
+                for m in DECAY { if value.contains(m) { marker = .Some(m.clone()); break } }
+                match marker {
+                    .Some(m) => flags.push(bm.json.obj([
+                        ("pin", bm.json.s(key)),
+                        ("pin_id", bm.json.opt_int(bm.json.int_at(pin, "id"))),
+                        ("pin_scope", bm.json.s(bm.json.need_str(pin, "scope")?)),
+                        ("pin_evidence_at", bm.json.int(at)),
+                        ("superseded_by", bm.json.obj([
+                            ("id", bm.json.opt_int(bm.json.int_at(cand, "id"))),
+                            ("key", bm.json.s(bm.json.need_str(cand, "key")?)),
+                            ("scope", bm.json.s(bm.json.need_str(cand, "scope")?)),
+                            ("source", bm.json.s(bm.json.need_str(cand, "source")?)),
+                            ("evidence_at", bm.json.int(bm.json.int_at(cand, "evidence_at") ?? 0)),
+                        ])),
+                        ("marker", bm.json.s(m)),
+                    ])),
+                    .None => (),
+                }
+            }
+        }
+        bm.json.obj([("checked", bm.json.uint(pins.len())), ("flags", bm.json.list(flags))])
+    }?
+}
+
 fn endpoint(given: str) -> str {
     let base = given.clone()
     while base.ends_with("/") { base = base[0..base.len() - 1].clone() }

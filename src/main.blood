@@ -52,7 +52,13 @@ enum Cmd {
     Usage { @cli.Command(default: "7") days: u32 },
     Query { @cli.Command(positional: true) sql: str, limit: Option<u64> },
     Search { @cli.Command(positional: true) query: str, layer: Option<str> },
-    L0 { @cli.Command(default: "") project: str },
+    L0 {
+        @cli.Command(default: "") project: str,
+        /// Flag agent pins that newer facts mark as outdated.
+        audit: bool,
+        /// Database to audit; defaults to the configured one.
+        db: Option<str>,
+    },
     Init,
     /// Invoke a memory tool with a JSON arguments object on stdin.
     Tool { @cli.Command(positional: true) name: str },
@@ -178,7 +184,13 @@ priv fn run(cmd: Cmd) needs { memory.Malloc, Host, wire.Sockets, std.sys.Signals
         }
         .Query { sql, limit } => print(c.tool("sessions_query", json.obj([("sql", json.s(sql)), ("limit", if limit is .Some(n) { json.uint(n) } else { json.null() })]))?)?,
         .Search { query, layer } => print(c.tool("sessions_search", json.obj([("query", json.s(query)), ("layer", json.opt_str(layer))]))?)?,
-        .L0 { project } => write(c.cached_l0(project))?,
+        .L0 { project, audit, db: path } => {
+            if audit {
+                let at = path ?? c.config.db_path
+                existing(at)?
+                print(summarizer.audit(at)?)?
+            } else { write(c.cached_l0(project))? }
+        },
         .Init => {
             let path = Config.path()?
             try { files.create(path, Config.default()?.encode())? } catch { e => fail e.context("creating config (existing configs are preserved)") }
