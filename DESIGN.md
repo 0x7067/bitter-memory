@@ -40,7 +40,7 @@ A fleet-wide agent memory system implementing the architecture from [*The bitter
   - Manually trigger L1 episode summarization & L0 hot-cache consolidation.
 - `bm coverage` / `bm usage [--days N]` / `bm resume <project>` / `bm redact [--db PATH] [--apply]`
   - Fleet coverage, reported token usage, project memory recall, and secret redaction. `bm redact` reports secret-shaped rows unless `--apply` is passed; ingest redaction covers every new event.
-- `bm status` / `bm query <sql>` / `bm search <query>` / `bm l0 [--project NAME]`
+- `bm status` / `bm query <sql>` / `bm search <query>` / `bm l0 [--project NAME] [--audit [--db PATH]]`
   - Operator CLI for inspecting fleet memory, running queries, and verifying health.
 
 See [Operations](OPERATIONS.md) for coverage, host reconciliation, reindexing and recovery. See [Usage](USAGE.md) for the event_usage projection.

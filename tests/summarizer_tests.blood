@@ -105,3 +105,32 @@ test "a session that moved project and padded citations promote nothing" {
         }?
     }
 }
+
+priv fn pin(path: str, key: str, value: str, seq: i64) needs { bm.db.Store, std.sys.Clock } fails { bm.Error } {
+    let _ = bm.db.tool(path, "cache_set", bm.json.obj([
+        ("scope", bm.json.s("global")), ("key", bm.json.s(key)), ("value", bm.json.s(value)),
+        ("refs", bm.json.list([bm.json.obj([("session_id", bm.json.s("s")), ("from_seq", bm.json.int(seq)), ("to_seq", bm.json.int(seq))])])),
+    ]))?
+}
+
+test "audit flags pins that newer facts mark outdated" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            let at = bm.now_ms() - 120_000
+            put(path, "{\"sessions\":[{\"session_id\":\"s\",\"project\":\"demo\",\"agent\":\"test\"}],\"events\":[{\"session_id\":\"s\",\"event_type\":\"user_message\",\"content\":\"cargo works\",\"ts_ms\":$at},{\"session_id\":\"s\",\"event_type\":\"user_message\",\"content\":\"blood now\",\"ts_ms\":${at+60000}},{\"session_id\":\"s\",\"event_type\":\"user_message\",\"content\":\"quiet\",\"ts_ms\":${at+120000}}]}")?
+            pin(path, "old-build", "cargo build --release works", 1)?
+            pin(path, "new-build", "bm is Blood now; the cargo steps in old-build are outdated", 2)?
+            // Mentions the pin's key without a decay marker: no flag.
+            pin(path, "quiet", "nothing about old-build here", 3)?
+            let report = audit(path)?
+            assert (bm.json.int_at(report, "checked") ?? 0) == 3
+            let .Some(flags) = bm.json.path(report, ["flags"]) else { fail bm.refused("no flags list") }
+            assert flags.is_array() && flags.len() == 1
+            let .Some(flag) = flags.at_view(0) else { fail bm.refused("no flag") }
+            assert bm.json.need_str(flag, "pin")? == "old-build"
+            let .Some(by) = bm.json.path(flag, ["superseded_by"]) else { fail bm.refused("no superseded_by") }
+            assert bm.json.need_str(by, "key")? == "new-build"
+            assert bm.json.need_str(flag, "marker")? == "outdated"
+        }?
+    }
+}
