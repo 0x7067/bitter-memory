@@ -1,0 +1,780 @@
+/// Resolves a working-tree location to private, attributed decision evidence, and records the
+/// Git attribution that points commits back to Bitter Memory conversations.
+namespace bm.why
+
+pub struct Row {
+    pub seq: i64
+    pub content: str
+    pub role: str
+}
+
+pub struct Evidence {
+    pub seq: i64
+    pub role: str
+    pub excerpt: str
+    pub matched: Vec<str>
+}
+
+struct SessionReport {
+    id: str
+    evidence: Vec<Evidence>
+    status: str
+    cutoff: Option<i64> = .None
+    partial: bool = false
+}
+
+struct CommitReport {
+    sha: str
+    subject: str
+    sessions: Vec<SessionReport>
+    status: Option<str> = .None
+}
+
+struct Report {
+    commits: Vec<CommitReport>
+    truncated: bool
+}
+
+struct Changes {
+    keys: Vec<str>
+    lines: Vec<Vec<str>>
+}
+
+struct Repo {
+    cwd: str
+}
+
+struct AgentSession {
+    id: str
+    agent: str
+}
+
+priv const PLAIN: regex.CompileOptions = regex.CompileOptions {}
+
+/// Injected instructions, attachments and secret-shaped text are not evidence of user intent.
+priv const SKIP: Option<regex.Matcher> = try regex.Matcher.compile(
+    "(?im)^\\s*(?:# (?:AGENTS\\.md instructions|Files mentioned by the user)|</?(?:instructions|environment_context|image|system-reminder|bitter-memory-l0|permissions instructions|skills_instructions|turn_aborted)\\b)|data:[^\\s,]*;base64,|[A-Za-z0-9+/=_-]{80,}|-----BEGIN [^-]*PRIVATE KEY|\\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[\\w-]{12,}|\\bbearer\\s+\\S+|://[^\\s/]+:[^\\s/]+@|(?:token|secret|password|passwd|api[_ -]?key|authorization)['\"]?\\s*[:=]",
+    PLAIN,
+)
+priv const CORRECTION: Option<regex.Matcher> = try regex.Matcher.compile(
+    "(?i)\\b(?:instead|actually|must|never|don't|do not|rather than|keep|revert)\\b",
+    PLAIN,
+)
+
+/// Words too common to describe what a request is about.
+priv const COMMON: str = " the for and from this that with are was but not can you how what why use add all new out into when then have has should will would want an as at be by do if in is it of on or so to up we no me my us he she its your our please make change file git diff index return def true false null "
+
+priv fn matches(rule: Option<regex.Matcher>, text: str) -> bool {
+    if rule is .Some(m) { regex.is_match(m, text) } else { false }
+}
+
+priv fn add_term(mut out: Vec<str>, token: str) {
+    if token.len < 2 || COMMON.contains(" $token ") { return }
+    for existing in out { if existing == token { return } }
+    out.push(token.clone())
+}
+
+/// Lower-case alphanumeric terms of `text`, splitting camelCase and dropping common words.
+pub fn terms(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let token: str = ""
+    let prev_lower = false
+    for c in text.chars() {
+        if c >= 65 && c <= 90 {
+            if prev_lower && !token.is_empty() {
+                add_term(mut out, token)
+                token = ""
+            }
+            token.push_char(std.text.lower_char(c))
+            prev_lower = false
+        } else if c >= 97 && c <= 122 {
+            token.push_char(c)
+            prev_lower = true
+        } else if c >= 48 && c <= 57 {
+            token.push_char(c)
+            prev_lower = false
+        } else {
+            if !token.is_empty() {
+                add_term(mut out, token)
+                token = ""
+            }
+            prev_lower = false
+        }
+    }
+    if !token.is_empty() { add_term(mut out, token) }
+    out
+}
+
+priv fn contains_term(terms_list: Vec<str>, term: str) -> bool {
+    for t in terms_list { if t == term { return true } }
+    false
+}
+
+/// The first `count` scalars of `s` starting at scalar offset `start`.
+priv fn char_window(s: str, start: u64, count: u64) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    for c in s.chars() {
+        if at >= start && at < start + count { out.push_char(c) }
+        at += 1
+        if at >= start + count { break }
+    }
+    out
+}
+
+priv fn normalize(text: str) -> str {
+    let words = std.text.split_whitespace(text)
+    std.text.join(words, " ")
+}
+
+struct Scored {
+    evidence: Evidence
+    has_match: bool
+    user: bool
+    weight: u64
+}
+
+priv fn better(a: Scored, b: Scored) -> Ordering {
+    if a.has_match != b.has_match {
+        if a.has_match { return .Less } else { return .Greater }
+    }
+    if a.user != b.user { if a.user { return .Less } else { return .Greater } }
+    if a.weight != b.weight { if a.weight > b.weight { return .Less } else { return .Greater } }
+    if a.evidence.seq != b.evidence.seq {
+        if a.evidence.seq > b.evidence.seq { return .Less } else { return .Greater }
+    }
+    .Equal
+}
+
+/// Ranks excerpts from `rows` (seq, content, role) for a code `context`, preferring relevant
+/// requests and corrections over assistant commentary and later events over earlier ones.
+pub fn rank(rows: Vec<Row>, context: str) -> Vec<Evidence> {
+    let wanted = terms(context)
+    let scored: Vec<Scored> = []
+    for row in rows {
+        if row.role != "user" && row.role != "assistant" { continue }
+        if row.content.is_empty() || matches(SKIP, row.content) { continue }
+        let text = normalize(row.content)
+        let n = std.text.char_count(text)
+        let stop = if n > 50 { n - 50 } else { 1 }
+        let best = ""
+        let best_count: u64 = 0
+        let start: u64 = 0
+        while start < stop {
+            let window = char_window(text, start, 300)
+            let window_terms = terms(window)
+            let count: u64 = 0
+            for t in window_terms { if contains_term(wanted, t) { count += 1 } }
+            // Python's max() keeps the earliest window on a tie.
+            if best.is_empty() || count > best_count {
+                best = window
+                best_count = count
+            }
+            start += 250
+        }
+        let matched: Vec<str> = []
+        for t in terms(best) { if contains_term(wanted, t) { matched.push(t.clone()) } }
+        matched.sort()
+        let is_user = row.role == "user"
+        if !is_user && matched.is_empty() { continue }
+        let correction: u64 = if matches(CORRECTION, best) { 1 } else { 0 }
+        let has_match = !matched.is_empty()
+        let weight = matched.len() + correction
+        scored.push(Scored {
+            evidence: Evidence { seq: row.seq, role: row.role.clone(), excerpt: best, matched },
+            has_match, user: is_user, weight,
+        })
+    }
+    scored.sort_by { (a: Scored, b: Scored) -> Ordering => better(a, b) }
+    let out: Vec<Evidence> = []
+    let take = std.num.min(scored.len(), 5)
+    for i in 0..take { out.push(scored[i].evidence.clone()) }
+    out
+}
+
+// ---- git mechanics
+
+priv fn succeeded(out: std.sys.Output) -> bool {
+    out.status is .Code { code } && code == 0
+}
+
+priv fn run_capture(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_stdin(cmd)?
+    (move child).close()?
+}
+
+priv fn run_input(cmd: std.sys.Command, input: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_stdin(cmd)?
+    let _ = try child.write_all(input)
+    child.close_stdin()
+    (move child).close()?
+}
+
+priv fn command(program: str, args: [str], cwd: str) -> std.sys.Command {
+    let list: Vec<str> = []
+    for a in args { list.push(a.clone()) }
+    std.sys.Command { program: program.clone(), args: list, cwd: cwd.clone(), stdout: .Capture, stderr: .Capture, timeout_ns: 8_000_000_000 }
+}
+
+/// Runs `git` in the repository and answers stdout, or fails with the stderr `git` wrote.
+priv fn git(repo: Repo, args: [str]) -> str needs { std.sys.Process } fails { bm.Error } {
+    let got = try {
+        run_capture(command("git", args, repo.cwd))?
+    } catch { e => fail bm.Error.io(e).context("running git") }
+    if !succeeded(got) {
+        let why = std.text.trim(got.stderr)
+        fail bm.refused(if why.is_empty() { "git failed" } else { why })
+    }
+    got.stdout
+}
+
+priv fn blank(selector: str) -> bool { bm.text.is_blank(selector) }
+
+priv fn valid_selector(selector: str) -> bool {
+    if selector.is_empty() { return false }
+    for i in 0..selector.len() {
+        let c = selector.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_digits(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Parses `N` or `START-END` and checks the 500-line limit, or `.None` when it is not numeric.
+priv fn parse_range(selector: str) -> Option<(u64, u64)> fails { bm.Error } {
+    let dash: Option<u64> = .None
+    for i in 0..selector.len() {
+        if selector.byte(i) == '-' {
+            if dash.is_some() { return .None }
+            dash = .Some(i)
+        }
+    }
+    let range: Option<(u64, u64)> = .None
+    if dash is .Some(at) {
+        let left = parse_digits(selector[0..at])
+        let right = parse_digits(selector[at + 1..selector.len()])
+        if left is .Some(a) && right is .Some(b) { range = .Some((a, b)) }
+    } else if parse_digits(selector) is .Some(a) {
+        range = .Some((a, a))
+    }
+    let .Some((start, end)) = range else { return .None }
+    bm.ensure(start > 0 && start <= end && end - start < 500, "Expected 1 to 500 lines, starting at line 1 or later")?
+    .Some((start, end))
+}
+
+priv fn single_hit(rule: Option<regex.Matcher>, lines: Vec<str>) -> Option<u64> {
+    let found: u64 = 0
+    let line_no: u64 = 0
+    for i in 0..lines.len() {
+        if matches(rule, lines[i]) {
+            found += 1
+            line_no = i + 1
+        }
+    }
+    if found == 1 { .Some(line_no) } else { .None }
+}
+
+priv fn regex_compile(pattern: str) -> Option<regex.Matcher> fails { bm.Error } {
+    try { .Some(regex.Matcher.compile(pattern, PLAIN)?) } catch { _ => fail bm.refused("invalid symbol pattern") }
+}
+
+priv fn location(path: str, selector: str) -> (u64, u64) needs { std.sys.Fs } fails { bm.Error } {
+    if parse_range(selector)? is .Some(range) { return range }
+    bm.ensure(valid_selector(selector), "Expected a line, line range or identifier")?
+    let content = try { std.sys.Fs.read_text(path)? } catch { _ => fail bm.refused("cannot read $path") }
+    let lines = std.text.lines(content)
+    let word = "\\b${selector}\\b"
+    let definition = "\\b(?:def|class|function|fn|func|const|let|var|type|struct|interface)\\s+$word"
+    let declaration = "^\\s*${selector}\\s*\\(\\s*\\)\\s*\\{"
+    if single_hit(regex_compile(definition)?, lines) is .Some(line) { return (line, line) }
+    if single_hit(regex_compile(declaration)?, lines) is .Some(line) { return (line, line) }
+    if single_hit(regex_compile(word)?, lines) is .Some(line) { return (line, line) }
+    fail bm.refused("Missing or ambiguous symbol, specify a line number")
+}
+
+priv fn is_hex(c: u8) -> bool { (c >= 'a' && c <= 'f') || (c >= '0' && c <= '9') }
+
+/// The SHA when `line` is a blame porcelain header, or `""`.
+priv fn blame_sha(line: str) -> str {
+    let space: Option<u64> = .None
+    for i in 0..line.len() {
+        if line.byte(i) == ' ' { space = .Some(i); break }
+    }
+    let .Some(at) = space else { return "" }
+    if at < 40 || at > 64 { return "" }
+    for i in 0..at { if !is_hex(line.byte(i)) { return "" } }
+    line[0..at].clone()
+}
+
+priv fn zeros(sha: str) -> bool {
+    if sha.is_empty() { return false }
+    for i in 0..sha.len() { if sha.byte(i) != '0' { return false } }
+    true
+}
+
+priv fn add_change(mut changes: Changes, sha: str) -> u64 {
+    for i in 0..changes.keys.len() { if changes.keys[i] == sha { return i } }
+    changes.keys.push(sha.clone())
+    changes.lines.push([])
+    changes.keys.len() - 1
+}
+
+priv fn history(repo: Repo, path: str, start: u64, end: u64, deep: bool) -> Changes needs { std.sys.Process } fails { bm.Error } {
+    let span = "$start,$end"
+    let blame = git(repo, ["blame", "--line-porcelain", "-L", span.clone(), "--", path.clone()])?
+    let changes = Changes { keys: [], lines: [] }
+    let sha: str = ""
+    for line in std.text.lines(blame) {
+        let header = blame_sha(line)
+        if !header.is_empty() {
+            sha = header
+        } else if line.starts_with("\t") {
+            bm.ensure(!zeros(sha), "Uncommitted line in selection. Inspect git diff HEAD first.")?
+            let at = add_change(mut changes, sha)
+            changes.lines[at].push(line[1..line.len()].clone())
+        }
+    }
+    if deep {
+        let dirty = git(repo, ["diff", "--name-only", "HEAD", "--", path.clone()])?
+        bm.ensure(std.text.trim(dirty).is_empty(), "--deep requires a clean file so line numbers match HEAD")?
+        let log = git(repo, ["log", "-13", "--format=%H", "--no-patch", "-L", "${span}:${path}"])?
+        for commit in std.text.lines(log) {
+            if !commit.is_empty() { let _ = add_change(mut changes, commit) }
+        }
+    }
+    changes
+}
+
+priv fn sha_of_commit(repo: Repo, sha: str, path: str) -> str needs { std.sys.Process } fails { bm.Error } {
+    git(repo, [
+        "show", "--no-ext-diff", "--no-textconv", "--format=", "-U0", sha.clone(), "--", path.clone(),
+    ])?
+}
+
+priv fn trim_eol(text: str) -> str {
+    let out = text.clone()
+    while out.ends_with("\n") || out.ends_with("\r") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+priv fn unique_ids(raw: str) -> Vec<str> {
+    let text = trim_eol(raw)
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    for id in std.text.lines(text) {
+        let known = false
+        for seen in out { if seen == id { known = true } }
+        if !known { out.push(id.clone()) }
+    }
+    out
+}
+
+pub fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_rows(reply: std.json.Value) -> (Vec<Row>, Option<i64>, bool) fails { bm.Error } {
+    let .Some(rows_value) = bm.json.at(reply, "rows") else { fail bm.refused("missing rows") }
+    bm.ensure(rows_value.is_array(), "rows must be a list")?
+    let rows: Vec<Row> = []
+    let cutoff: Option<i64> = .None
+    for i in 0..rows_value.len() {
+        let .Some(row) = rows_value.at_view(i) else { fail bm.refused("invalid row") }
+        bm.ensure(row.len() > 3, "invalid row width")?
+        let .Some(seq) = row.at_view(0) else { fail bm.refused("missing seq") }
+        let .Some(content) = row.at_view(1) else { fail bm.refused("missing content") }
+        let .Some(role) = row.at_view(2) else { fail bm.refused("missing role") }
+        let .Some(seq_n) = seq.as_i64() else { fail bm.refused("seq must be an integer") }
+        let .Some(role_s) = role.as_str_view() else { fail bm.refused("role must be text") }
+        let .Some(content_s) = content.as_str_view() else { fail bm.refused("content must be text") }
+        if i == 0 {
+            if row.at_view(3) is .Some(t) { cutoff = t.as_i64() }
+        }
+        rows.push(Row { seq: seq_n, content: content_s.to_owned(), role: role_s.to_owned() })
+    }
+    let partial = bm.json.is_true(reply, "truncated")
+    (rows, cutoff, partial)
+}
+
+priv fn lookup(c: bm.Client, session: str, stamp: i64, tree: str, context: str) -> SessionReport needs { bm.Host } {
+    let result = SessionReport { id: session.clone(), evidence: [], status: "unavailable" }
+    let at = tree.len() + 10
+    let sql = "WITH cutoff AS (
+        SELECT coalesce(max(cast(substr(content,$at) AS integer)),$stamp) AS t
+        FROM events WHERE session_id='$session' AND event_type='system_note'
+          AND role='system' AND content GLOB 'git-why $tree [0-9]*'
+          AND cast(substr(content,$at) AS integer) BETWEEN 1 AND $stamp)
+        SELECT seq, substr(content,1,4000), role, t FROM events, cutoff
+        WHERE session_id='$session' AND ts_ms <= t*1000+999
+          AND (role='user' OR (role='assistant' AND event_type='assistant_message'))
+          AND content NOT LIKE '# AGENTS.md instructions%'
+          AND content NOT LIKE '%;base64,%'
+        ORDER BY role DESC, seq DESC LIMIT 201"
+    let found: Option<(Vec<Row>, Option<i64>, bool)> = try {
+        let reply = c.tool("sessions_query", bm.json.obj([("sql", bm.json.s(sql)), ("limit", bm.json.null())]))?
+        .Some(parse_rows(reply)?)
+    } catch { _ => .None }
+    let .Some((rows, cutoff, partial)) = found else { return result }
+    result.cutoff = cutoff
+    result.evidence = rank(rows, context)
+    let matched_user = false
+    let matched_any = false
+    for item in result.evidence {
+        if !item.matched.is_empty() {
+            matched_any = true
+            if item.role == "user" { matched_user = true }
+        }
+    }
+    result.status = if matched_user { "matched" }
+        else if matched_any { "assistant_only" }
+        else if !result.evidence.is_empty() { "context_only" }
+        else { "empty" }
+    result.partial = partial
+    result
+}
+
+priv fn describe(c: bm.Client, repo: Repo, sha: str, lines: Vec<str>, path: str, remaining: u64) -> CommitReport needs { bm.Host } fails { bm.Error } {
+    let raw = git(repo, ["show", "-s", "--format=%ct%x00%T%x00%s%x00%(trailers:key=Conversation-Id,valueonly)", sha.clone()])?
+    let fields = std.text.splitn(raw, "\0", 4)
+    bm.ensure(fields.len() == 4, "unexpected git show output")?
+    let stamp = std.num.parse_i64(std.text.trim(fields[0])) ?? 0
+    let tree = fields[1].clone()
+    let subject = fields[2].clone()
+    let ids = unique_ids(fields[3].clone())
+    let commit = CommitReport { sha: sha.clone(), subject: subject.clone(), sessions: [] }
+    if ids.is_empty() {
+        commit.status = .Some("No Conversation-Id on this commit")
+        return commit
+    }
+    for id in ids {
+        if !valid_id(id) {
+            commit.status = .Some("Invalid conversation trailer")
+            return commit
+        }
+    }
+    let patch = sha_of_commit(repo, sha, path)?
+    let parts: Vec<str> = [subject.clone(), path.clone()]
+    for line in lines { parts.push(line.clone()) }
+    parts.push(char_window(patch, 0, 4000))
+    let context = std.text.join(parts, "\n")
+    let take = std.num.min(ids.len(), remaining)
+    for i in 0..take { commit.sessions.push(lookup(c, ids[i].clone(), stamp, tree, context)) }
+    if ids.len() > remaining { commit.status = .Some("Session limit reached") }
+    commit
+}
+
+// ---- rendering and budget
+
+priv fn evidence_json(e: Evidence) -> std.json.Value {
+    bm.json.obj([
+        ("seq", bm.json.int(e.seq)), ("role", bm.json.s(e.role)),
+        ("excerpt", bm.json.s(e.excerpt)), ("match", bm.json.strs(e.matched)),
+    ])
+}
+
+priv fn session_json(s: SessionReport) -> std.json.Value {
+    let evidence: Vec<std.json.Value> = []
+    for item in s.evidence { evidence.push(evidence_json(item)) }
+    let fields: Vec<(str, std.json.Value)> = [
+        ("id", bm.json.s(s.id)), ("evidence", bm.json.list(move evidence)), ("status", bm.json.s(s.status)),
+    ]
+    if s.cutoff is .Some(t) { fields.push(("cutoff", bm.json.int(t))) }
+    if s.partial { fields.push(("partial", bm.json.bool(true))) }
+    bm.json.obj(move fields)
+}
+
+priv fn commit_json(c: CommitReport) -> std.json.Value {
+    let sessions: Vec<std.json.Value> = []
+    for s in c.sessions { sessions.push(session_json(s)) }
+    let fields: Vec<(str, std.json.Value)> = [
+        ("sha", bm.json.s(c.sha)), ("subject", bm.json.s(c.subject)), ("sessions", bm.json.list(move sessions)),
+    ]
+    if c.status is .Some(status) { fields.push(("status", bm.json.s(status))) }
+    bm.json.obj(move fields)
+}
+
+priv fn json_report(report: Report) -> str {
+    let commits: Vec<std.json.Value> = []
+    for c in report.commits { commits.push(commit_json(c)) }
+    bm.json.text(bm.json.obj([
+        ("commits", bm.json.list(move commits)), ("truncated", bm.json.bool(report.truncated)),
+    ]))
+}
+
+priv fn status_text(status: str) -> str {
+    match status {
+        "empty" => "No indexed prompts before commit",
+        "unavailable" => "Bitter Memory unavailable",
+        "context_only" => "No matching terms, context only",
+        "assistant_only" => "Only assistant terms matched. User intent unconfirmed.",
+        "matched" => "Candidate evidence",
+        _ => status.clone(),
+    }
+}
+
+priv fn render(report: Report, as_json: bool) -> str {
+    if as_json { return json_report(report) }
+    let lines: Vec<str> = []
+    for commit in report.commits {
+        let sha = if commit.sha.len() > 10 { commit.sha[0..10].clone() } else { commit.sha.clone() }
+        lines.push("$sha ${commit.subject}")
+        if commit.status is .Some(status) { lines.push(status.clone()) }
+        for session in commit.sessions {
+            let mut_text = status_text(session.status)
+            if session.partial { mut_text = "$mut_text (partial search)" }
+            lines.push("Conversation-Id: ${session.id}  $mut_text")
+            for item in session.evidence {
+                let label = if item.matched.is_empty() { "context only" } else { item.role.clone() }
+                lines.push("  [${session.id}:${item.seq}] $label  ${item.excerpt}")
+            }
+        }
+    }
+    if report.truncated { lines.push("Output truncated") }
+    std.text.join(lines, "\n")
+}
+
+/// Drops evidence first, then commits, then sessions, until the rendered answer fits `budget`.
+priv fn bounded(mut report: Report, as_json: bool, budget: u64) -> str {
+    let output = render(report, as_json)
+    while std.text.char_count(output) > budget {
+        report.truncated = true
+        // Preserve a lead citation per session before dropping older commits.
+        let best_len: u64 = 0
+        let best_commit: Option<u64> = .None
+        let best_session: Option<u64> = .None
+        for back in 0..report.commits.len() {
+            let ci = report.commits.len() - 1 - back
+            for sback in 0..report.commits[ci].sessions.len() {
+                let si = report.commits[ci].sessions.len() - 1 - sback
+                let len = report.commits[ci].sessions[si].evidence.len()
+                if len > best_len { best_len = len; best_commit = .Some(ci); best_session = .Some(si) }
+            }
+        }
+        if best_len > 1 {
+            if best_commit is .Some(ci) && best_session is .Some(si) {
+                let _ = try { report.commits[ci].sessions[si].evidence.pop()?; true } catch { _ => false }
+            }
+        } else if report.commits.len() > 1 {
+            let _ = try { report.commits.pop()?; true } catch { _ => false }
+        } else if best_len > 0 {
+            if best_commit is .Some(ci) && best_session is .Some(si) {
+                let _ = try { report.commits[ci].sessions[si].evidence.pop()?; true } catch { _ => false }
+            }
+        } else if !report.commits.is_empty() && !report.commits[0].sessions.is_empty() {
+            let _ = try { report.commits[0].sessions.pop()?; true } catch { _ => false }
+        } else if !report.commits.is_empty() {
+            let _ = try { report.commits.pop()?; true } catch { _ => false }
+        } else {
+            break
+        }
+        output = render(report, as_json)
+    }
+    output
+}
+
+// ---- identity, attribution and the query entry point
+
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) && !v.is_empty() { return .Some(v) }
+    .None
+}
+
+priv fn identity() -> AgentSession needs { std.sys.Env } fails { bm.Error } {
+    let fixed = env_non_empty("BM_SESSION_ID")
+    let id: str = if fixed is .Some(v) { v.clone() } else { "" }
+    let agent = ""
+    let names: [str; 11] = [
+        "codex", "claude", "opencode", "antigravity", "cursor", "grok", "devin", "gemini", "jcode", "dsh", "mainplane",
+    ]
+    let variables: [str; 11] = [
+        "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "OPENCODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
+        "CURSOR_CONVERSATION_ID", "GROK_SESSION_ID", "DEVIN_SESSION_ID", "GEMINI_SESSION_ID",
+        "JCODE_SESSION_ID", "DSH_SESSION_ID", "MAINPLANE_SESSION",
+    ]
+    for i in 0..names.len() {
+        let value: Option<str> = .None
+        if names[i] == "codex" {
+            value = env_non_empty("CODEX_THREAD_ID")
+            if value.is_none() { value = env_non_empty("CODEX_SESSION_ID") }
+        } else {
+            value = env_non_empty(variables[i])
+        }
+        let .Some(found) = value else { continue }
+        if fixed is .Some(known) {
+            if found == known && agent.is_empty() { agent = names[i].clone() }
+        } else if id.is_empty() {
+            id = found.clone()
+            agent = names[i].clone()
+        } else if id != found {
+            fail bm.refused("Multiple agent sessions. Set BM_SESSION_ID explicitly.")
+        }
+    }
+    AgentSession { id, agent }
+}
+
+priv fn capture(c: bm.Client, agent: str, id: str, kind: str, role: str, content: str, dedupe: Option<str>) needs { bm.Host } fails { bm.Error } {
+    let dir: str = std.sys.Fs.resolve(".") ?? ""
+    let session = bm.Session {
+        id: id.clone(), agent: agent.clone(), host: c.config.host.clone(), project: bm.backfill.project(dir), cwd: dir,
+    }
+    let event = bm.Event {
+        session_id: id.clone(), kind: kind.clone(), content: content.clone(), role: role.clone(), ts_ms: .Some(bm.now_ms()), dedupe_key: dedupe.clone(),
+    }
+    c.spool(bm.Batch { sessions: [session], events: [event] })?
+    c.kick(.None)?
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } fails { bm.Error } {
+    try { std.sys.Stdio.write_out("$text\n")? } catch { e => fail bm.Error.io(e) }
+}
+
+priv fn read_request() -> str needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { bm.Error } {
+    let usage = "git record-intent needs a nonempty request via a quoted heredoc (<<'EOF')"
+    let bytes = std.bytes.Bytes.new()
+    if std.os.target() is .Windows {
+        loop {
+            let n = try { std.sys.Stdio.read_in(mut bytes)? } catch { e => fail bm.Error.io(e) }
+            if n == 0 { break }
+        }
+    } else {
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        loop {
+            let now = std.sys.Clock.now()
+            let left = if deadline > now { deadline - now } else { 0 }
+            let n: u64 = try {
+                std.sys.read_fd_within(0, "git record-intent", mut bytes, left, false)?
+            } catch {
+                e => if e.kind is .TimedOut {
+                    fail bm.refused("$usage. Timed out waiting for EOF.")
+                } else {
+                    fail bm.Error.io(e)
+                }
+            }
+            if n == 0 { break }
+            if std.sys.Clock.now() >= deadline { fail bm.refused("$usage. Timed out waiting for EOF.") }
+        }
+    }
+    let request = try { bytes.to_str()? } catch { _ => fail bm.refused("request was not valid UTF-8") }
+    bm.ensure(!blank(request), usage)?
+    request
+}
+
+/// Captures the request for DSH, jcode and Mainplane, which do not need manual capture elsewhere.
+pub fn record_intent(c: bm.Client) needs { bm.Host, std.os.Libc } fails { bm.Error } {
+    let requested = env_non_empty("DSH_SESSION_ID").is_some() || env_non_empty("JCODE_SESSION_ID").is_some() || env_non_empty("MAINPLANE_SESSION").is_some()
+    if !requested { return }
+    let who = identity()?
+    bm.ensure(valid_id(who.id) && !who.agent.is_empty(), "git record-intent needs one native agent session ID")?
+    let request = read_request()?
+    capture(c, who.agent, who.id, "user_message", "user", request, .None)?
+    write_line(bm.json.text(bm.json.obj([("spooled", bm.json.bool(true))])))?
+}
+
+priv fn strip_scissors(text: str) -> str {
+    let lines = std.text.lines(text)
+    let kept: Vec<str> = []
+    for line in lines {
+        if line.ends_with(" ------------------------ >8 ------------------------") { break }
+        kept.push(line.clone())
+    }
+    std.text.join(kept, "\n")
+}
+
+/// Adds the current session as a `Conversation-Id` trailer to a commit message file.
+pub fn stamp(file: str) needs { bm.Host } fails { bm.Error } {
+    let who = identity()?
+    if who.id.is_empty() {
+        if env_non_empty("CLAUDECODE").is_some() || env_non_empty("CODEX_CI").is_some() {
+            fail bm.refused("Missing agent session. Set BM_SESSION_ID to the bitter-memory session ID.")
+        }
+        return
+    }
+    bm.ensure(valid_id(who.id), "Invalid conversation ID")?
+    let raw = try { std.sys.Fs.read_text(bm.files.native(file))? } catch { _ => fail bm.refused("cannot read commit message $file") }
+    let message = strip_scissors(raw)
+    let got = try { run_input(command("git", ["stripspace", "--strip-comments"], ""), message)? } catch { e => fail bm.Error.io(e) }
+    if !succeeded(got) { fail bm.refused(std.text.trim(got.stderr)) }
+    let stripped = got.stdout
+    if blank(stripped) { return }
+    let _ = git(Repo { cwd: "" }, [
+        "interpret-trailers", "--in-place", "--no-divider", "--if-exists", "addIfDifferent",
+        "--trailer", "Conversation-Id: ${who.id}", file.clone(),
+    ])?
+}
+
+/// Records the current commit's tree and time for the current session when it is cited by the commit.
+pub fn index(c: bm.Client) needs { bm.Host } fails { bm.Error } {
+    let who = identity()?
+    if !valid_id(who.id) || who.agent.is_empty() { return }
+    let repo = Repo { cwd: "" }
+    let trailers = git(repo, ["show", "-s", "--format=%(trailers:key=Conversation-Id,valueonly)", "HEAD"])?
+    let cited = false
+    for line in std.text.lines(trailers) {
+        if line == who.id { cited = true }
+    }
+    if !cited { return }
+    let shown = git(repo, ["show", "-s", "--format=git-why %T %ct %H", "HEAD"])?
+    let marker = trim_eol(shown)
+    capture(c, who.agent, who.id, "system_note", "system", "${marker}\n", .Some(marker))?
+}
+
+/// Resolves a line, range or symbol through Git and Bitter Memory. Answers whether any
+/// conversation was matched.
+pub fn run(c: bm.Client, target: str, selector_arg: Option<str>, deep: bool, as_json: bool, budget: u64) -> bool needs { bm.Host } fails { bm.Error } {
+    bm.ensure(budget >= 256, "Minimum budget is 256 characters")?
+    let path_arg: str = target.clone()
+    let selector: str = ""
+    if selector_arg is .Some(given) {
+        selector = given.clone()
+    } else {
+        let cut = try { std.text.rfind(target, ":")? } catch { _ => fail bm.refused("Expected FILE:LINE") }
+        path_arg = target[0..cut].clone()
+        selector = target[cut + 1..target.len()].clone()
+    }
+    bm.ensure(!path_arg.is_empty(), "Expected FILE:LINE")?
+    let prefix = std.sys.Env.var("GIT_PREFIX") ?? ""
+    let cwd = bm.files.native(prefix)
+    while cwd.ends_with("/") || cwd.ends_with("\\") { cwd = cwd[0..cwd.len() - 1].clone() }
+    let repo = Repo { cwd }
+    let listed = git(repo, ["ls-files", "--error-unmatch", "-z", "--", ":(literal)${path_arg}"])?
+    let path = listed.clone()
+    while path.ends_with("\0") { path = path[0..path.len() - 1].clone() }
+    bm.ensure(!path.is_empty() && !path.contains("\0"), "Specify one tracked regular file")?
+    let full = bm.files.native(if repo.cwd.is_empty() { path.clone() } else { bm.files.join(repo.cwd, path) })
+    let linked = try { std.sys.Fs.lstat(full)? } catch { _ => fail bm.refused("Specify one tracked regular file") }
+    bm.ensure(!(linked.kind is .Symlink), "Specify one tracked regular file")?
+    let (start, end) = location(full, selector)?
+    let changes = history(repo, path, start, end, deep)?
+    let report = Report { commits: [], truncated: changes.keys.len() > 12 }
+    let remaining: u64 = 16
+    let limit = std.num.min(changes.keys.len(), 12)
+    for i in 0..limit {
+        let commit = describe(c, repo, changes.keys[i].clone(), changes.lines[i].clone(), path, remaining)?
+        let count = commit.sessions.len()
+        if commit.status is .Some(status) && status == "Session limit reached" { report.truncated = true }
+        report.commits.push(commit)
+        remaining -= count
+    }
+    let found = false
+    for commit in report.commits { if !commit.sessions.is_empty() { found = true } }
+    let output = bounded(mut report, as_json, budget)
+    write_line(output)?
+    found
+}

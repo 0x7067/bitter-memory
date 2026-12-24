@@ -1,0 +1,158 @@
+namespace bm.why
+
+priv fn row(seq: i64, content: str, role: str) -> Row { Row { seq, content: content.clone(), role: role.clone() } }
+
+test "why prioritizes relevant requests and corrections" {
+    let rows: Vec<Row> = [
+        row(1, "Use the cache timeout", "user"),
+        row(2, "Actually keep the cache timeout", "user"),
+        row(3, "Cache timeout is measured in seconds", "assistant"),
+        row(4, "Done.", "assistant"),
+    ]
+    for i in 5..16 { rows.push(row(i.to_i64(), "continue", "user")) }
+    let result = rank(rows, "def cacheTimeout(seconds):")
+    assert result.len() == 5
+    assert result[0].seq == 2 && result[1].seq == 1 && result[2].seq == 3
+    assert result[0].matched == ["cache".clone(), "timeout".clone()]
+    assert result[2].role == "assistant"
+    assert result[4].matched.is_empty()
+}
+
+test "why ignores injections attachments and credentials" {
+    let noise: [str; 11] = [
+        "# AGENTS.md instructions for /repo\ncache",
+        "<environment_context>cache", "<image name=cache>", "</image>",
+        "{\"image_url\":\"data:image/png;base64,cache\"}",
+        "cache ${std.text.repeat("a", 90)}", "cache {\"api_key\": \"example\"}",
+        "cache MY_TOKEN=example", "cache Bearer example",
+        "cache https://user:example@host", "cache ghp_123456789abcdef",
+    ]
+    let rows: Vec<Row> = []
+    for i in 0..noise.len { rows.push(row(i.to_i64(), noise[i], "user")) }
+    assert rank(rows, "cache").is_empty()
+}
+
+test "why selects the relevant part of a long message" {
+    let long = "${std.text.repeat("blah ", 125)}preserve cache timeout"
+    let result = rank([row(42, long, "user")], "cache_timeout")
+    assert result[0].excerpt.contains("preserve cache timeout")
+    assert result[0].excerpt.len() <= 300
+}
+
+test "why terms split camelCase and drop common words" {
+    assert terms("def cacheTimeout(seconds): the file") == ["cache".clone(), "timeout".clone(), "seconds".clone()]
+    assert terms("HTTP2Request") == ["http2request".clone()]
+    assert terms("a b 1") == []
+    assert terms("v2Beta") == ["v2beta".clone()]
+}
+
+test "why accepts line selectors and 1 to 500 line ranges" {
+    assert parse_range("1")? == .Some((1, 1))
+    assert parse_range("12-34")? == .Some((12, 34))
+    assert parse_range("1-500")? == .Some((1, 500))
+    assert parse_range("cache_timeout")? is .None
+    for bad in ["0", "2-1", "1-501", "10-9"] {
+        let failed = try { parse_range(bad)?; false } catch { _ => true }
+        assert failed
+    }
+    for not_numeric in ["", "1-", "-1", "1-2-3", "identifier"] {
+        assert parse_range(not_numeric)? is .None
+    }
+}
+
+test "why identifiers are ASCII words and session ids stay bounded" {
+    assert valid_selector("cache_timeout") && valid_selector("_private") && valid_selector("fn")
+    assert !valid_selector("") && !valid_selector("9lives")
+    assert valid_id("session-old_1") && !valid_id("") && !valid_id("invalid id") && !valid_id(std.text.repeat("a", 129))
+}
+
+test "why locates definitions callers and unique occurrences" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-why")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = bm.files.join(dir.path(), "sample.py")
+        try { std.sys.write_text(path, "def cache_timeout():\n    return cache_timeout()\nclass Cache:\n    pass\n")? } catch { e => fail bm.Error.io(e) }
+        let .Some(mm) = regex_compile("\\bcache_timeout\\b")? else { fail bm.refused("no mm") }
+        std.sys.Stdio.eprintln("RE1 ${regex.is_match(mm, "def cache_timeout():")} ${regex.is_match(mm, "    return cache_timeout()")}")
+        let .Some(dd) = regex_compile("\\b(?:def|class)\\s+\\bcache_timeout\\b")? else { fail bm.refused("no dd") }
+        std.sys.Stdio.eprintln("RE2 ${regex.is_match(dd, "def cache_timeout():")}")
+        assert location(path, "cache_timeout")? == (1, 1)
+        assert location(path, "Cache")? == (3, 3)
+        assert location(path, "2")? == (2, 2)
+        assert location(path, "1-2")? == (1, 2)
+    }
+}
+
+priv fn git_in(cwd: str, config: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env } fails { bm.Error } {
+    let list: Vec<str> = []
+    for a in args { list.push(a.clone()) }
+    // Keep the platform environment (PATH, SystemRoot, HOME) but no global Git hooks or config.
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let (name, value) = pair
+        if !name.is_empty() && !name.starts_with("=") && !name.starts_with("GIT_") { env.push("${name}=$value") }
+    }
+    let config = bm.files.slashed(config)
+    env.push("GIT_CONFIG_GLOBAL=$config")
+    env.push("GIT_CONFIG_SYSTEM=$config")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    let cmd = std.sys.Command {
+        program: "git", args: list, cwd: cwd.clone(), env: .Some(env), stdout: .Capture, stderr: .Capture, timeout_ns: 8_000_000_000,
+    }
+    let got = try { run_capture(cmd)? } catch { e => fail bm.Error.io(e) }
+    if !succeeded(got) { fail bm.refused(std.text.trim(got.stderr)) }
+    got.stdout
+}
+
+priv fn local_client(dir: str) -> bm.Client {
+    bm.Client { config: bm.Config {
+        server_url: "", token: "", host: "fixture",
+        db_path: bm.files.join(dir, "memory.db"), spool_dir: bm.files.join(dir, "spool"), cache_dir: dir.clone(),
+        l0_cache_ttl_secs: 600,
+    } }
+}
+
+test "why traces commits and ranks private evidence from a real repository" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        let dir = std.r#test.TempDir.with_prefix("bm-why-git")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let root = dir.path().clone()
+        let repo = bm.files.join(root, "repo")
+        try { std.sys.Fs.make_dir_all(bm.files.join(repo, "src"))? } catch { e => fail bm.Error.io(e) }
+        let file = bm.files.join(repo, "src/cache settings.py")
+        let config = bm.files.join(root, "empty.gitconfig")
+        try { std.sys.write_text(file, "def cache_timeout():\n    return 10\n")? } catch { e => fail bm.Error.io(e) }
+        try { std.sys.write_text(config, "")? } catch { e => fail bm.Error.io(e) }
+        let _ = git_in(repo, config, ["init", "-q"])?
+        let _ = git_in(repo, config, ["config", "user.name", "test"])?
+        let _ = git_in(repo, config, ["config", "user.email", "test@example.org"])?
+        let _ = git_in(repo, config, ["add", "src"])?
+        let _ = git_in(repo, config, ["commit", "-qm", "Set cache timeout", "-m", "Conversation-Id: session-old"])?
+        let old_sha = bm.text.trim(git_in(repo, config, ["rev-parse", "HEAD"])?).to_owned()
+        try { std.sys.write_text(file, "def cache_timeout():\n    return 30\n")? } catch { e => fail bm.Error.io(e) }
+        let _ = git_in(repo, config, ["commit", "-qam", "Raise cache timeout", "-m", "Conversation-Id: session-new"])?
+        let new_sha = bm.text.trim(git_in(repo, config, ["rev-parse", "HEAD"])?).to_owned()
+        let db_path = bm.files.join(root, "memory.db")
+        bm.db.open(db_path)?
+        let old = bm.Batch.decode(bm.json.parse("{\"sessions\":[{\"session_id\":\"session-old\",\"agent\":\"codex\"}],\"events\":[{\"session_id\":\"session-old\",\"event_type\":\"user_message\",\"role\":\"user\",\"content\":\"Use cache timeout of ten seconds\",\"ts_ms\":1}]}")?)?
+        let _ = bm.db.ingest(db_path, old)?
+        let fresh = bm.Batch.decode(bm.json.parse("{\"sessions\":[{\"session_id\":\"session-new\",\"agent\":\"codex\"}],\"events\":[{\"session_id\":\"session-new\",\"event_type\":\"user_message\",\"role\":\"user\",\"content\":\"Keep cache timeout at thirty seconds\",\"ts_ms\":1},{\"session_id\":\"session-new\",\"event_type\":\"assistant_message\",\"role\":\"assistant\",\"content\":\"Cache timeout is now thirty seconds\",\"ts_ms\":2},{\"session_id\":\"session-new\",\"event_type\":\"user_message\",\"role\":\"user\",\"content\":\"Remove the cache timeout\",\"ts_ms\":9999999999999}]}")?)?
+        let _ = bm.db.ingest(db_path, fresh)?
+        let c = local_client(root)
+        let at = Repo { cwd: repo.clone() }
+        let changes = history(at, "src/cache settings.py", 2, 2, false)?
+        assert changes.keys.len() == 1 && changes.keys[0] == new_sha
+        let deep = history(at, "src/cache settings.py", 2, 2, true)?
+        assert deep.keys.len() == 2 && deep.keys[0] == new_sha && deep.keys[1] == old_sha
+        let commit = describe(c, at, new_sha.clone(), deep.lines[0].clone(), "src/cache settings.py", 16)?
+        assert commit.subject == "Raise cache timeout" && commit.sessions.len() == 1
+        let session = commit.sessions[0]
+        assert session.id == "session-new" && session.status == "matched" && session.cutoff.is_some()
+        assert session.evidence.len() == 2
+        assert session.evidence[0].role == "user" && session.evidence[0].excerpt.contains("thirty seconds")
+        assert session.evidence[1].role == "assistant"
+        let earlier = describe(c, at, old_sha, [], "src/cache settings.py", 16)?
+        assert earlier.sessions.len() == 1 && earlier.sessions[0].status == "matched"
+        assert earlier.sessions[0].evidence[0].excerpt.contains("ten seconds")
+    }
+}

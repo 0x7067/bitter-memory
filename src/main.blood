@@ -58,12 +58,30 @@ enum Cmd {
     Tool { @cli.Command(positional: true) name: str },
     /// Print MCP tool definitions for native plugin adapters.
     Tools,
+    /// Trace a line, range or symbol to Git history and private Bitter Memory evidence.
+    Why {
+        @cli.Command(positional: true) target: str,
+        @cli.Command(positional: true) selector: Option<str>,
+        deep: bool,
+        @cli.Command(long: "json") as_json: bool,
+        @cli.Command(default: "6000") budget: u64,
+    },
+    /// Capture the raw request for agents that commit by hand.
+    RecordIntent,
+    /// Add the current agent session id as a Conversation-Id trailer to a commit message.
+    GitStamp {
+        @cli.Command(positional: true) file: str,
+        @cli.Command(positional: true) source: Option<str>,
+        @cli.Command(positional: true) sha: Option<str>,
+    },
+    /// Record the current commit's tree and time for `bm why` attribution.
+    GitIndex,
 }
 
 fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sqlite.Plain, memory.Malloc } {
         cli.run_as("bm", "bm $VERSION") { (cmd: Cmd) -> u8 =>
-            try { run(cmd)?; 0 } catch { e => { std.sys.Stdio.eprintln("Error: ${e.msg}"); 1 } }
+            try { run(cmd)?; 0 } catch { e => { if !e.msg.is_empty() { std.sys.Stdio.eprintln("Error: ${e.msg}") }; 1 } }
         }
     }
 }
@@ -170,6 +188,13 @@ priv fn run(cmd: Cmd) needs { memory.Malloc, Host, wire.Sockets, std.sys.Signals
             print(c.tool(name, json.parse(read_stdin()?)?)?)?
         }
         .Tools => print(json.list(tools.all()))?,
+        .Why { target, selector, deep, as_json, budget } => {
+            let found = why.run(c, target, selector, deep, as_json, budget)?
+            if !found { fail Error { fault: .Refused, msg: "" } }
+        }
+        .RecordIntent => why.record_intent(c)?,
+        .GitStamp { file, source: _, sha: _ } => why.stamp(file)?,
+        .GitIndex => why.index(c)?,
         .Consolidate { session, limit } => print(c.consolidate(session, limit)?)?,
         .Serve { bind, db: path, token } => {
             let used = c.config.clone()

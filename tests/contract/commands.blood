@@ -206,3 +206,81 @@ pub fn forked_codex_rollout_keeps_its_own_identity(h: Home) needs { World } fail
     let _ = h.run(["backfill", "--source", "codex"])?
     same(h.rows(SESSIONS)?, "[[\"child\",3,\"parent\",\"child\"]]", "sessions")?
 }
+
+priv fn read_text_file(path: str) -> str needs { World } fails { bm.Error } {
+    let .Some(bytes) = bm.files.read(path)? else { fail bm.refused("missing $path") }
+    try { bytes.to_str()? } catch { _ => fail bm.refused("$path is not UTF-8") }
+}
+
+priv fn contract_git(cwd: str, config: str, args: [str]) -> str needs { World } fails { bm.Error } {
+    let list: Vec<str> = []
+    for a in args { list.push(a.clone()) }
+    // Keep the platform environment (PATH, SystemRoot, HOME) but no global Git hooks or config.
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let (name, value) = pair
+        if !name.is_empty() && !name.starts_with("=") && !name.starts_with("GIT_") { env.push("${name}=$value") }
+    }
+    let config = bm.files.slashed(config)
+    env.push("GIT_CONFIG_GLOBAL=$config")
+    env.push("GIT_CONFIG_SYSTEM=$config")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    let cmd = std.sys.Command {
+        program: "git", args: list, cwd: cwd.clone(), env: .Some(env), stdout: .Capture, stderr: .Capture, timeout_ns: 8_000_000_000,
+    }
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { e => fail bm.Error.io(e) }
+    let out = try { (move child).close()? } catch { e => fail bm.Error.io(e) }
+    bm.ensure(out.status is .Code { code } && code == 0, "git ${std.text.trim(out.stderr)}")?
+    out.stdout
+}
+
+priv fn wait_rows(h: Home, sql: str, want: str) needs { World } fails { bm.Error } {
+    let until = std.sys.Clock.now() + 20_000_000_000
+    loop {
+        let rows = h.rows(sql.clone())?
+        if bm.json.text(rows) == want { return }
+        bm.ensure(std.sys.Clock.now() < until, "timed out waiting for $want")?
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+pub fn git_why_records_attribution(h: Home) needs { World } fails { bm.Error } {
+    let repo = bm.files.join(h.dir, "repo")
+    let home = Home { bin: h.bin.clone(), dir: repo.clone() }
+    let config = home.write("empty.gitconfig", "")?
+    let _ = home.write("src/cache settings.py", "def cache_timeout():\n    return 10\n")?
+    let path_env = "PATH=${std.sys.Env.var("PATH") ?? ""}"
+    let _ = home.run_env(["ingest", "--agent", "codex", "--session", "session-old", "--role", "user", "--event-type", "user_message", "--dedupe-key", "old1"], "Use cache timeout of ten seconds", [path_env.clone()])?
+    let _ = home.run_env(["ingest", "--agent", "codex", "--session", "session-new", "--role", "user", "--event-type", "user_message", "--dedupe-key", "new1"], "Keep cache timeout at thirty seconds", [path_env.clone()])?
+    let _ = home.run_env(["ingest", "--agent", "codex", "--session", "session-new", "--role", "assistant", "--event-type", "assistant_message", "--dedupe-key", "new2"], "Cache timeout is now thirty seconds", [path_env.clone()])?
+    let _ = home.run_env(["flush"], "", [path_env.clone()])?
+    let _ = contract_git(repo, config, ["init", "-q"])?
+    let _ = contract_git(repo, config, ["config", "user.name", "test"])?
+    let _ = contract_git(repo, config, ["config", "user.email", "test@example.org"])?
+    let _ = contract_git(repo, config, ["add", "src"])?
+    let _ = contract_git(repo, config, ["commit", "-qm", "Set cache timeout", "-m", "Conversation-Id: session-old"])?
+    let _ = home.write("src/cache settings.py", "def cache_timeout():\n    return 30\n")?
+    let _ = contract_git(repo, config, ["commit", "-qam", "Raise cache timeout", "-m", "Conversation-Id: session-new"])?
+    let report = home.run_env(["why", "--json", "src/cache settings.py:2"], "", [path_env.clone()])?
+    same(at(report, ["commits", "0", "subject"])?, "\"Raise cache timeout\"", "why subject")?
+    same(at(report, ["commits", "0", "sessions", "0", "id"])?, "\"session-new\"", "why session")?
+    same(at(report, ["commits", "0", "sessions", "0", "status"])?, "\"matched\"", "why status")?
+    same(at(report, ["commits", "0", "sessions", "0", "evidence", "0", "role"])?, "\"user\"", "why role")?
+    let sub = home.run_env(["why", "--json", "cache settings.py:2"], "", [path_env.clone(), "GIT_PREFIX=src/"])?
+    same(at(sub, ["commits", "0", "sessions", "0", "id"])?, "\"session-new\"", "why from subdirectory")?
+    let message = home.write("msg.txt", "Subject\n")?
+    let stamp = home.exec(["git-stamp", "msg.txt"], "", [path_env.clone(), "BM_SESSION_ID=abc_123"])?
+    bm.ensure(stamp.code == 0, "git-stamp failed: ${stamp.stderr}")?
+    let stamped = read_text_file(message)?
+    holds(stamped, "Conversation-Id: abc_123")?
+    let again = home.exec(["git-stamp", "msg.txt"], "", [path_env.clone(), "BM_SESSION_ID=abc_123"])?
+    bm.ensure(again.code == 0, "git-stamp repeat failed: ${again.stderr}")?
+    let once = read_text_file(message)?
+    bm.ensure(std.text.split(once, "Conversation-Id").len() == 2, "git-stamp must not duplicate its trailer")?
+    let index = home.exec(["git-index"], "", [path_env.clone(), "CODEX_THREAD_ID=session-new"])?
+    bm.ensure(index.code == 0, "git-index failed: ${index.stderr}")?
+    wait_rows(home, "SELECT count(*) FROM events WHERE event_type='system_note' AND content LIKE 'git-why %'", "[[1]]")?
+    let intent = home.exec(["record-intent"], "Capture this request", [path_env.clone(), "DSH_SESSION_ID=rec_session"])?
+    bm.ensure(intent.code == 0, "record-intent failed: ${intent.stderr}")?
+    wait_rows(home, "SELECT content FROM events WHERE session_id='rec_session' AND event_type='user_message'", "[[\"Capture this request\"]]")?
+}
