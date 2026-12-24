@@ -24,11 +24,12 @@ priv fn run_test(i: u64, h: Home) needs { World } fails { bm.Error } {
         17 => a_hook_sends_its_event_after_it_exits(h)?,
         18 => hooks_and_imports_agree_on_a_transcript(h)?,
         19 => consolidation_checks_evidence_and_retires_contradictions(h)?,
+        20 => git_why_records_attribution(h)?,
         _ => older_session_cannot_contradict_newer_fact_or_promote_system_reminder(h)?,
     }
 }
 
-const NAMES: [str; 21] = [
+const NAMES: [str; 22] = [
     "remote_api_spool_recovery_and_offline_context",
     "cursor_hooks_inject_context_and_record_tool_output",
     "session_start_warm_cache_fast_and_worker_lanes_skip_l0",
@@ -49,6 +50,7 @@ const NAMES: [str; 21] = [
     "a_hook_sends_its_event_after_it_exits",
     "hooks_and_imports_agree_on_a_transcript",
     "consolidation_checks_evidence_and_retires_contradictions",
+    "git_why_records_attribution",
     "older_session_cannot_contradict_newer_fact_or_promote_system_reminder",
 ]
 
