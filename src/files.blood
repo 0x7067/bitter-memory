@@ -1,8 +1,5 @@
 /// Paths and files as `bm` keeps them: private to the user, and never half written. Windows ignores
 /// the file modes here, so there the user's profile directory keeps them private.
-///
-/// A transcript's path is part of its events' dedupe keys, so paths keep the spelling they came
-/// with, and `join` adds the separator that belongs to the system.
 namespace bm.files
 
 pub bundle Disk = { std.sys.Fs, std.sys.Random }
@@ -42,6 +39,9 @@ pub fn name_in(flavor: std.path.PathFlavor, path: str) -> str {
 }
 
 pub fn parent(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+
+/// `path` with only the system's own separator between its components.
+pub fn native(path: str) -> str { if std.os.windows() { std.text.replace(path, "/", "\\") } else { path.clone() } }
 
 /// `path` with `/` between its components, to compare it with a pattern.
 pub fn slashed(path: str) -> str { if std.os.windows() { std.text.replace(path, "\\", "/") } else { path.clone() } }

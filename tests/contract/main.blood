@@ -21,12 +21,14 @@ priv fn run_test(i: u64, h: Home) needs { World } fails { bm.Error } {
         14 => codex_catchup_resumes_across_moves_and_replays_without_duplicates(h)?,
         15 => claude_subagents_import_as_linked_sessions(h)?,
         16 => forked_codex_rollout_keeps_its_own_identity(h)?,
-        17 => consolidation_checks_evidence_and_retires_contradictions(h)?,
+        17 => a_hook_sends_its_event_after_it_exits(h)?,
+        18 => hooks_and_imports_agree_on_a_transcript(h)?,
+        19 => consolidation_checks_evidence_and_retires_contradictions(h)?,
         _ => older_session_cannot_contradict_newer_fact_or_promote_system_reminder(h)?,
     }
 }
 
-const NAMES: [str; 19] = [
+const NAMES: [str; 21] = [
     "remote_api_spool_recovery_and_offline_context",
     "cursor_hooks_inject_context_and_record_tool_output",
     "session_start_warm_cache_fast_and_worker_lanes_skip_l0",
@@ -44,6 +46,8 @@ const NAMES: [str; 19] = [
     "codex_catchup_resumes_across_moves_and_replays_without_duplicates",
     "claude_subagents_import_as_linked_sessions",
     "forked_codex_rollout_keeps_its_own_identity",
+    "a_hook_sends_its_event_after_it_exits",
+    "hooks_and_imports_agree_on_a_transcript",
     "consolidation_checks_evidence_and_retires_contradictions",
     "older_session_cannot_contradict_newer_fact_or_promote_system_reminder",
 ]

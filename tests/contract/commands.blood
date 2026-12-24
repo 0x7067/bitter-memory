@@ -75,6 +75,26 @@ pub fn hooks_during_a_flush_stay_queued(h: Home) needs { World } fails { bm.Erro
     same(h.rows("select count(*) from events")?, "[[3]]", "events")?
 }
 
+/// Nothing else sends the event, so the flush a hook starts must outlive it.
+pub fn a_hook_sends_its_event_after_it_exits(h: Home) needs { World } fails { bm.Error } {
+    let _ = h.run(["status"])?
+    let _ = h.run(["hook", "codex", "user-prompt"], "{\"session_id\":\"s\",\"prompt\":\"hello\"}")?
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while bm.json.text(h.rows("SELECT content FROM events")?) != "[[\"hello\"]]" {
+        bm.ensure(std.sys.Clock.now() < until, "the event never arrived")?
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+pub fn hooks_and_imports_agree_on_a_transcript(h: Home) needs { World } fails { bm.Error } {
+    let line = "{\"type\":\"user\",\"sessionId\":\"s\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n"
+    let path = bm.files.native(h.write(".claude/projects/p/s.jsonl", line)?)
+    let _ = h.run(["hook", "claude", "stop"], "{\"session_id\":\"s\",\"transcript_path\":\"${quoted(path)}\"}")?
+    let _ = h.run(["backfill", "--source", "claude"])?
+    let _ = h.run(["flush"])?
+    same(h.rows("SELECT count(*) FROM events WHERE event_type='user_message'")?, "[[1]]", "copies")?
+}
+
 pub fn config_overrides_and_hook_adapters(h: Home) needs { World } fails { bm.Error } {
     let _ = h.write("config/bitter-memory/config.toml", "db_path='~/custom.sqlite'\nspool_dir='~/incoming'\nhost='from-config'\n")?
     for agent in ["claude", "codex", "antigravity", "grok", "cursor", "devin"] {

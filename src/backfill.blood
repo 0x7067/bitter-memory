@@ -230,15 +230,17 @@ pub fn Marks.put(mut m: Marks, key: str, mark: Mark) needs { bm.files.Disk } fai
 
 // ---- transcripts that grow by whole lines
 
-/// The path events are keyed by. Codex moves a finished rollout to `archived_sessions` under the
+/// The path events are keyed by, spelled one way: on Windows a hook names a transcript with `\` where
+/// an import finds it below `.claude/projects`. Codex moves a finished rollout to `archived_sessions` under the
 /// same name, and its events must keep the keys they had.
-pub fn origin_path(source: str, path: str) -> str {
+pub fn origin_path(source: str, found: str) -> str {
+    let path = found.clone()
     let dir = bm.files.parent(path)
     let name = bm.files.name(path)
-    if source != "codex" || bm.files.name(dir) != "archived_sessions" || !name.starts_with("rollout-") || name.len() < 18 { return path.clone() }
+    if source != "codex" || bm.files.name(dir) != "archived_sessions" || !name.starts_with("rollout-") || name.len() < 18 { return path }
     let day = name[8..18].clone()
     let real: Option<std.time.Timestamp> = try std.time.parse_rfc3339("${day}T00:00:00Z")
-    if real is .None { return path.clone() }
+    if real is .None { return path }
     let origin = bm.files.join(bm.files.parent(dir), "sessions")
     for part in std.text.split(day, "-") { origin = bm.files.join(origin, part) }
     bm.files.join(origin, name)

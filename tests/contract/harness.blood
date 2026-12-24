@@ -17,8 +17,11 @@ pub fn Home.env(h: Home, extra: [str]) -> Vec<str> needs { World } {
         "HOME=${h.dir}", "USERPROFILE=${h.dir}", "XDG_CONFIG_HOME=${h.dir}/config", "XDG_DATA_HOME=${h.dir}/data",
         "XDG_CACHE_HOME=${h.dir}/cache", "BM_HOST=fixture", "BM_HOOK_TIMEOUT_MS=500",
     ]
-    // Windows finds its network code through this one.
-    if std.os.windows() && std.sys.Env.var("SystemRoot") is .Some(root) { env.push("SystemRoot=$root") }
+    // Windows needs the first to use the network and the second to find `curl`.
+    if std.os.windows() && std.sys.Env.var("SystemRoot") is .Some(root) {
+        env.push("SystemRoot=$root")
+        env.push("PATH=$root\\System32")
+    }
     override(mut env, extra)
     env
 }

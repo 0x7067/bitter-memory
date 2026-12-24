@@ -12,10 +12,11 @@ test "the last component follows the rules of the system the path is from" {
     ] { assert name_in(.Windows, c.0) == c.1 }
 }
 
-test "joined paths keep the spelling they came with" {
+test "joined paths use the separator of the system" {
     let home = if std.os.windows() { "C:\\Users\\me" } else { "/home/me" }
     let path = join(join(home, ".claude/projects"), "s.jsonl")
     assert path == (if std.os.windows() { "C:\\Users\\me\\.claude/projects\\s.jsonl" } else { "/home/me/.claude/projects/s.jsonl" })
+    assert native(path) == (if std.os.windows() { "C:\\Users\\me\\.claude\\projects\\s.jsonl" } else { path })
     assert slashed(path).ends_with("/me/.claude/projects/s.jsonl")
     assert name(parent(path)) == "projects" && stem(path) == "s" && extension(path) == "jsonl"
 }
