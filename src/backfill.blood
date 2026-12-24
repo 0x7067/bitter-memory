@@ -234,7 +234,7 @@ pub fn Marks.put(mut m: Marks, key: str, mark: Mark) needs { bm.files.Disk } fai
 /// an import finds it below `.claude/projects`. Codex moves a finished rollout to `archived_sessions` under the
 /// same name, and its events must keep the keys they had.
 pub fn origin_path(source: str, found: str) -> str {
-    let path = found.clone()
+    let path = bm.files.native(found)
     let dir = bm.files.parent(path)
     let name = bm.files.name(path)
     if source != "codex" || bm.files.name(dir) != "archived_sessions" || !name.starts_with("rollout-") || name.len() < 18 { return path }

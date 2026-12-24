@@ -43,7 +43,10 @@ pub fn spawn(bin: str, args: [str], env: Vec<str>) -> std.sys.IoChild needs { Wo
     let cwd: str = ""
     for e in env { if e.starts_with("HOME=") { cwd = e[5..e.len()].clone() } }
     let cmd = std.sys.Command { program: bin.clone(), args: list, cwd, env: .Some(env.clone()), stdout: .Capture, stderr: .Capture, timeout_ns: 60_000_000_000 }
-    try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { e => fail bm.Error.io(e) }
+    // On Windows a group ends with its first process, and with it the flush a hook leaves running.
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = !std.os.windows()
+    try { std.sys.spawn_io(cmd, options)? } catch { e => fail bm.Error.io(e) }
 }
 
 pub fn finish(move child: std.sys.IoChild, input: str) -> Out needs { World } fails { bm.Error } {
