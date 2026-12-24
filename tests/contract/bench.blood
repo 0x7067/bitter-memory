@@ -8,13 +8,14 @@ namespace bm.contract.bench
 priv struct Rusage { words: [i64; 18] }
 
 pub extern service Usage {
+    @target(os: "linux", os: "macos")
     fn getrusage(who: i32, mut ru: Rusage) -> i32 = "getrusage";
 }
 
 const USAGE: str = "usage: bench <what>
   hooks OLD NEW               latency of whole hook processes, runs alternating
   backfill OLD NEW            time to read 20,000 Codex records in a dry run
-  flush OLD NEW               client CPU to send 20 batches of 500 events to a stub
+  flush OLD NEW               client CPU to send 20 batches of 500 events to a stub (not on Windows)
   scan OLD NEW [sessions]     queries before and after an upgrade; 2000 sessions make about 16 GB
   memory OLD NEW              peak memory of a server with six clients at once (Linux)
   append                      latency of one append to the spool, without a process
@@ -154,14 +155,17 @@ pub layer Receiver(want: str): bm.wire.Routes {
 
 /// Processor time of every finished child, in nanoseconds.
 priv fn child_cpu() -> u64 needs { Usage } {
-    let ru = Rusage { words: [0; 18] }
-    let _ = Usage.getrusage(-1, mut ru)
-    // User time, then system time, each as seconds and microseconds.
-    let us = (ru.words[0] + ru.words[2]) * 1_000_000 + (ru.words[1] & 0xffff_ffff) + (ru.words[3] & 0xffff_ffff)
-    (us * 1000).to_u64()
+    if std.os.target() is .Windows { 0 } else {
+        let ru = Rusage { words: [0; 18] }
+        let _ = Usage.getrusage(-1, mut ru)
+        // User time, then system time, each as seconds and microseconds.
+        let us = (ru.words[0] + ru.words[2]) * 1_000_000 + (ru.words[1] & 0xffff_ffff) + (ru.words[3] & 0xffff_ffff)
+        (us * 1000).to_u64()
+    }
 }
 
 priv fn flush(dir: str, bins: Vec<str>) needs { bm.contract.World, Usage } fails { bm.Error } {
+    bm.ensure(!std.os.windows(), "flush needs getrusage, which Windows does not have")?
     let parts: Vec<str> = []
     for _ in 0..16 { parts.push("{\"text\":\"abc\"}") }
     let events: Vec<str> = []

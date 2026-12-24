@@ -1,37 +1,50 @@
-/// Paths and files as `bm` keeps them: private to the user, and never half written.
+/// Paths and files as `bm` keeps them: private to the user, and never half written. Windows ignores
+/// the file modes here, so there the user's profile directory keeps them private.
 namespace bm.files
 
 pub bundle Disk = { std.sys.Fs, std.sys.Random }
 
 pub fn home() -> str needs { std.sys.Env } fails { bm.Error } {
-    let dir: Option<str> = std.sys.Env.var_non_empty("HOME")
+    // On Windows only some shells set HOME, and not always to the profile directory.
+    let own: Option<str> = if std.os.windows() { std.sys.Env.var_non_empty("USERPROFILE") } else { .None }
+    let dir: Option<str> = if own.is_some() { own } else { std.sys.Env.var_non_empty("HOME") }
     if dir is .Some(d) { d.clone() } else { fail bm.refused("home directory unavailable") }
 }
 
 /// `path` with a leading `~` replaced by the home directory.
 pub fn expand(path: str) -> str needs { std.sys.Env } fails { bm.Error } {
     if path == "~" { return home()? }
-    if path.starts_with("~/") { return join(home()?, path[2..path.len()].clone()) }
+    if path.starts_with("~/") || (std.os.windows() && path.starts_with("~\\")) { return join(home()?, path[2..path.len()].clone()) }
     path.clone()
 }
 
-pub fn join(dir: str, name: str) -> str { std.path.join(dir, name) }
+pub fn join(dir: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), dir, name) }
 
 /// The last component, or `""` for a root, an empty path or one that ends in `..`.
-pub fn name(path: str) -> str {
+pub fn name(path: str) -> str { name_in(std.path.host_flavor(), path) }
+
+/// `name` by the rules of `flavor`.
+pub fn name_in(flavor: std.path.PathFlavor, path: str) -> str {
+    let root: u64 = if flavor is .Windows { std.path.parse_win_prefix(path).prefix_end } else { 0 }
     let end = path.len()
-    while end > 0 {
-        if path.byte(end - 1) == '/' { end -= 1; continue }
-        if end >= 2 && path[end - 2..end] == "/." { end -= 1; continue }
+    while end > root {
+        if std.path.is_sep_in(flavor, path.byte(end - 1)) { end -= 1; continue }
+        if end >= root + 2 && path.byte(end - 1) == '.' && std.path.is_sep_in(flavor, path.byte(end - 2)) { end -= 1; continue }
         break
     }
     let from = end
-    while from > 0 && path.byte(from - 1) != '/' { from -= 1 }
+    while from > root && !std.path.is_sep_in(flavor, path.byte(from - 1)) { from -= 1 }
     let last = path[from..end].clone()
-    if last == ".." || (last == "." && from == 0) { "" } else { last }
+    if last == ".." || (last == "." && from == root) { "" } else { last }
 }
 
-pub fn parent(path: str) -> str { std.path.parent(path) ?? "" }
+pub fn parent(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+
+/// `path` with only the system's own separator between its components.
+pub fn native(path: str) -> str { if std.os.windows() { std.text.replace(path, "/", "\\") } else { path.clone() } }
+
+/// `path` with `/` between its components, to compare it with a pattern.
+pub fn slashed(path: str) -> str { if std.os.windows() { std.text.replace(path, "\\", "/") } else { path.clone() } }
 
 /// The directory that holds `path`, which for a bare name is the current one.
 pub fn folder(path: str) -> str {
@@ -117,10 +130,10 @@ priv fn publish_from(temp: str, path: str, bytes: [u8], how: Publish) needs { st
     let failed: Option<std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, bytes)?
         // On macOS a barrier keeps the file ahead of its name, and the full flush of the directory
-        // covers everything already synced on that drive. On Linux, sync the file before publishing
+        // covers everything already synced on that drive. Elsewhere, sync the file before publishing
         // its name so power loss never leaves an empty or partial spool file.
         if !(how is .Swap) {
-            std.sys.Fs.sync(fd, if std.os.linux() { .Stable } else { .Ordered })?
+            std.sys.Fs.sync(fd, if std.os.macos() { .Ordered } else { .Stable })?
         } else if !std.os.linux() {
             std.sys.Fs.sync(fd, .Ordered)?
         }

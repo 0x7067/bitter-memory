@@ -17,7 +17,7 @@ pub fn mcp_stream(h: Home) needs { World } fails { bm.Error } {
 pub fn hooks_tail_complete_lines_once(h: Home) needs { World } fails { bm.Error } {
     let whole = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"verbatim\\nλ\"},{\"type\":\"tool_use\",\"name\":\"ls\",\"input\":{}}]}}\n{\"type\":\"user\""
     let path = h.write("transcript.jsonl", whole)?
-    let input = "{\"session_id\":\"s\",\"transcript_path\":\"$path\",\"event_id\":\"finish\"}"
+    let input = "{\"session_id\":\"s\",\"transcript_path\":\"${quoted(path)}\",\"event_id\":\"finish\"}"
     let _ = h.run(["hook", "claude", "stop"], input)?
     let _ = h.write("transcript.jsonl", "$whole,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"result\"}]}}\n")?
     let _ = h.run(["hook", "claude", "stop"], input)?
@@ -29,7 +29,7 @@ pub fn hooks_tail_complete_lines_once(h: Home) needs { World } fails { bm.Error 
 }
 
 pub fn missing_transcript_preserves_last_reply(h: Home) needs { World } fails { bm.Error } {
-    let _ = h.run(["hook", "codex", "stop"], "{\"session_id\":\"lost\",\"event_id\":\"end\",\"transcript_path\":\"${h.dir}/missing\",\"last_assistant_message\":\"verified result\"}")?
+    let _ = h.run(["hook", "codex", "stop"], "{\"session_id\":\"lost\",\"event_id\":\"end\",\"transcript_path\":\"${quoted(h.dir)}/missing\",\"last_assistant_message\":\"verified result\"}")?
     let _ = h.run(["flush"])?
     let got = h.tool("sessions_read", "{\"session_id\":\"lost\"}")?
     same(at(got, ["events", "0", "event_type"])?, "\"assistant_message\"", "event type")?
@@ -73,6 +73,26 @@ pub fn hooks_during_a_flush_stay_queued(h: Home) needs { World } fails { bm.Erro
     if why is .Some(e) { fail e }
     same(h.run(["flush"])?, "{\"flushed\":3}", "flushed")?
     same(h.rows("select count(*) from events")?, "[[3]]", "events")?
+}
+
+/// Nothing else sends the event, so the flush a hook starts must outlive it.
+pub fn a_hook_sends_its_event_after_it_exits(h: Home) needs { World } fails { bm.Error } {
+    let _ = h.run(["status"])?
+    let _ = h.run(["hook", "codex", "user-prompt"], "{\"session_id\":\"s\",\"prompt\":\"hello\"}")?
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while bm.json.text(h.rows("SELECT content FROM events")?) != "[[\"hello\"]]" {
+        bm.ensure(std.sys.Clock.now() < until, "the event never arrived")?
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+pub fn hooks_and_imports_agree_on_a_transcript(h: Home) needs { World } fails { bm.Error } {
+    let line = "{\"type\":\"user\",\"sessionId\":\"s\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n"
+    let path = bm.files.native(h.write(".claude/projects/p/s.jsonl", line)?)
+    let _ = h.run(["hook", "claude", "stop"], "{\"session_id\":\"s\",\"transcript_path\":\"${quoted(path)}\"}")?
+    let _ = h.run(["backfill", "--source", "claude"])?
+    let _ = h.run(["flush"])?
+    same(h.rows("SELECT count(*) FROM events WHERE event_type='user_message'")?, "[[1]]", "copies")?
 }
 
 pub fn config_overrides_and_hook_adapters(h: Home) needs { World } fails { bm.Error } {

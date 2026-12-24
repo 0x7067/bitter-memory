@@ -12,11 +12,16 @@ pub fn Home.path(h: Home, name: str) -> str { bm.files.join(h.dir, name) }
 
 /// The environment every command gets. Nothing is inherited, so a test can never reach the
 /// developer's own server or database.
-pub fn Home.env(h: Home, extra: [str]) -> Vec<str> {
+pub fn Home.env(h: Home, extra: [str]) -> Vec<str> needs { World } {
     let env: Vec<str> = [
-        "HOME=${h.dir}", "XDG_CONFIG_HOME=${h.dir}/config", "XDG_DATA_HOME=${h.dir}/data",
+        "HOME=${h.dir}", "USERPROFILE=${h.dir}", "XDG_CONFIG_HOME=${h.dir}/config", "XDG_DATA_HOME=${h.dir}/data",
         "XDG_CACHE_HOME=${h.dir}/cache", "BM_HOST=fixture", "BM_HOOK_TIMEOUT_MS=500",
     ]
+    // Windows needs the first to use the network and the second to find `curl`.
+    if std.os.windows() && std.sys.Env.var("SystemRoot") is .Some(root) {
+        env.push("SystemRoot=$root")
+        env.push("PATH=$root\\System32")
+    }
     override(mut env, extra)
     env
 }
@@ -38,7 +43,10 @@ pub fn spawn(bin: str, args: [str], env: Vec<str>) -> std.sys.IoChild needs { Wo
     let cwd: str = ""
     for e in env { if e.starts_with("HOME=") { cwd = e[5..e.len()].clone() } }
     let cmd = std.sys.Command { program: bin.clone(), args: list, cwd, env: .Some(env.clone()), stdout: .Capture, stderr: .Capture, timeout_ns: 60_000_000_000 }
-    try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { e => fail bm.Error.io(e) }
+    // On Windows a group ends with its first process, and with it the flush a hook leaves running.
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = !std.os.windows()
+    try { std.sys.spawn_io(cmd, options)? } catch { e => fail bm.Error.io(e) }
 }
 
 pub fn finish(move child: std.sys.IoChild, input: str) -> Out needs { World } fails { bm.Error } {
@@ -150,6 +158,9 @@ pub fn same(got: std.json.Value, want: str, what: str) fails { bm.Error } {
     let g = bm.json.text(got)
     bm.ensure(g == w, "$what: expected $w, got $g")?
 }
+
+/// `path` as it is written between the quotes of a JSON string.
+pub fn quoted(path: str) -> str { std.text.replace(path, "\\", "\\\\") }
 
 pub fn holds(text: str, part: str) fails { bm.Error } { bm.ensure(text.contains(part), "expected '$part' in: $text")? }
 

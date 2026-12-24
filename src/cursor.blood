@@ -21,7 +21,7 @@ pub fn collect(c: bm.Client, home: str, marks: str, limit: u64, dry: bool) -> u6
             if path == root && place.ends_with("state.vscdb") { t.add(path, try database(c, path, marks, t.left(), dry, true)) }
             else if place == ".cursor/projects" {
                 // <project>/agent-transcripts/...
-                let parts = std.text.split(path[root.len() + 1..path.len()].clone(), "/")
+                let parts = std.text.split(bm.files.slashed(path[root.len() + 1..path.len()].clone()), "/")
                 if bm.files.extension(path) == "jsonl" && parts.len() > 1 && parts[1] == "agent-transcripts" {
                     t.add(path, try bm.backfill.tail(c, "cursor", path, .None, marks, .Some(t.left()), dry))
                 }

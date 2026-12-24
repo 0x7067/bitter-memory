@@ -96,6 +96,10 @@ test "timestamps tell seconds, milliseconds and missing apart" {
 test "an archived Codex transcript keeps its identity" {
     let archived = "home/.codex/archived_sessions/rollout-2026-01-02T11-12-13-id.jsonl"
     let active = "home/.codex/sessions/2026/01/02/rollout-2026-01-02T11-12-13-id.jsonl"
+    if std.os.windows() {
+        archived = std.text.replace(archived, "/", "\\")
+        active = std.text.replace(active, "/", "\\")
+    }
     assert origin_path("codex", archived) == active
     assert origin_path("codex", active) == active
     assert origin_path("claude", archived) == archived

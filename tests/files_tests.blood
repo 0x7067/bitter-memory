@@ -1,0 +1,22 @@
+namespace bm.files
+
+test "the last component follows the rules of the system the path is from" {
+    for c in [
+        ("/work/demo", "demo"), ("/work/demo/", "demo"), ("/work/demo/.", "demo"), ("demo", "demo"), ("a\\b", "a\\b"),
+        ("/", ""), ("", ""), (".", ""), ("/work/..", ""),
+    ] { assert name_in(.Posix, c.0) == c.1 }
+    for c in [
+        ("C:\\work\\demo", "demo"), ("C:\\work\\demo\\", "demo"), ("C:\\work/demo", "demo"), ("C:/work/demo/.", "demo"),
+        ("C:demo", "demo"), ("demo", "demo"), ("\\\\server\\share\\demo", "demo"),
+        ("C:\\", ""), ("C:", ""), ("\\\\server\\share", ""), ("", ""), ("C:\\work\\..", ""), ("C:.", ""),
+    ] { assert name_in(.Windows, c.0) == c.1 }
+}
+
+test "joined paths use the separator of the system" {
+    let home = if std.os.windows() { "C:\\Users\\me" } else { "/home/me" }
+    let path = join(join(home, ".claude/projects"), "s.jsonl")
+    assert path == (if std.os.windows() { "C:\\Users\\me\\.claude/projects\\s.jsonl" } else { "/home/me/.claude/projects/s.jsonl" })
+    assert native(path) == (if std.os.windows() { "C:\\Users\\me\\.claude\\projects\\s.jsonl" } else { path })
+    assert slashed(path).ends_with("/me/.claude/projects/s.jsonl")
+    assert name(parent(path)) == "projects" && stem(path) == "s" && extension(path) == "jsonl"
+}
