@@ -107,7 +107,7 @@ pub fn start(bin: str, args: [str], env: Vec<str>) -> Server needs { World } fai
     let seen = std.bytes.Bytes.new()
     let url: Option<str> = .None
     while url is .None {
-        let n = try { child.read_stderr_within(mut seen, 20_000_000_000)? } catch { _ => 0 }
+        let n = child.read_stderr_within(mut seen, 20_000_000_000) ?? 0
         let text = std.text.from_utf8_lossy(seen.view_of())
         if n == 0 { child.abort(); fail bm.refused("no address in: $text") }
         if text.contains("\n") && text.contains("addr=") {

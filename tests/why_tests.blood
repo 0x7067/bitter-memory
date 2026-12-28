@@ -13,7 +13,7 @@ test "why prioritizes relevant requests and corrections" {
     let result = rank(rows, "def cacheTimeout(seconds):")
     assert result.len() == 5
     assert result[0].seq == 2 && result[1].seq == 1 && result[2].seq == 3
-    assert result[0].matched == ["cache".clone(), "timeout".clone()]
+    assert result[0].matched == ["cache", "timeout"]
     assert result[2].role == "assistant"
     assert result[4].matched.is_empty()
 }
@@ -40,10 +40,10 @@ test "why selects the relevant part of a long message" {
 }
 
 test "why terms split camelCase and drop common words" {
-    assert terms("def cacheTimeout(seconds): the file") == ["cache".clone(), "timeout".clone(), "seconds".clone()]
-    assert terms("HTTP2Request") == ["http2request".clone()]
+    assert terms("def cacheTimeout(seconds): the file") == ["cache", "timeout", "seconds"]
+    assert terms("HTTP2Request") == ["http2request"]
     assert terms("a b 1") == []
-    assert terms("v2Beta") == ["v2beta".clone()]
+    assert terms("v2Beta") == ["v2beta"]
 }
 
 test "why accepts line selectors and 1 to 500 line ranges" {
@@ -52,7 +52,7 @@ test "why accepts line selectors and 1 to 500 line ranges" {
     assert parse_range("1-500")? == .Some((1, 500))
     assert parse_range("cache_timeout")? is .None
     for bad in ["0", "2-1", "1-501", "10-9"] {
-        let failed = try { parse_range(bad)?; false } catch { _ => true }
+        let failed = try { parse_range(bad)?; false } catch { bm.Error { .. } => true }
         assert failed
     }
     for not_numeric in ["", "1-", "-1", "1-2-3", "identifier"] {

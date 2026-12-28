@@ -430,7 +430,7 @@ priv fn lookup(c: bm.Client, session: str, stamp: i64, tree: str, context: str) 
     let found: Option<(Vec<Row>, Option<i64>, bool)> = try {
         let reply = c.tool("sessions_query", bm.json.obj([("sql", bm.json.s(sql)), ("limit", bm.json.null())]))?
         .Some(parse_rows(reply)?)
-    } catch { _ => .None }
+    } catch { bm.Error { .. } => .None }
     let .Some((rows, cutoff, partial)) = found else { return result }
     result.cutoff = cutoff
     result.evidence = rank(rows, context)
@@ -569,18 +569,18 @@ priv fn bounded(mut report: Report, as_json: bool, budget: u64) -> str {
         }
         if best_len > 1 {
             if best_commit is .Some(ci) && best_session is .Some(si) {
-                let _ = try { report.commits[ci].sessions[si].evidence.pop()?; true } catch { _ => false }
+                let _ = try report.commits[ci].sessions[si].evidence.pop()
             }
         } else if report.commits.len() > 1 {
-            let _ = try { report.commits.pop()?; true } catch { _ => false }
+            let _ = try report.commits.pop()
         } else if best_len > 0 {
             if best_commit is .Some(ci) && best_session is .Some(si) {
-                let _ = try { report.commits[ci].sessions[si].evidence.pop()?; true } catch { _ => false }
+                let _ = try report.commits[ci].sessions[si].evidence.pop()
             }
         } else if !report.commits.is_empty() && !report.commits[0].sessions.is_empty() {
-            let _ = try { report.commits[0].sessions.pop()?; true } catch { _ => false }
+            let _ = try report.commits[0].sessions.pop()
         } else if !report.commits.is_empty() {
-            let _ = try { report.commits.pop()?; true } catch { _ => false }
+            let _ = try report.commits.pop()
         } else {
             break
         }

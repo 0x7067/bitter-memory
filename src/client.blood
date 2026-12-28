@@ -105,7 +105,7 @@ pub fn rebase(facts: Vec<Fact>, sampled_at: Option<i64>, observed: i64, round_tr
             let left = std.i64.checked_sub(expiry, sampled)?
             if left <= 0 { continue }
             std.i64.checked_add(std.i64.checked_sub(observed, round_trip_ms)?, left)?
-        } catch { _ => continue }
+        } catch { std.Overflow { .. } => continue }
         out.push(Fact { text: f.text.clone(), expires_at: .Some(moved) })
     }
     out
@@ -164,7 +164,7 @@ pub fn Client.read_snapshot_at(c: Client, project: str, now: i64) -> Option<Snap
         let expired = false
         for f in facts { if f.expires_at is .Some(t) && t <= at { expired = true } }
         .Some(Snapshot { text: render_facts(facts, at, c.config.l0_max_chars), fresh: age <= c.config.ttl_ms() && !expired })
-    } catch { _ => .None }
+    } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None, bm.Error { .. } => .None }
 }
 
 /// The startup facts, or the last ones seen when the source cannot answer in time.
