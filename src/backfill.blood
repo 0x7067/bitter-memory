@@ -334,7 +334,7 @@ pub fn tail(c: bm.Client, source: str, path: str, initial: Option<bm.Session>, s
         while count + read < most && read < 64 && bytes < 1_048_576 {
             let .Some(line) = lines.next()? else { break }
             let raw = without_newline(line)
-            let v = try { bm.json.parse(raw)? } catch { _ => bm.json.obj([("type", bm.json.s("unparsed")), ("content", bm.json.s(raw))]) }
+            let v = try { bm.json.parse(raw)? } catch { bm.Error { .. } => bm.json.obj([("type", bm.json.s("unparsed")), ("content", bm.json.s(raw))]) }
             let inherited = source == "codex" && mark.offset > 0 && bm.json.field(v, ["type"]) == "session_meta"
             let events = parse_line(mut mark.session, move v, "$origin:${mark.offset}", inherited)
             // A record without a time happened no earlier than the one before it.

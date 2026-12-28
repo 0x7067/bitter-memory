@@ -18,7 +18,7 @@ priv fn call(path: str, name: str, args: str) -> str needs { Store } fails { bm.
 }
 
 priv fn refuses(path: str, name: str, args: str) -> bool needs { Store } {
-    try { let _ = call(path, name, args)?; false } catch { _ => true }
+    try { let _ = call(path, name, args)?; false } catch { bm.Error { .. } => true }
 }
 
 /// The value at `keys` of a tool's reply, as JSON. A number in `keys` is a list index.

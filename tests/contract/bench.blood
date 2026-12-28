@@ -149,7 +149,7 @@ pub layer Receiver(want: str): bm.wire.Routes {
             if bm.files.sha256(bm.json.text(v)) != want { return bm.wire.empty(400) }
             let n = if v.get_view("events") is .Some(e) { e.len() } else { 0 }
             bm.wire.json(200, bm.json.parse("{\"inserted\":$n}")?)
-        } catch { _ => bm.wire.empty(400) }
+        } catch { bm.Error { .. } => bm.wire.empty(400) }
     }
 }
 
@@ -311,7 +311,7 @@ priv fn failures(url: str, calls: Vec<(str, Option<str>)>, me: u64) -> u64 needs
     let bad: u64 = 0
     for i in 0..calls.len() {
         if i % CLIENTS != me { continue }
-        let status = try { bm.web.send(bm.web.Call { url: "$url${calls[i].0}", json: calls[i].1.clone(), bearer: "test", timeout_ms: 60_000 })?.status } catch { _ => 0 }
+        let status = try { bm.web.send(bm.web.Call { url: "$url${calls[i].0}", json: calls[i].1.clone(), bearer: "test", timeout_ms: 60_000 })?.status } catch { bm.Error { .. } => 0 }
         if status != 200 { bad += 1 }
     }
     bad
@@ -353,7 +353,7 @@ priv fn launch(homes: Vec<bm.contract.Home>, vars: Vec<str>) -> Vec<std.sys.IoCh
 priv fn landed(move running: Vec<std.sys.IoChild>) -> u64 needs { bm.contract.World } {
     let good: u64 = 0
     for child in move running {
-        let ok = try { bm.contract.finish(move child, "")?.code == 0 } catch { _ => false }
+        let ok = try { bm.contract.finish(move child, "")?.code == 0 } catch { bm.Error { .. } => false }
         if ok { good += 1 }
     }
     good
@@ -381,7 +381,7 @@ priv fn stress(dir: str, bin: str) needs { bm.contract.World } fails { bm.Error 
     // Kill the server as soon as one transaction is committed.
     let seen: i64 = 0
     for _ in 0..10_000 {
-        seen = try { count(db, "SELECT count(*) FROM events")? } catch { _ => 0 }
+        seen = count(db, "SELECT count(*) FROM events") ?? 0
         if seen > 0 { break }
         std.sys.Clock.sleep(std.time.millis(1))
     }

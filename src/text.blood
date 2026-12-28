@@ -63,7 +63,7 @@ pub fn has_control(s: str) -> bool {
 
 /// Where `needle` first is at or after `from`.
 pub fn find(s: str, needle: str, from: u64 = 0) -> Option<u64> {
-    try { .Some(std.text.find_from(s, needle, from)?) } catch { _ => .None }
+    try std.text.find_from(s, needle, from)
 }
 
 pub fn contains_any(s: str, needles: [str]) -> bool {

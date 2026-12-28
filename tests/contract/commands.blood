@@ -237,7 +237,7 @@ priv fn contract_git(cwd: str, config: str, args: [str]) -> str needs { World } 
 priv fn wait_rows(h: Home, sql: str, want: str) needs { World } fails { bm.Error } {
     let until = std.sys.Clock.now() + 20_000_000_000
     loop {
-        let rows = h.rows(sql.clone())?
+        let rows = h.rows(sql)?
         if bm.json.text(rows) == want { return }
         bm.ensure(std.sys.Clock.now() < until, "timed out waiting for $want")?
         std.sys.Clock.sleep(std.time.millis(25))

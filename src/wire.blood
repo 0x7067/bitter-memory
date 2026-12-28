@@ -156,7 +156,7 @@ priv fn Desk.next(desk: Desk, me: u64) -> Option<i32> {
         (.None, w.closed)
     })
     if conn.is_some() || done { return conn }
-    try { .Some(desk.doors[me].recv()?) } catch { _ => .None }
+    try desk.doors[me].recv()
 }
 
 /// Whether all of the `hired` workers wait for something to do.
@@ -218,7 +218,7 @@ priv fn answer_all(desk: Desk, me: u64, first: i32) needs { Routes, Sockets } {
 
 priv fn serve_one(move conn: std.os.Fd) needs { Routes, Sockets } {
     let from = std.sys.Clock.now()
-    let bytes = try { exchange(conn)? } catch { _ => 0 }
+    let bytes = exchange(conn) ?? 0
     let slow = std.sys.Clock.now() - from > SLOW_NS
     std.sys.Net.close_quiet(move conn)
     // Each worker keeps what its largest answer needed, which adds up over all of them.
@@ -227,7 +227,7 @@ priv fn serve_one(move conn: std.os.Fd) needs { Routes, Sockets } {
 
 /// Answers one request, and says how many bytes went either way.
 priv fn exchange(conn: std.os.Fd) -> u64 needs { Routes, Sockets } fails { std.sys.IoError } {
-    let peer: Option<u32> = try { .Some(std.os.peer_addr(conn)?) } catch { _ => .None }
+    let peer: Option<u32> = try std.os.peer_addr(conn)
     std.sys.Net.set_nonblocking(conn, true)?
     let ready = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut ready) }
@@ -302,7 +302,7 @@ priv fn more(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, want: u
 priv fn read(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, peer: Option<u32>, mut head_only: bool) -> Request needs { Sockets } fails { Stop } {
     let seen: u64 = 0
     let end = loop {
-        let at: Option<u64> = try { .Some(http.scan_head(line.rx.view_of(), mut seen)?) } catch { _ => .None }
+        let at: Option<u64> = try http.scan_head(line.rx.view_of(), mut seen)
         if at is .Some(n) { break n }
         if line.rx.len() > http.MAX_HEAD { fail Stop.Refuse { status: 431 } }
         more(conn, mut ready, mut line, 0)?
@@ -352,7 +352,8 @@ priv fn origin_form(target: str) -> str {
 }
 
 priv fn header(rx: std.bytes.Bytes, head: http.RequestHead, name: str) -> str {
-    try { span_text(rx, http.header_in(rx.view_of(), head.headers, name)?) } catch { _ => "" }
+    let .Ok(at) = try http.header_in(rx.view_of(), head.headers, name) else { return "" }
+    span_text(rx, at)
 }
 
 priv fn span_text(rx: std.bytes.Bytes, at: std.bytes.Span) -> str { std.text.from_utf8_lossy(rx.view_span(at)) }
