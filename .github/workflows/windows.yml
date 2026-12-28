@@ -13,10 +13,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: 0.0.21
+  BLOOD_VERSION: 0.0.25
   # SHA-256 of blood-<version>-windows-x86_64.zip and of the installer at that tag.
-  BLOOD_SHA256: 14a9f40f751ad9c623b910f37febeb1b6077b25432b237b0650890751e27f664
-  INSTALLER_SHA256: b4fe031d280ab43abaa4c32eff8d1601f43aeebe13f8d7436072bc6d79f40d14
+  BLOOD_SHA256: 5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914
+  INSTALLER_SHA256: d9d321a1b85fa34f6dd2ba8ebcf2ab4229d657381c043e84cebd7d6b281574df
 
 jobs:
   client:
