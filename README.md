@@ -18,7 +18,7 @@ Raw experience is stored verbatim and never compressed at ingest time. Agents se
 
 ## Quick start
 
-Requirements: [Blood](https://github.com/anomalyco/blood) 0.0.25 (pinned in `package.lock`; needs Clang 18+). Builds on Linux (glibc) and macOS 15+ on Apple silicon.
+Requirements: [Blood](https://github.com/anomalyco/blood) 0.0.26 (pinned in `package.lock`; needs Clang 18+). Builds on Linux (glibc) and macOS 15+ on Apple silicon.
 
 ```sh
 blood pkg fetch
