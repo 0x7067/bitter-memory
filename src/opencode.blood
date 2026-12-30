@@ -78,7 +78,7 @@ priv fn rows(c: bm.Client, d: bm.sqlite.Conn, key: str, sql: str, new: bool, mar
     count
 }
 
-priv fn read_row(c: bm.Client, row: Vec<bm.sqlite.Val>, new: bool, mut batch: bm.Batch) fails { bm.Error } {
+pub fn read_row(c: bm.Client, row: Vec<bm.sqlite.Val>, new: bool, mut batch: bm.Batch) fails { bm.Error } {
     let k = row[1].as_text()
     let raw = row[2].as_text()
     let v = bm.json.parse(raw)?
