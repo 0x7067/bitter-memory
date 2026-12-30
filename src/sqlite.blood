@@ -36,12 +36,12 @@ pub shareable extern service C {
     fn limit(db: u64, id: i32, value: i32) -> i32 = "sqlite3_limit";
     fn progress(db: u64, every: i32, call: std.ffi.CFn<fn(u64) -> i32>, ctx: u64) = "sqlite3_progress_handler";
     fn authorizer(db: u64, call: std.ffi.CFn<fn(u64, i32, u64, u64, u64, u64) -> i32>, ctx: u64) -> i32 = "sqlite3_set_authorizer";
-    fn text_len(at: u64) -> u64 = "strlen";
-    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
-    fn copy_text(to: u64, @ptr text: [u8], n: u64) -> u64 = "memcpy";
-    fn copy_in(to: u64, mut from: u64, n: u64) -> u64 = "memcpy";
-    @c_symbol("bm_sqlite_deadline")
-    fn deadline_call() -> std.ffi.CFn<fn(u64) -> i32>
+    fn text_len(at: u64) -> u64 = "bm_sqlite_strlen";
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "bm_sqlite_copy";
+    fn copy_text(to: u64, @ptr text: [u8], n: u64) -> u64 = "bm_sqlite_copy";
+    fn copy_in(to: u64, mut from: u64, n: u64) -> u64 = "bm_sqlite_copy";
+    @c_symbol("bm_sqlite_progress")
+    fn progress_call() -> std.ffi.CFn<fn(u64) -> i32>
     @c_symbol("bm_sqlite_authorize")
     fn authorize_call() -> std.ffi.CFn<fn(u64, i32, u64, u64, u64, u64) -> i32>
 }
@@ -179,6 +179,7 @@ priv fn fault(db: u64) -> bm.Error needs { Lib } {
     bm.Error { fault: .Sqlite { code }, msg: c_text(C.errmsg(db)) }
 }
 
+@derive(Copy)
 pub enum Mode { ReadOnly, ReadWrite, Create }
 
 pub fn Conn.open(path: str, mode: Mode, busy_ms: i32) -> Conn needs { Lib } fails { bm.Error } {
@@ -195,7 +196,15 @@ pub fn Conn.open(path: str, mode: Mode, busy_ms: i32) -> Conn needs { Lib } fail
         fail bm.Error { fault: e.fault, msg: "${e.msg}: $path" }
     }
     let _ = C.busy_timeout(h, busy_ms)
-    Conn { h }
+    let c = Conn { h }
+    if !(mode is .ReadOnly) {
+        try {
+            let mode_name = c.value("PRAGMA journal_mode=WAL", [])?.as_text()
+            if mode_name != "wal" { fail bm.Error { fault: .Io, msg: "WAL unavailable" } }
+            c.script("PRAGMA synchronous=FULL")?
+        } catch { e => { c.close(); fail e } }
+    }
+    c
 }
 
 pub fn Conn.close(move c: Conn) needs { Lib } {
@@ -211,7 +220,7 @@ pub fn Conn.idle(path: str) -> Option<Conn> needs { Lib } {
 /// Keeps `c` for the next use of the database at `path`, or closes it.
 pub fn Conn.retire(move c: Conn, path: str) needs { Lib } {
     // Closing would end a transaction that only gave its reads one snapshot.
-    c.rollback()
+    if !c.rollback() { c.close(); return }
     let Conn { h } = move c
     if !Pool.keep(path, h) { let _ = C.close(h) }
 }
@@ -221,7 +230,7 @@ priv fn compile(db: u64, sql: str, mut rest: u64) -> Stmt needs { Lib } fails { 
     bm.ensure(!sql.contains("\0"), "SQL contains a NUL byte")?
     // Short text can move while a call runs, and `tail` points into the text.
     let from = C.malloc(sql.len() + 1)
-    bm.ensure(from != 0, "out of memory")?
+    bm.invariant(from != 0, "out of memory")?
     defer C.free(from)
     let _ = C.copy_text(from, sql, sql.len())
     let end: [u8; 1] = [0]
@@ -327,6 +336,23 @@ pub fn Stmt.text(st: Stmt, i: u64) -> str needs { Lib } {
     text_at(p, C.column_bytes(st.h, at).to_u64())
 }
 
+pub fn Stmt.row_bytes(st: Stmt) -> u64 needs { Lib } {
+    let size: u64 = 0
+    for i in 0..st.width() {
+        let at = i.to_i32()
+        size += match C.column_type(st.h, at) {
+            3 | 4 => C.column_bytes(st.h, at).to_u64(),
+            _ => 8,
+        }
+    }
+    size
+}
+
+pub fn Stmt.row_bounded(st: Stmt, max: u64) -> Vec<Val> needs { Lib } fails { bm.Error } {
+    if st.row_bytes() > max { fail bm.oversized("SQLite row exceeds byte limit") }
+    st.row()
+}
+
 pub fn Stmt.row(st: Stmt) -> Vec<Val> needs { Lib } {
     let out: Vec<Val> = []
     for i in 0..st.width() { out.push(st.cell(i)) }
@@ -376,18 +402,26 @@ pub fn Conn.first(c: Conn, sql: str, args: [Val]) -> Option<Vec<Val>> needs { Li
 
 /// The single value a query must return.
 pub fn Conn.value(c: Conn, sql: str, args: [Val]) -> Val needs { Lib } fails { bm.Error } {
-    let .Some(row) = c.first(sql, args)? else { fail bm.refused("query returned no rows") }
+    let .Some(row) = c.first(sql, args)? else { fail bm.internal("query returned no rows") }
     row.get_cloned(0) ?? .Null
 }
 
 /// Every row as an object keyed by column name.
 pub fn Conn.objects(c: Conn, sql: str, args: [Val]) -> Vec<std.json.Value> needs { Lib } fails { bm.Error } {
+    c.objects_bounded(sql, args, 64 * 1024 * 1024)?
+}
+
+pub fn Conn.objects_bounded(c: Conn, sql: str, args: [Val], max_bytes: u64) -> Vec<std.json.Value> needs { Lib } fails { bm.Error } {
+    let remaining = max_bytes
     let st = c.prepare(sql)?
     defer Stmt.close(move st)
     let names = st.names()
     st.bind(args)?
     let out: Vec<std.json.Value> = []
     while st.next()? {
+        let size = st.row_bytes()
+        if size > remaining { fail bm.oversized("SQLite result exceeds byte limit") }
+        remaining -= size
         let fields: Vec<(str, std.json.Value)> = []
         for i in 0..names.len() { fields.push((names[i].clone(), st.cell(i).into_json())) }
         out.push(bm.json.obj(move fields))
@@ -415,24 +449,36 @@ pub fn Conn.write<T>(c: Conn, body: || -> T from { body } fails E) -> T needs { 
     if !Pool.start_writing() { fail bm.Error { fault: .Sqlite { code: BUSY }, msg: "database is locked" } }
     defer Pool.stop_writing()
     c.script("BEGIN IMMEDIATE")?
-    errdefer c.rollback()
+    // Preserve the original failure. db.with closes a failed connection.
+    errdefer { let _ = c.rollback() }
     let out = body()?
     c.script("COMMIT")?
     move out
 }
 
-priv fn Conn.rollback(c: Conn) needs { Lib } {
-    if C.autocommit(c.h) == 0 { let _ = try c.script("ROLLBACK") }
+/// A failed rollback makes this connection ineligible for reuse.
+priv fn Conn.rollback(c: Conn) -> bool needs { Lib } {
+    if C.autocommit(c.h) != 0 { return true }
+    try { c.script("ROLLBACK")?; true } catch { bm.Error { .. } => false }
 }
 
 /// Limits for a caller's own SQL. SQLite's allocator owns the state because its callbacks read it
 /// until the connection closes, so close the connection before the guard.
 pub linear struct Guard { priv at: u64 }
 
-@c_fn("bm_sqlite_deadline")
-pub fn deadline(until_ns: u64) -> i32 {
-    provide { std.sys.Clock.Live } {
-        if std.sys.Clock.now() >= until_ns { 1 } else { 0 }
+/// One progress-handler callback counts as this many SQLite VM steps.
+const PROGRESS_EVERY: i32 = 1000
+
+/// Deterministic work budget: `at` holds [authorizer flag, used callbacks, callback limit].
+@c_fn("bm_sqlite_progress")
+pub fn progress(ctx: u64) -> i32 {
+    provide { std.Unsafe } {
+        let used = std.ffi.Ptr.from_raw<u64>(ctx + 8).read()
+        let limit = std.ffi.Ptr.from_raw<u64>(ctx + 16).read()
+        if used >= limit { return 1 }
+        let next = used + 1
+        std.ffi.MutPtr.from_raw<u64>(ctx + 8).write(next)
+        if next >= limit { 1 } else { 0 }
     }
 }
 
@@ -454,36 +500,43 @@ pub fn authorize(ctx: u64, action: i32, a: u64, b: u64, _db: u64, _via: u64) -> 
     }
 }
 
+/// Only prefixes and short function names matter to the authorizer.
+priv const RAW_TEXT_MAX: u64 = 1024
+
 priv fn raw_text(p: u64) -> str needs { std.Unsafe } {
     let out: Vec<u8> = []
     if p != 0 {
         let at = std.ffi.Ptr.from_raw<u8>(p)
-        while at.read_at(out.len()) != 0 { out.push(at.read_at(out.len())) }
+        while out.len() < RAW_TEXT_MAX && at.read_at(out.len()) != 0 { out.push(at.read_at(out.len())) }
     }
     std.text.ascii_lower_str(std.text.from_utf8_lossy(out))
 }
 
-/// Caps size, work and time on `c`. Everything stays allowed until `Guard.lock`, so SQLite can
-/// first load its search tables: changing the policy later would invalidate their statements.
-pub fn Conn.guard(c: Conn, until_ns: u64) -> Guard needs { Lib } fails { bm.Error } {
+/// Caps size and deterministic VM work on `c`. Everything stays allowed until `Guard.lock`, so
+/// SQLite can first load its search tables: changing the policy later would invalidate their
+/// statements. `max_steps` counts progress callbacks, each covering `PROGRESS_EVERY` VM steps.
+pub fn Conn.guard(c: Conn, max_steps: u64) -> Guard needs { Lib } fails { bm.Error } {
     let _ = C.limit(c.h, 0, 1048576)
     let _ = C.limit(c.h, 1, 65536)
     let _ = C.limit(c.h, 2, 128)
     let _ = C.limit(c.h, 5, 100000)
-    let at = C.malloc(8)
-    bm.ensure(at != 0, "out of memory")?
-    set(at, 0)
-    C.progress(c.h, 1000, C.deadline_call(), until_ns)
+    bm.ensure(max_steps > 0, "empty query budget")?
+    let at = C.malloc(24)
+    bm.invariant(at != 0, "out of memory")?
+    set_slot(at, 0, 0)
+    set_slot(at, 8, 0)
+    set_slot(at, 16, max_steps)
+    C.progress(c.h, PROGRESS_EVERY, C.progress_call(), at)
     let _ = C.authorizer(c.h, C.authorize_call(), at)
     Guard { at }
 }
 
 /// From here on `c` may only read ordinary tables.
-pub fn Guard.lock(g: Guard) needs { Lib } { set(g.at, 1) }
+pub fn Guard.lock(g: Guard) needs { Lib } { set_slot(g.at, 0, 1) }
 
-priv fn set(at: u64, to: u64) needs { Lib } {
+priv fn set_slot(at: u64, off: u64, to: u64) needs { Lib } {
     let v = to
-    let _ = C.copy_in(at, mut v, 8)
+    let _ = C.copy_in(at + off, mut v, 8)
 }
 
 pub fn Guard.close(move g: Guard) needs { Lib } {

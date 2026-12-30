@@ -2,6 +2,7 @@ namespace bm.contract
 
 /// Which fake model answers. `Checked` proposes facts that break one rule each, `Dated` one
 /// fact per session and a contradiction from the older one.
+@derive(Copy)
 pub enum Model { Checked, Dated }
 
 pub layer FakeModel(kind: Model, bad_flag: str): bm.wire.Routes needs { std.sys.Fs } {

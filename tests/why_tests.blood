@@ -72,10 +72,6 @@ test "why locates definitions callers and unique occurrences" {
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let path = bm.files.join(dir.path(), "sample.py")
         try { std.sys.write_text(path, "def cache_timeout():\n    return cache_timeout()\nclass Cache:\n    pass\n")? } catch { e => fail bm.Error.io(e) }
-        let .Some(mm) = regex_compile("\\bcache_timeout\\b")? else { fail bm.refused("no mm") }
-        std.sys.Stdio.eprintln("RE1 ${regex.is_match(mm, "def cache_timeout():")} ${regex.is_match(mm, "    return cache_timeout()")}")
-        let .Some(dd) = regex_compile("\\b(?:def|class)\\s+\\bcache_timeout\\b")? else { fail bm.refused("no dd") }
-        std.sys.Stdio.eprintln("RE2 ${regex.is_match(dd, "def cache_timeout():")}")
         assert location(path, "cache_timeout")? == (1, 1)
         assert location(path, "Cache")? == (3, 3)
         assert location(path, "2")? == (2, 2)
@@ -92,9 +88,9 @@ priv fn git_in(cwd: str, config: str, args: [str]) -> str needs { std.sys.Proces
         let (name, value) = pair
         if !name.is_empty() && !name.starts_with("=") && !name.starts_with("GIT_") { env.push("${name}=$value") }
     }
-    let config = bm.files.slashed(config)
-    env.push("GIT_CONFIG_GLOBAL=$config")
-    env.push("GIT_CONFIG_SYSTEM=$config")
+    let config_path = bm.files.slashed(config)
+    env.push("GIT_CONFIG_GLOBAL=$config_path")
+    env.push("GIT_CONFIG_SYSTEM=$config_path")
     env.push("GIT_CONFIG_NOSYSTEM=1")
     let cmd = std.sys.Command {
         program: "git", args: list, cwd: cwd.clone(), env: .Some(env), stdout: .Capture, stderr: .Capture, timeout_ns: 8_000_000_000,
@@ -144,7 +140,7 @@ test "why traces commits and ranks private evidence from a real repository" {
         assert changes.keys.len() == 1 && changes.keys[0] == new_sha
         let deep = history(at, "src/cache settings.py", 2, 2, true)?
         assert deep.keys.len() == 2 && deep.keys[0] == new_sha && deep.keys[1] == old_sha
-        let commit = describe(c, at, new_sha.clone(), deep.lines[0].clone(), "src/cache settings.py", 16)?
+        let commit = describe(c, at, new_sha, deep.lines[0].clone(), "src/cache settings.py", 16)?
         assert commit.subject == "Raise cache timeout" && commit.sessions.len() == 1
         let session = commit.sessions[0]
         assert session.id == "session-new" && session.status == "matched" && session.cutoff.is_some()
@@ -155,4 +151,15 @@ test "why traces commits and ranks private evidence from a real repository" {
         assert earlier.sessions.len() == 1 && earlier.sessions[0].status == "matched"
         assert earlier.sessions[0].evidence[0].excerpt.contains("ten seconds")
     }
+}
+
+test "why distinguishes word boundaries and stops at URL delimiters" {
+    assert skip_text("data:one;data:two;base64,abc")
+    assert skip_text("https://é:pass@host")
+    assert !skip_text("https://a:b/path@host")
+    assert correction_text("KEEP-going")
+    assert !correction_text("keep_going")
+    assert line_definition("export const cache_timeout = 1", "cache_timeout")
+    assert !line_has_word("my_cache_timeout", "cache_timeout")
+    assert line_declaration("  cache_timeout ( ) {", "cache_timeout")
 }

@@ -92,12 +92,17 @@ fn main() -> u8 {
     }
 }
 
-priv fn read_stdin() -> str needs { std.sys.Stdio } fails { Error } {
+/// One CLI request or transcript record. Leave room for JSON escaping in the spool.
+priv const MAX_STDIN_BYTES: u64 = 4_194_304
+
+priv fn read_stdin(limit: u64 = MAX_STDIN_BYTES) -> str needs { std.sys.Stdio } fails { Error } {
     let all = std.bytes.Bytes.new()
     loop {
         let n = try { std.sys.Stdio.read_in(mut all)? } catch { e => fail Error.io(e) }
         if n == 0 { break }
+        if all.len() > limit { fail oversized("stdin exceeds $limit bytes") }
     }
+    assert all.len() <= limit
     try { (move all).into_str()? } catch { _ => fail refused("stream did not contain valid UTF-8") }
 }
 
@@ -124,11 +129,11 @@ priv fn run(cmd: Cmd) needs { memory.Malloc, Host, wire.Sockets, std.sys.Signals
         .Hook { agent, event } => {
             one_of(agent, hooks.AGENTS, "agent")?
             one_of(event, hooks.EVENTS, "event")?
-            let v = try { json.parse(read_stdin()?)? } catch { e => fail e.context("invalid hook JSON") }
+            let v = try { json.parse(read_stdin(hooks.MAX_METADATA_BYTES)?)? } catch { e => fail e.context("invalid hook JSON") }
             if hooks.run(c, agent, event, v)? is .Some(out) { print(out)? }
         }
         .Flush { background, refresh_l0 } => {
-            if refresh_l0 is .Some(project) { let _ = try c.l0(project) }
+            if refresh_l0 is .Some(project) { try { let _ = c.l0(project)? } catch { e => warn("L0 refresh failed: ${e.msg}") } }
             print(json.obj([("flushed", json.uint(c.flush(background)?))]))?
         }
         .Reindex { db: path } => {
@@ -153,9 +158,10 @@ priv fn run(cmd: Cmd) needs { memory.Malloc, Host, wire.Sockets, std.sys.Signals
             let s = Session { id: session.clone(), agent: agent.clone(), host: c.config.host.clone(), project: if project is .Some(p) { p.clone() } else { backfill.project(dir) }, cwd: dir }
             let data = if content is .Some(given) { given.clone() } else { read_stdin()? }
             ensure(!session.is_empty(), "missing session")?
+            if dedupe_key is .Some(k) { ensure(ingest.valid_dedupe_key(k), "empty or invalid dedupe_key")? }
             let events: Vec<Event> = if transcript_record {
                 let key = if dedupe_key is .Some(k) { k.clone() } else { files.unique()? }
-                backfill.parse_record(mut s, json.parse(data)?, key)
+                backfill.parse_record(mut s, json.parse(data)?, key)?
             } else {
                 one_of(event_type, EVENT_TYPES, "event type")?
                 [Event {
@@ -179,7 +185,7 @@ priv fn run(cmd: Cmd) needs { memory.Malloc, Host, wire.Sockets, std.sys.Signals
         .Usage { days } => {
             let stats = c.stats()?
             let since = now_ms() - days.to_i64() * 86_400_000
-            let rows = c.tool("sessions_query", json.obj([("sql", json.s("SELECT host,agent,count(*) reports,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cache_read_tokens) cache_read_tokens,sum(cache_write_tokens) cache_write_tokens,sum(reasoning_tokens) reasoning_tokens,count(cost_usd) priced_reports,sum(cost_usd) reported_usd,sum(CASE WHEN agent='codex' THEN max(coalesce(input_tokens,0)-coalesce(cache_read_tokens,0),0) ELSE input_tokens END) uncached_input_tokens FROM event_usage JOIN sessions USING(session_id) WHERE ts_ms >= $since AND coalesce(model,'')<>'<synthetic>' GROUP BY host,agent ORDER BY reported_usd DESC"))]))?
+            let rows = c.tool("sessions_query", json.obj([("sql", json.s("SELECT host,agent,count(*) reports,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cache_read_tokens) cache_read_tokens,sum(cache_write_tokens) cache_write_tokens,sum(reasoning_tokens) reasoning_tokens,count(cost_usd) priced_reports,sum(cost_usd) reported_usd,sum(CASE WHEN agent='codex' THEN max(coalesce(input_tokens,0)-coalesce(cache_read_tokens,0),0) ELSE input_tokens END) uncached_input_tokens FROM event_usage JOIN sessions USING(session_id) WHERE ts_ms >= $since AND coalesce(model,'')<>'<synthetic>' GROUP BY host,agent ORDER BY reported_usd DESC,host,agent"))]))?
             print(json.with(rows, "historical_index_complete", json.bool(json.int_at(stats, "usage_through_id") == json.int_at(stats, "usage_target_id"))))?
         }
         .Query { sql, limit } => print(c.tool("sessions_query", json.obj([("sql", json.s(sql)), ("limit", if limit is .Some(n) { json.uint(n) } else { json.null() })]))?)?,

@@ -124,7 +124,7 @@ test "a bad file does not stop the rest, and replays keep their own progress" {
     }
 }
 
-priv fn read(mut s: bm.Session, record: str, origin: str) -> Vec<bm.Event> fails { bm.Error } { parse_record(mut s, bm.json.parse(record)?, origin) }
+priv fn read(mut s: bm.Session, record: str, origin: str) -> Vec<bm.Event> fails { bm.Error } { parse_record(mut s, bm.json.parse(record)?, origin)? }
 
 test "only the first event carries the transcript record" {
     let s = bm.Session {}

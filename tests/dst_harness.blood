@@ -1,0 +1,565 @@
+/// Reusable deterministic simulation helpers for bitter-memory's DST suite.
+///
+/// Blood 0.0.26 `std.sim` + `pkg/verify` helpers shared by `tests/dst_spool_fleet_tests.blood`:
+/// seeded `std.sim.SimHost` fixtures, `CutSweepTarget` layers for the real spool/file/backfill
+/// writers, sealed-spool framing helpers, deterministic replay-token reporting, and the pure
+/// `verify.Model` state machines (fleet sync, cursor ordering, dedupe keys) used for exhaustive
+/// proofs and `verify.breaks` mutation gates.
+namespace bm.dst
+
+pub const OLD_SPOOL: str = "{\"event\":{\"session_id\":\"s-old\",\"event_type\":\"user_message\",\"content\":\"old\",\"role\":\"user\",\"tool_name\":\"\",\"ts_ms\":1,\"seq\":null,\"dedupe_key\":\"old\",\"metadata\":{}}}\n"
+pub const NEW_SPOOL: str = "{\"event\":{\"session_id\":\"s-new\",\"event_type\":\"user_message\",\"content\":\"new\",\"role\":\"user\",\"tool_name\":\"\",\"ts_ms\":2,\"seq\":null,\"dedupe_key\":\"new\",\"metadata\":{}}}\n"
+pub const TAIL_LINE_ONE: str = "{\"type\":\"user\",\"sessionId\":\"sess-tail\",\"cwd\":\"/work/demo\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"tail-one\"}}\n"
+pub const TAIL_LINE_TWO: str = "{\"type\":\"assistant\",\"sessionId\":\"sess-tail\",\"cwd\":\"/work/demo\",\"message\":{\"role\":\"assistant\",\"content\":\"tail-two\"}}\n"
+
+/// A client rooted at `root` whose spool and cache live under that directory.
+pub fn sim_client(root: str) -> bm.Client {
+    bm.Client { config: bm.Config {
+        server_url: "",
+        token: "",
+        host: "sim-host",
+        db_path: bm.files.join(root, "memory.db"),
+        spool_dir: bm.files.join(root, "spool"),
+        cache_dir: root.clone(),
+    } }
+}
+
+/// One user message event with a stable dedupe key.
+pub fn event(session: str, key: str) -> bm.Event {
+    bm.Event {
+        session_id: session.clone(),
+        kind: "user_message",
+        content: "content-${key.clone()}",
+        role: "user",
+        ts_ms: .Some(10),
+        dedupe_key: .Some(key.clone()),
+    }
+}
+
+/// A batch with one session header and events whose dedupe keys are `keys`.
+pub fn batch(session: str, keys: Vec<str>) -> bm.Batch {
+    let events: Vec<bm.Event> = []
+    for k in keys { events.push(event(session, k)) }
+    bm.Batch {
+        sessions: [bm.Session { id: session.clone(), host: "sim-host", agent: "claude", project: "p", cwd: "/work/p", branch: "main", title: "t" }],
+        events,
+    }
+}
+
+/// Parses one sealed spool file into the exact batch `Client.spool` would have queued, or `.None`
+/// when the bytes are not whole framing (torn, truncated, extra JSON, or an empty payload).
+pub fn decode_sealed(bytes: [u8]) -> Option<bm.Batch> fails { bm.Error } {
+    let text: Option<str> = try std.text.from_utf8_slice(bytes)
+    let .Some(text) = text else { return .None }
+    if text.is_empty() { return .None }
+    let out = bm.Batch {}
+    for line in std.text.lines(text) {
+        if line.is_empty() { return .None }
+        let v = bm.json.parse(line)?
+        if bm.json.at(v, "event") is .Some(found) {
+            let owned = found.to_owned()
+            out.events.push(bm.Event.decode(mut owned)?)
+        } else if bm.json.at(v, "session") is .Some(found) {
+            out.sessions.push(bm.Session.decode(found)?)
+        } else { return .None }
+    }
+    if out.is_empty() { return .None }
+    .Some(move out)
+}
+
+/// Total `decode_sealed` wrapper: malformed framing is `.None`, never a failed test.
+pub fn parse_sealed(bytes: [u8]) -> Option<bm.Batch> {
+    try { decode_sealed(bytes)? } catch { bm.Error { .. } => .None }
+}
+
+/// Writes UTF-8 text to `path`, creating parent directories, on the active `Fs`.
+pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(bm.files.folder(path))?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// Every event decoded from the sealed spool files, in file/line order.
+pub fn spooled_events(c: bm.Client) -> Vec<bm.Event> needs { std.sys.Fs } fails { bm.Error } {
+    let out: Vec<bm.Event> = []
+    for name in c.queued()? {
+        let (b, _) = bm.read_queued(bm.files.join(c.config.spool_dir, name))?
+        for e in b.events { out.push(e.clone()) }
+    }
+    out
+}
+
+/// Every queued (`.jsonl` / `.sending`) file in `c`'s spool parsed strictly; `.None` if any is
+/// torn or malformed.
+pub fn queued_batches(c: bm.Client) -> Option<Vec<bm.Batch>> needs { std.sys.Fs } fails { bm.Error } {
+    let out: Vec<bm.Batch> = []
+    for name in c.queued()? {
+        let got: Option<bm.Batch> = try { .Some(bm.read_queued(bm.files.join(c.config.spool_dir, name))?.0) } catch { bm.Error { .. } => .None }
+        let .Some(b) = got else { return .None }
+        out.push(move b)
+    }
+    .Some(move out)
+}
+
+/// One jcode snapshot message object.
+pub fn jcode_msg(id: str, role: str, content: str, ts: i64) -> std.json.Value {
+    bm.json.obj([
+        ("id", bm.json.s(id)),
+        ("role", bm.json.s(role)),
+        ("content", bm.json.s(content)),
+        ("timestamp", bm.json.int(ts)),
+    ])
+}
+
+/// A complete jcode session snapshot JSON text.
+pub fn jcode_json(id: str, msgs: Vec<std.json.Value>) -> str {
+    bm.json.text(bm.json.obj([
+        ("id", bm.json.s(id)),
+        ("working_dir", bm.json.s("/work/jc")),
+        ("title", bm.json.s("jcode session")),
+        ("model", bm.json.s("model-x")),
+        ("created_at", bm.json.int(1_767_225_600_000i64)),
+        ("messages", bm.json.list(msgs.clone())),
+    ]))
+}
+
+/// Renders a `bt1_` replay token for the current shared simulation tape (deterministic report).
+pub fn replay_token(suite: str, seed: u64) -> str needs { std.sim.TapeCtrl } {
+    std.sim.Env.replay_token(suite, seed)
+}
+
+/// Formats a deterministic replay-token line, as `pkg/verify` does for witnesses.
+pub fn token_line(suite: str, seed: u64, token: str) -> str {
+    "replay token: ${suite} seed=${seed} token=${token}\n"
+}
+
+priv fn run_io(got: Result<(), bm.Error>) fails { std.sys.IoError } {
+    match got {
+        .Ok(_) => (),
+        .Err(e) => fail std.sys.io(std.sys.IoKind.Other { code: 5 }, e.msg),
+    }
+}
+
+/// A `CutSweepTarget` for the real `bm.files.replace` writer: setup leaves a durable OLD sealed
+/// spool file under `/spool/state.jsonl`; run replaces it with NEW; recovery must see exactly OLD
+/// or NEW bytes (never missing, empty, or torn).
+pub layer ReplaceSweepTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/spool")?
+        std.sys.Fs.write("/spool/state.jsonl", std.bytes.of_str(OLD_SPOOL))?
+    }
+    fn run() fails { std.sys.IoError } {
+        let got: Result<(), bm.Error> = try { bm.files.replace("/spool/state.jsonl", std.bytes.of_str(NEW_SPOOL))?; .Ok(()) } catch { e => .Err(e) }
+        run_io(got)?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let bytes = std.sys.Fs.read("/spool/state.jsonl")?
+        bytes.view_of() == std.bytes.of_str(OLD_SPOOL).view_of() || bytes.view_of() == std.bytes.of_str(NEW_SPOOL).view_of()
+    }
+}
+
+/// A `CutSweepTarget` for the real `bm.files.swap` writer: the doc says after a power failure the
+/// path may hold what it held before, though never a part of either. Recovery requires OLD or NEW
+/// whole bytes, never a torn prefix, empty file, or zero-filled tail.
+pub layer SwapSweepTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/spool")?
+        std.sys.Fs.write("/spool/swap.jsonl", std.bytes.of_str(OLD_SPOOL))?
+    }
+    fn run() fails { std.sys.IoError } {
+        let got: Result<(), bm.Error> = try { bm.files.swap("/spool/swap.jsonl", std.bytes.of_str(NEW_SPOOL))?; .Ok(()) } catch { e => .Err(e) }
+        run_io(got)?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let bytes = std.sys.Fs.read("/spool/swap.jsonl")?
+        bytes.view_of() == std.bytes.of_str(OLD_SPOOL).view_of() || bytes.view_of() == std.bytes.of_str(NEW_SPOOL).view_of()
+    }
+}
+
+/// A `CutSweepTarget` for the real `bm.Client.spool` writer: setup leaves an existing sealed
+/// spool file; run spools one event batch (which includes `files.replace` and its temp file);
+/// recovery requires every queued file to parse strictly and the new event to be present in
+/// exactly one sealed file, with the old file intact.
+pub layer SpoolSweepTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/spool")?
+        std.sys.Fs.write("/spool/0000-old.jsonl", std.bytes.of_str(OLD_SPOOL))?
+    }
+    fn run() fails { std.sys.IoError } {
+        let c = sim_client("/")
+        let b = batch("s-new", ["new"])
+        let got: Result<(), bm.Error> = try { c.spool(move b)?; .Ok(()) } catch { e => .Err(e) }
+        run_io(got)?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let c = sim_client("/")
+        let .Some(batches) = try { queued_batches(c)? } catch { bm.Error { .. } => return false } else { return false }
+        let saw_old = false
+        let saw_new: u64 = 0
+        for b in batches {
+            for e in b.events {
+                if e.dedupe_key is .Some(k) {
+                    if k == "old" { saw_old = true }
+                    if k == "new" { saw_new += 1 }
+                }
+            }
+        }
+        saw_old && saw_new <= 1
+    }
+}
+
+/// A `CutSweepTarget` for the real `bm.backfill.tail` cursor writer: setup writes a two-record
+/// Claude transcript; run tails it into `/c/spool` with marks at `/state/marks.json`; recovery
+/// requires that a parsed mark never covers a record whose event is missing from the sealed
+/// spool files (cursor durability ordering: cursor never advances past the sealed spool file).
+pub layer TailSweepTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("/src/claude.jsonl", std.bytes.of_str("${TAIL_LINE_ONE}${TAIL_LINE_TWO}"))?
+    }
+    fn run() fails { std.sys.IoError } {
+        let c = sim_client("/c")
+        std.sys.Fs.make_dir_all("/state")?
+        let got: Result<(), bm.Error> = try { let _ = bm.backfill.tail(c, "claude", "/src/claude.jsonl", .None, "/state/marks.json", .None, false)?; .Ok(()) } catch { e => .Err(e) }
+        run_io(got)?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let c = sim_client("/c")
+        let batches: Vec<bm.Batch> = try {
+            let .Some(bs) = queued_batches(c)? else { return false }
+            bs
+        } catch { bm.Error { .. } => Vec.new<bm.Batch>() }
+        let contents: Vec<str> = []
+        for b in batches { for e in b.events { contents.push(e.content.clone()) } }
+        // A missing or torn marks file means recovery re-reads from zero (safe for the cursor).
+        let marks_opt = try { bm.files.read("/state/marks.json")? } catch { bm.Error { .. } => return true }
+        let .Some(bytes) = marks_opt else { return true }
+        let v = try { bm.json.parse_bytes(bytes.view_of())? } catch { bm.Error { .. } => return true }
+        let .Some(entry) = bm.json.at(v, "claude:/src/claude.jsonl") else { return true }
+        let offset_opt: Option<u64> = try { bm.json.want_uint(entry, "offset")? } catch { bm.Error { .. } => return true }
+        let offset: u64 = offset_opt ?? 0
+        let need_one = offset >= TAIL_LINE_ONE.len()
+        let need_two = offset >= TAIL_LINE_ONE.len() + TAIL_LINE_TWO.len()
+        let saw_one = contents.contains("tail-one")
+        let saw_two = contents.contains("tail-two")
+        (!need_one || saw_one) && (!need_two || saw_two)
+    }
+}
+
+// ---- Pure verify.Model state machines (no capabilities; VM-safe) ----
+
+/// Fault injector variants for the multi-client fleet sync model.
+@derive(Eq, Copy)
+pub enum FleetBug {
+    Sound
+    /// Client deletes its spool file as soon as it sends, before the server acknowledges.
+    DeleteBeforeAck
+    /// Server acknowledges an insert it never persisted (acked event lost).
+    AckWithoutServer
+    /// Server applies a duplicate flush with XOR instead of idempotent union (replay loses data).
+    NonIdempotentReplay
+    /// A failed offline flush drops the client's spool file.
+    DropSpoolOnPartition
+}
+
+/// One fleet sync protocol state. Two clients, two global dedupe keys; file bit `i = c*2 + k`.
+@derive(Eq, Hash, Copy)
+pub struct FleetState {
+    /// Sealed spool files present on each client's disk.
+    pub spooled: u64 = 0
+    /// Files sent to the server but not yet acknowledged (ack in flight / dropped).
+    pub inflight: u64 = 0
+    /// Files acknowledged to a client.
+    pub acked: u64 = 0
+    /// Files deleted from a client's spool after a valid ack.
+    pub deleted: u64 = 0
+    /// Deduplicated events stored on the primary server (global key bits).
+    pub server: u64 = 0
+    /// Events replicated to the standby replica (global key bits).
+    pub standby: u64 = 0
+    /// Every file ever spooled by a client.
+    pub ever: u64 = 0
+    /// Symmetric partition between clients and server.
+    pub partitioned: bool = false
+}
+
+@derive(Eq, Hash, Copy)
+pub enum FleetAct {
+    Spool { client: u8, key: u8 }
+    Send { client: u8, key: u8 }
+    Ack { client: u8, key: u8 }
+    DropAck { client: u8, key: u8 }
+    DupAck { client: u8, key: u8 }
+    Replicate
+    Partition
+    Heal
+}
+
+@derive(Copy, Eq)
+pub struct FleetModel { pub bug: FleetBug }
+
+pub fn fleet_file_bit(c: u64, k: u64) -> u64 { 1u64 << (c * 2u64 + k) }
+pub fn fleet_key_bit(k: u64) -> u64 { 1u64 << k }
+
+/// Maps a per-client file mask to the set of global dedupe keys it contains.
+pub fn fleet_keys_of(files: u64) -> u64 {
+    let out: u64 = 0
+    for c in 0..2u64 {
+        for k in 0..2u64 {
+            if (files & fleet_file_bit(c, k)) != 0 { out = out | fleet_key_bit(k) }
+        }
+    }
+    out
+}
+
+/// One fleet transition total function (illegal/no-op attempts leave the state unchanged).
+pub fn fleet_apply(s: FleetState, a: FleetAct, bug: FleetBug) -> FleetState {
+    let out = s
+    match a {
+        .Spool { client: c, key: k } => {
+            let b = fleet_file_bit(c.to_u64(), k.to_u64())
+            if (out.spooled & b) == 0 && (out.inflight & b) == 0 && (out.acked & b) == 0 && (out.deleted & b) == 0 {
+                out.spooled = out.spooled | b
+                out.ever = out.ever | b
+            }
+        }
+        .Send { client: c, key: k } => {
+            let b = fleet_file_bit(c.to_u64(), k.to_u64())
+            if (out.spooled & b) != 0 {
+                if out.partitioned {
+                    if bug is FleetBug.DropSpoolOnPartition { out.spooled = out.spooled & ~b }
+                } else {
+                    out.inflight = out.inflight | b
+                    match bug {
+                        FleetBug.NonIdempotentReplay => { out.server = out.server ^ fleet_key_bit(k.to_u64()) }
+                        FleetBug.AckWithoutServer => (),
+                        _ => { out.server = out.server | fleet_key_bit(k.to_u64()) }
+                    }
+                    if bug is FleetBug.DeleteBeforeAck {
+                        out.spooled = out.spooled & ~b
+                        out.deleted = out.deleted | b
+                    }
+                }
+            }
+        }
+        .Ack { client: c, key: k } => {
+            let b = fleet_file_bit(c.to_u64(), k.to_u64())
+            if (out.inflight & b) != 0 {
+                if out.partitioned {
+                    // The ack is lost on the partitioned link; the spool file stays put.
+                    out.inflight = out.inflight & ~b
+                } else {
+                    out.acked = out.acked | b
+                    out.spooled = out.spooled & ~b
+                    out.inflight = out.inflight & ~b
+                    out.deleted = out.deleted | b
+                }
+            }
+        }
+        .DropAck { client: c, key: k } => {
+            let b = fleet_file_bit(c.to_u64(), k.to_u64())
+            if (out.inflight & b) != 0 { out.inflight = out.inflight & ~b }
+        }
+        .DupAck { .. } => (),
+        .Replicate => { out.standby = out.standby | out.server }
+        .Partition => { out.partitioned = true }
+        .Heal => { out.partitioned = false }
+    }
+    out
+}
+
+/// The first safety invariant `s` breaks, or `.None` when every invariant holds.
+pub fn fleet_violation(s: FleetState) -> Option<str> {
+    let tracked = s.spooled | s.inflight | s.acked | s.deleted
+    if (fleet_keys_of(s.acked) & ~s.server) != 0 { return .Some("acknowledged_event_lost") }
+    if (s.deleted & ~s.acked) != 0 { return .Some("unacknowledged_spool_deleted") }
+    if (s.inflight & ~s.spooled) != 0 { return .Some("inflight_without_spool") }
+    if (s.standby & ~s.server) != 0 { return .Some("replica_has_uncommitted_data") }
+    if (s.ever & ~tracked) != 0 { return .Some("spool_file_lost") }
+    let quiescent = !s.partitioned && s.spooled == 0 && s.inflight == 0
+    if quiescent && s.standby == s.server {
+        if s.acked != s.ever || s.deleted != s.ever || s.server != fleet_keys_of(s.ever) {
+            return .Some("replicas_did_not_converge")
+        }
+    }
+    .None
+}
+
+impl verify.Model<FleetState, FleetAct> for FleetModel {
+    fn init(_m: Self, mut out: Vec<FleetState>) { out.push(FleetState {}) }
+
+    fn actions(_m: Self, s: FleetState, mut out: Vec<FleetAct>) {
+        for c in 0..2u8 {
+            for k in 0..2u8 {
+                let b = fleet_file_bit(c.to_u64(), k.to_u64())
+                if (s.spooled & b) == 0 && (s.inflight & b) == 0 && (s.acked & b) == 0 && (s.deleted & b) == 0 {
+                    out.push(FleetAct.Spool { client: c, key: k })
+                }
+                if (s.spooled & b) != 0 { out.push(FleetAct.Send { client: c, key: k }) }
+                if (s.inflight & b) != 0 {
+                    out.push(FleetAct.Ack { client: c, key: k })
+                    out.push(FleetAct.DropAck { client: c, key: k })
+                }
+                if (s.acked & b) != 0 { out.push(FleetAct.DupAck { client: c, key: k }) }
+            }
+        }
+        if s.standby != s.server { out.push(FleetAct.Replicate) }
+        if !s.partitioned { out.push(FleetAct.Partition) } else { out.push(FleetAct.Heal) }
+    }
+
+    fn step(m: Self, s: FleetState, a: FleetAct) -> Option<FleetState> {
+        .Some(fleet_apply(s, a, m.bug))
+    }
+
+    fn check(_m: Self, s: FleetState, mut broken: Vec<verify.FailureId>) {
+        if fleet_violation(s) is .Some(why) {
+            broken.push(verify.FailureId.invariant("state", verify.FailureKind.Custom(why)))
+        }
+    }
+}
+
+impl verify.Named<FleetAct> for FleetModel {
+    fn action_name(_m: Self, a: FleetAct) -> str {
+        match a {
+            .Spool { .. } => "spool", .Send { .. } => "send", .Ack { .. } => "ack",
+            .DropAck { .. } => "drop_ack", .DupAck { .. } => "dup_ack",
+            .Replicate => "replicate", .Partition => "partition", .Heal => "heal",
+        }
+    }
+}
+
+/// Ingest dedupe-key state: bit 0 event `a` has an empty dedupe key, bit 1 event `b` also has an
+/// empty key, bit 2 event `c` has a unique key. `stored`/`acked` are per-event masks.
+@derive(Eq, Hash, Copy)
+pub struct DedupeState { pub stored: u64 = 0, pub acked: u64 = 0 }
+
+@derive(Eq, Hash, Copy)
+pub enum DedupeAct { Ingest { event: u8 } }
+
+@derive(Eq, Hash, Copy)
+pub enum DedupeBug { Sound, AcceptEmptyDedupeKey }
+
+@derive(Copy, Eq)
+pub struct DedupeModel { pub bug: DedupeBug }
+
+impl verify.Model<DedupeState, DedupeAct> for DedupeModel {
+    fn init(_m: Self, mut out: Vec<DedupeState>) { out.push(DedupeState {}) }
+
+    fn actions(_m: Self, s: DedupeState, mut out: Vec<DedupeAct>) {
+        for e in 0..3u8 {
+            if (s.stored & (1u64 << e.to_u64())) == 0 { out.push(DedupeAct.Ingest { event: e }) }
+        }
+    }
+
+    fn step(m: Self, s: DedupeState, a: DedupeAct) -> Option<DedupeState> {
+        match a {
+            DedupeAct.Ingest { event } => {
+                let e = event.to_u64()
+                let bit = 1u64 << e
+                let out = s
+                if e < 2u64 {
+                    if m.bug is DedupeBug.AcceptEmptyDedupeKey {
+                        if (out.stored & 3) == 0 { out.stored = out.stored | bit }
+                        out.acked = out.acked | bit
+                        .Some(out)
+                    } else {
+                        // The real DB rejects an empty dedupe_key (`bm.ensure(!key.is_empty(), ...)`).
+                        .None
+                    }
+                } else {
+                    out.stored = out.stored | bit
+                    out.acked = out.acked | bit
+                    .Some(out)
+                }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: DedupeState, mut broken: Vec<verify.FailureId>) {
+        if (s.acked & ~s.stored) != 0 {
+            broken.push(verify.FailureId.invariant("ingest", verify.FailureKind.Custom("empty_dedupe_key_collision")))
+        }
+    }
+}
+
+impl verify.Named<DedupeAct> for DedupeModel {
+    fn action_name(_m: Self, a: DedupeAct) -> str {
+        match a {
+            DedupeAct.Ingest { event } => if event < 2u8 { "ingest_empty_key" } else { "ingest_unique_key" },
+        }
+    }
+}
+
+/// Cursor/spool ordering model: `available` source records, `sealed` spooled records, `cursor`
+/// records the marks file says were consumed. Invariant: cursor ⊆ sealed.
+@derive(Eq, Hash, Copy)
+pub struct CursorState { pub available: u64 = 0, pub sealed: u64 = 0, pub cursor: u64 = 0 }
+
+@derive(Eq, Hash, Copy)
+pub enum CursorAct { Append { idx: u8 }, Spool { idx: u8 }, Advance }
+
+@derive(Eq, Hash, Copy)
+pub enum CursorBug { Sound, AdvanceBeforeSpool }
+
+@derive(Copy, Eq)
+pub struct CursorModel { pub bug: CursorBug }
+
+impl verify.Model<CursorState, CursorAct> for CursorModel {
+    fn init(_m: Self, mut out: Vec<CursorState>) { out.push(CursorState {}) }
+
+    fn actions(_m: Self, s: CursorState, mut out: Vec<CursorAct>) {
+        for i in 0..3u8 {
+            let bit = 1u64 << i.to_u64()
+            if (s.available & bit) == 0 && (i == 0u8 || (s.available & (1u64 << (i.to_u64() - 1u64))) != 0) {
+                out.push(CursorAct.Append { idx: i })
+            }
+            if (s.available & bit) != 0 && (s.sealed & bit) == 0 { out.push(CursorAct.Spool { idx: i }) }
+        }
+        for i in 0..3u8 {
+            let bit = 1u64 << i.to_u64()
+            if (s.available & bit) != 0 && (s.cursor & bit) == 0 {
+                if i == 0u8 || (s.cursor & (1u64 << (i.to_u64() - 1u64))) != 0 {
+                    out.push(CursorAct.Advance)
+                    break
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: CursorState, a: CursorAct) -> Option<CursorState> {
+        let out = s
+        match a {
+            .Append { idx } => { out.available = out.available | (1u64 << idx.to_u64()) }
+            .Spool { idx } => {
+                let bit = 1u64 << idx.to_u64()
+                if (out.available & bit) != 0 { out.sealed = out.sealed | bit }
+            }
+            .Advance => {
+                for i in 0..3u64 {
+                    let bit = 1u64 << i
+                    if (out.available & bit) != 0 && (out.cursor & bit) == 0 {
+                        if m.bug is CursorBug.AdvanceBeforeSpool || (out.sealed & bit) != 0 {
+                            out.cursor = out.cursor | bit
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        .Some(out)
+    }
+
+    fn check(_m: Self, s: CursorState, mut broken: Vec<verify.FailureId>) {
+        if (s.cursor & ~s.sealed) != 0 {
+            broken.push(verify.FailureId.invariant("cursor", verify.FailureKind.Custom("cursor_ahead_of_spool")))
+        }
+        if (s.sealed & ~s.available) != 0 {
+            broken.push(verify.FailureId.invariant("cursor", verify.FailureKind.Custom("sealed_without_source")))
+        }
+    }
+}
+
+impl verify.Named<CursorAct> for CursorModel {
+    fn action_name(_m: Self, a: CursorAct) -> str {
+        match a { .Append { .. } => "append", .Spool { .. } => "spool", .Advance => "advance" }
+    }
+}

@@ -45,6 +45,24 @@ pub shareable service Routes {
 pub bundle Sockets = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc }
 
 pub const MAX_BODY: u64 = 134_217_728
+/// Largest request head accepted, including the request line and final blank line.
+const MAX_HEAD: u64 = 8192
+/// Most header lines accepted in one request.
+const MAX_HEADERS: u64 = 32
+/// Largest chunk-size line accepted (hex digits, whitespace and extensions).
+const MAX_CHUNK_LINE: u64 = 1024
+/// Most hex digits in one chunk size.
+const MAX_CHUNK_DIGITS: u64 = 16
+/// Most chunks in one request body.
+const MAX_CHUNKS: u64 = 65_536
+/// Most trailer lines after the terminating chunk.
+const MAX_TRAILERS: u64 = 32
+/// Largest receive buffer kept before parsing.
+const MAX_RX: u64 = MAX_BODY + MAX_HEAD + 1_048_576
+/// Largest single receive appended per wait.
+const READ_MAX: u64 = 1_048_576
+/// Most bytes drained after a response while closing the connection.
+const MAX_DRAIN_BYTES: u64 = 1_048_576
 /// How long a peer may take to send its whole request.
 const READ_MS: u64 = 60_000
 /// Connections answered at once; more wait their turn.
@@ -122,6 +140,7 @@ priv struct Waiting {
     closed: bool = false
 }
 
+@derive(Copy)
 priv enum Given {
     Taken
     /// A new worker should start with this connection.
@@ -260,14 +279,17 @@ priv fn exchange(conn: std.os.Fd) -> u64 needs { Routes, Sockets } fails { std.s
     // Read what the peer still sends, so closing does not reset an answer it has not read yet.
     std.sys.Net.set_nonblocking(conn, true)?
     line.until = std.sys.Clock.now() + 2_000_000_000
-    let _ = try drain(conn, mut ready, mut line)
+    // After shutdown, EOF and a drain timeout are normal. Propagate poll failures.
+    try { drain(conn, mut ready, mut line)? } catch { Stop.Io { e } => fail e, Stop.Gone | Stop.Refuse { .. } => return bytes }
     bytes
 }
 
 priv fn drain(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line) needs { Sockets } fails { Stop } {
-    while true {
+    let total: u64 = 0
+    while total < MAX_DRAIN_BYTES {
         line.rx.clear()
         more(conn, mut ready, mut line, 0)?
+        total += line.rx.len()
     }
 }
 
@@ -291,10 +313,11 @@ priv fn more(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, want: u
             if std.tasks.scope_cancelled() { fail Stop.Gone }
             continue
         }
-        let got = try { std.sys.Net.recv_upto(conn, mut line.rx, std.num.clamp(want, SMALL, 1_048_576))? } catch {
+        let got = try { std.sys.Net.recv_upto(conn, mut line.rx, std.num.clamp(want, SMALL, READ_MAX))? } catch {
             e => if e.kind is .WouldBlock { continue } else { fail Stop.Gone },
         }
         if got == 0 { fail Stop.Gone }
+        if line.rx.len() > MAX_RX { fail Stop.Refuse { status: 413 } }
         return
     }
 }
@@ -304,10 +327,12 @@ priv fn read(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, peer: O
     let end = loop {
         let at: Option<u64> = try http.scan_head(line.rx.view_of(), mut seen)
         if at is .Some(n) { break n }
-        if line.rx.len() > http.MAX_HEAD { fail Stop.Refuse { status: 431 } }
+        if line.rx.len() >= MAX_HEAD { fail Stop.Refuse { status: 431 } }
         more(conn, mut ready, mut line, 0)?
     }
+    if end > MAX_HEAD { fail Stop.Refuse { status: 431 } }
     let head = try { http.parse_head(line.rx.view_of(), end)? } catch { bad => fail Stop.Refuse { status: bad.status } }
+    if head.header_count.to_u64() > MAX_HEADERS { fail Stop.Refuse { status: 431 } }
     head_only = head.method == .Head
     if head.content_length > MAX_BODY { fail Stop.Refuse { status: 413 } }
     if head.expect_continue {
@@ -323,7 +348,8 @@ priv fn read(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, peer: O
     let content_type = header(line.rx, head, "content-type")
     let body = std.bytes.Bytes.new()
     if head.chunked {
-        read_chunks(conn, mut ready, mut line, end, mut body)?
+        line.rx.consume(end)
+        read_chunks(conn, mut ready, mut line, mut body)?
     } else if head.content_length > 0 {
         // The buffer that receives the body becomes the body, so a large one is never held twice.
         line.rx.consume(end)
@@ -331,6 +357,7 @@ priv fn read(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, peer: O
         line.rx.truncate(head.content_length)
         body = std.mem.replace(mut line.rx, std.bytes.Bytes.new())
     }
+    assert body.len() <= MAX_BODY
     Request {
         method: match head.method { .Get | .Head => "GET", .Post => "POST", _ => "other" },
         path: target[0..path_len].clone(),
@@ -344,7 +371,7 @@ priv fn read(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, peer: O
 
 /// `target` without the scheme and host that a proxy may leave in front of the path.
 priv fn origin_form(target: str) -> str {
-    let scheme: str = target[0..std.num.min(target.len(), 7)].clone()
+    let scheme: str = target[0..target.floor_char_boundary(std.num.min(target.len(), 7))].clone()
     if std.text.ascii_lower_str(scheme) != "http://" { return target.clone() }
     let slash = bm.text.find(target, "/", 7) ?? target.len()
     let query = bm.text.find(target, "?", 7) ?? target.len()
@@ -358,70 +385,74 @@ priv fn header(rx: std.bytes.Bytes, head: http.RequestHead, name: str) -> str {
 
 priv fn span_text(rx: std.bytes.Bytes, at: std.bytes.Span) -> str { std.text.from_utf8_lossy(rx.view_span(at)) }
 
-/// Joins a `Transfer-Encoding: chunked` body that starts at `from` of `line.rx`.
-priv fn read_chunks(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, from: u64, mut body: std.bytes.Bytes) needs { Sockets } fails { Stop } {
-    let at = from
+/// Number of bytes before CRLF, without consuming any of the next line.
+priv fn framing_line(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line) -> u64 needs { Sockets } fails { Stop } {
+    for at in 0..=MAX_CHUNK_LINE {
+        while at >= line.rx.len() { more(conn, mut ready, mut line, 0)? }
+        let c = line.rx.view_of()[at]
+        if c == '\n' { fail Stop.Refuse { status: 400 } }
+        if c != '\r' { continue }
+        while at + 1 >= line.rx.len() { more(conn, mut ready, mut line, 0)? }
+        if line.rx.view_of()[at + 1] != '\n' { fail Stop.Refuse { status: 400 } }
+        return at
+    }
+    fail Stop.Refuse { status: 431 }
+}
+
+/// Decode only the size and optional extensions. Reject an oversized chunk before reading data.
+fn chunk_size(raw: [u8], budget: u64) -> u64 fails { Stop } {
+    let size: u64 = 0
+    let at: u64 = 0
+    while at < raw.len {
+        let c = raw[at]
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if (c | 0x20) >= 'a' && (c | 0x20) <= 'f' { ((c | 0x20) - 'a').to_u64() + 10 }
+            else { break }
+        if at >= MAX_CHUNK_DIGITS { fail Stop.Refuse { status: 413 } }
+        size = size * 16 + d
+        if size > budget { fail Stop.Refuse { status: 413 } }
+        at += 1
+    }
+    if at == 0 { fail Stop.Refuse { status: 400 } }
+    while at < raw.len && (raw[at] == ' ' || raw[at] == '\t') { at += 1 }
+    if at < raw.len && raw[at] != ';' { fail Stop.Refuse { status: 400 } }
+    size
+}
+
+/// Consume each chunk as it arrives so the whole encoded body is never buffered.
+priv fn read_chunks(conn: std.os.Fd, mut ready: std.sys.Poller, mut line: Line, mut body: std.bytes.Bytes) needs { Sockets } fails { Stop } {
+    let chunks: u64 = 0
     loop {
-        let size: u64 = 0
-        let digits: u64 = 0
-        loop {
-            while at >= line.rx.len() { more(conn, mut ready, mut line, 0)? }
-            let c = line.rx.view_of()[at]
-            let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
-                else if (c | 0x20) >= 'a' && (c | 0x20) <= 'f' { ((c | 0x20) - 'a').to_u64() + 10 }
-                else { break }
-            size = size * 16 + d
-            digits += 1
-            at += 1
-            if size > MAX_BODY { fail Stop.Refuse { status: 413 } }
-        }
-        if digits == 0 { fail Stop.Refuse { status: 400 } }
-        // Optional whitespace or `;ext` before CRLF.
-        let ext = false
-        let line_start = at
-        loop {
-            while at >= line.rx.len() { more(conn, mut ready, mut line, 0)? }
-            let c = line.rx.view_of()[at]
-            if c == '\r' {
-                while at + 1 >= line.rx.len() { more(conn, mut ready, mut line, 0)? }
-                if line.rx.view_of()[at + 1] != '\n' { fail Stop.Refuse { status: 400 } }
-                at += 2
-                break
-            }
-            if c == '\n' { fail Stop.Refuse { status: 400 } }
-            if !ext {
-                if c == ';' { ext = true }
-                else if c != ' ' && c != '\t' { fail Stop.Refuse { status: 400 } }
-            }
-            at += 1
-            if at - line_start > http.MAX_HEAD { fail Stop.Refuse { status: 431 } }
-        }
+        let at = framing_line(conn, mut ready, mut line)?
+        let size = chunk_size(line.rx.view_range(0, at), MAX_BODY - body.len())?
+        line.rx.consume(at + 2)
         if size == 0 {
-            // Optional trailer headers terminated by an empty CRLF line.
-            let trailers_start = at
-            loop {
-                while at + 1 >= line.rx.len() { more(conn, mut ready, mut line, 0)? }
-                if line.rx.view_of()[at] == '\r' && line.rx.view_of()[at + 1] == '\n' { return }
-                loop {
-                    while at >= line.rx.len() { more(conn, mut ready, mut line, 0)? }
-                    let c = line.rx.view_of()[at]
-                    if c == '\r' {
-                        while at + 1 >= line.rx.len() { more(conn, mut ready, mut line, 0)? }
-                        if line.rx.view_of()[at + 1] != '\n' { fail Stop.Refuse { status: 400 } }
-                        at += 2
-                        break
-                    }
-                    if c == '\n' { fail Stop.Refuse { status: 400 } }
-                    at += 1
-                    if at - trailers_start > http.MAX_HEAD { fail Stop.Refuse { status: 431 } }
-                }
+            let total: u64 = 0
+            for _ in 0..=MAX_TRAILERS {
+                let tip = framing_line(conn, mut ready, mut line)?
+                total += tip + 2
+                if total > MAX_HEAD { fail Stop.Refuse { status: 431 } }
+                line.rx.consume(tip + 2)
+                if tip == 0 { return }
             }
+            fail Stop.Refuse { status: 431 }
         }
-        if body.len() + size > MAX_BODY { fail Stop.Refuse { status: 413 } }
-        while line.rx.len() < at + size + 2 { more(conn, mut ready, mut line, at + size + 2 - line.rx.len())? }
-        if line.rx.view_of()[at + size] != '\r' || line.rx.view_of()[at + size + 1] != '\n' { fail Stop.Refuse { status: 400 } }
-        body.push_bytes(line.rx.view_range(at, at + size))
-        at += size + 2
+        if chunks >= MAX_CHUNKS { fail Stop.Refuse { status: 413 } }
+        chunks += 1
+        let before = body.len()
+        assert size <= MAX_BODY - before
+        let remaining = size
+        while remaining > 0 {
+            while line.rx.is_empty() { more(conn, mut ready, mut line, remaining)? }
+            let take = std.num.min(line.rx.len(), remaining)
+            body.push_bytes(line.rx.view_range(0, take))
+            line.rx.consume(take)
+            remaining -= take
+        }
+        assert body.len() == before + size
+        while line.rx.len() < 2 { more(conn, mut ready, mut line, 2)? }
+        if line.rx.view_of()[0] != '\r' || line.rx.view_of()[1] != '\n' { fail Stop.Refuse { status: 400 } }
+        line.rx.consume(2)
     }
 }
 

@@ -18,7 +18,8 @@ CREATE TABLE sessions (
     summary TEXT NOT NULL DEFAULT '',
     summary_through_seq INTEGER NOT NULL DEFAULT 0,
     metadata_json TEXT NOT NULL DEFAULT '{}',
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    meta_at TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE events (
@@ -71,8 +72,7 @@ CREATE VIEW active_hot_cache AS
 SELECT id, scope, key, value, refs_json, access_count, last_accessed_at,
        created_at, updated_at, evidence_at, expires_at, source
 FROM hot_cache
-WHERE invalidated_at IS NULL
-  AND (expires_at IS NULL OR expires_at > CAST(round(unixepoch('now','subsec') * 1000) AS INTEGER));
+WHERE invalidated_at IS NULL;
 
 CREATE UNIQUE INDEX active_cache_key ON hot_cache(scope,key) WHERE invalidated_at IS NULL;
 CREATE INDEX active_cache_order ON hot_cache(scope, evidence_at DESC, id DESC) WHERE invalidated_at IS NULL;

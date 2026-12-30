@@ -1,0 +1,186 @@
+/// Pure ingest planning: event timing, dedupe verdicts, sequence assignment, and order-independent
+/// session metadata merge. No database or clock access lives here; callers pass explicit values.
+namespace bm.ingest
+
+/// How many events one SQL statement of ingest may add, and how much text they may take.
+pub const ROWS: u64 = 256
+pub const ROW_BYTES: u64 = 1_048_576
+/// Upper bounds on a single ingest batch, so malformed callers cannot make one huge transaction.
+pub const MAX_BATCH_EVENTS: u64 = 100_000
+pub const MAX_BATCH_SESSIONS: u64 = 4096
+
+/// Dedupe keys are identifiers, not payloads. Legacy rows with blank or long keys stay readable.
+pub const MAX_DEDUPE_KEY_BYTES: u64 = 1024
+
+/// BB asks providers for their state from this workspace; those sessions hold no work.
+const PROBE_WORKSPACE: str = "provider-maintenance-workspace"
+
+pub const MAX_SEQ: i64 = 9_223_372_036_854_775_807
+
+/// Whether `cwd` names the provider-maintenance workspace probe directory.
+pub fn is_probe(cwd: str) -> bool {
+    let end = cwd.len()
+    while end > 0 && (cwd.byte(end - 1) == '/' || cwd.byte(end - 1) == '\\') { end -= 1 }
+    let from = end
+    while from > 0 && cwd.byte(from - 1) != '/' && cwd.byte(from - 1) != '\\' { from -= 1 }
+    cwd[from..end] == PROBE_WORKSPACE
+}
+
+/// Some old producers sent ten-digit Unix seconds. Smaller, synthetic times stay as they are.
+pub fn event_ms(ts: i64) -> i64 {
+    if ts >= 1_000_000_000 && ts < 10_000_000_000 { ts * 1000 } else { ts }
+}
+
+pub fn is_event_type(kind: str) -> bool {
+    for t in bm.EVENT_TYPES { if t == kind { return true } }
+    false
+}
+
+/// Reject secret-shaped identifiers. Replacing them could collapse unrelated records.
+pub fn valid_session_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= bm.cache.MAX_SESSION_ID_BYTES && bm.redact.scrub(id).is_none()
+}
+
+/// A new ingest batch may only use a non-blank, bounded dedupe key.
+pub fn valid_dedupe_key(key: str) -> bool {
+    key.len() <= MAX_DEDUPE_KEY_BYTES && !bm.text.is_blank(key) && bm.redact.scrub(key).is_none()
+}
+
+/// Whether the buffered event rows reached the statement limit.
+pub fn rows_should_store(count: u64, bytes: u64) -> bool {
+    count >= ROWS || bytes >= ROW_BYTES
+}
+
+/// What a dedupe key already seen means for the event being planned.
+@derive(Copy)
+pub enum Dedupe {
+    /// Never seen.
+    New
+    /// Already stored in the same session; a replay.
+    Replayed
+    /// Stored in another session; refused.
+    Conflict
+}
+
+pub fn dedupe_verdict(owner: Option<str>, session: str) -> Dedupe {
+    match owner {
+        .None => .New,
+        .Some(found) => if found == session { .Replayed } else { .Conflict },
+    }
+}
+
+/// What one batch adds to one session's counters and time bounds.
+@derive(Copy)
+pub struct Delta {
+    pub last_seq: i64 = 0
+    pub events: i64 = 0
+    pub turns: i64 = 0
+    pub first: i64 = 0
+    pub last: i64 = 0
+}
+
+pub fn Delta.start(last_seq: i64, ts: i64) -> Delta {
+    Delta { last_seq: last_seq, events: 0, turns: 0, first: ts, last: ts }
+}
+
+/// The sequence number for one event. It must be positive and advance past `last`.
+pub fn next_seq(last: i64, asked: Option<i64>) -> i64 fails { bm.Error } {
+    let seq = if asked is .Some(n) { n } else {
+        bm.ensure(last < MAX_SEQ, "sequence exhausted")?
+        last + 1
+    }
+    bm.ensure(seq > 0, "sequence must be positive")?
+    bm.ensure(seq > last, "sequence must advance")?
+    seq
+}
+
+/// The counters after accepting one event.
+pub fn advance(d: Delta, seq: i64, kind: str, ts: i64) -> Delta {
+    assert seq > d.last_seq && d.turns <= d.events
+    let turns = d.turns + (if kind == "user_message" { 1 } else { 0 })
+    Delta {
+        last_seq: seq,
+        events: d.events + 1,
+        turns: turns,
+        first: std.num.min(d.first, ts),
+        last: std.num.max(d.last, ts),
+    }
+}
+
+// ---- session metadata merge
+
+/// A cleaned session upsert ready to merge.
+pub struct SessionInput {
+    pub id: str = ""
+    pub host: str = ""
+    pub agent: str = ""
+    pub project: str = ""
+    pub cwd: str = ""
+    pub branch: str = ""
+    pub title: str = ""
+    pub started_at: Option<i64> = .None
+    pub tags_json: Option<str> = .None
+    pub metadata_json: Option<str> = .None
+}
+
+/// The session columns that metadata merge decides.
+pub struct SessionState {
+    pub session_id: str = ""
+    pub host: str = ""
+    pub agent: str = ""
+    pub project: str = ""
+    pub cwd: str = ""
+    pub branch: str = ""
+    pub title: str = ""
+    pub started_at: i64 = 0
+    pub last_event_at: i64 = 0
+    pub event_count: i64 = 0
+    pub turn_count: i64 = 0
+    pub tags_json: str = "[]"
+    pub summary: str = ""
+    pub summary_through_seq: i64 = 0
+    pub metadata_json: str = "{}"
+    pub updated_at: i64 = 0
+    /// Sparse updates need an independent timestamp for each supplied field.
+    pub meta_at: std.json.Value = .Null
+}
+
+/// The effective session start time from an optional producer timestamp and explicit `now`.
+pub fn session_start(started_at: Option<i64>, now: i64) -> i64 {
+    event_ms(started_at ?? now)
+}
+
+/// Choose the largest (timestamp, value) pair per field. Missing fields do not
+/// advance their clock, even when other fields change in the same upsert.
+priv fn field(old: SessionState, name: str, previous: str, incoming: str, at: i64,
+    mut times: Vec<(str, std.json.Value)>) -> str {
+    let prior = bm.json.int_at(old.meta_at, name) ?? -1
+    let take = !incoming.is_empty() && (previous.is_empty() || at > prior || (at == prior && incoming > previous))
+    if take || prior >= 0 { times.push((name.clone(), bm.json.int(if take { at } else { prior }))) }
+    if take { incoming.clone() } else { previous.clone() }
+}
+
+pub fn merge_session(existing: Option<SessionState>, input: SessionInput, authority: Option<i64>, now: i64) -> SessionState {
+    let at = std.num.max(authority ?? 0, 0)
+    let start = session_start(input.started_at, now)
+    let old = existing ?? SessionState { session_id: input.id.clone(), started_at: start, last_event_at: start, updated_at: start }
+    let times: Vec<(str, std.json.Value)> = []
+    let first = std.num.min(old.started_at, start)
+    SessionState {
+        session_id: old.session_id.clone(),
+        host: field(old, "host", old.host, input.host, at, mut times),
+        agent: field(old, "agent", old.agent, input.agent, at, mut times),
+        project: field(old, "project", old.project, input.project, at, mut times),
+        cwd: field(old, "cwd", old.cwd, input.cwd, at, mut times),
+        branch: field(old, "branch", old.branch, input.branch, at, mut times),
+        title: field(old, "title", old.title, input.title, at, mut times),
+        tags_json: field(old, "tags_json", old.tags_json, input.tags_json ?? "", at, mut times),
+        metadata_json: field(old, "metadata_json", old.metadata_json, input.metadata_json ?? "", at, mut times),
+        started_at: first,
+        last_event_at: if old.event_count == 0 { first } else { old.last_event_at },
+        event_count: old.event_count, turn_count: old.turn_count,
+        summary: old.summary.clone(), summary_through_seq: old.summary_through_seq,
+        updated_at: std.num.max(old.updated_at, at),
+        meta_at: bm.json.obj(move times),
+    }
+}

@@ -1,1 +1,1 @@
-#include "../../vendor/sqlite/sqlite3.c"
+#include "../../vendor/sqlite/build.c"

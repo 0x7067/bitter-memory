@@ -1,0 +1,798 @@
+/// Deterministic Simulation Testing (DST) and model-checking suite for bitter-memory.
+///
+/// Sections:
+/// 1. Spool & filesystem crash-cut sweeps (`std.sim.SimDisk`, `SimFsFaults`, `CutSweep`).
+/// 2. Multi-client fleet sync & partition model (`verify.Model` + `verify.simulate`).
+/// 3. Backfill & cursor state machine (`SimFs` + `SimClock` + `std.Tape`).
+/// 4. Wire HTTP framing & protocol properties (`verify.property` + seeded `std.Tape` over `SimNet`).
+/// 5. Mutation proofs (`verify.breaks`) for real protocol mutants.
+namespace bm.wire
+
+// ---------------------------------------------------------------------------
+// 1. Spool & filesystem crash-cut sweeps
+// ---------------------------------------------------------------------------
+
+test "DST: files.replace cut sweep keeps old or new sealed spool bytes" (seed: u64, mut t: std.Tape) {
+    if seed == 0u64 {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, bm.dst.ReplaceSweepTarget } {
+            std.sim.Env.seed(seed)
+            std.sim.ClockCtrl.set_step(1 + t.pick(1000))
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.baseline()
+            assert sweep.passed()
+            assert sweep.edges() >= 5u64
+            assert sweep.checks() == std.sim.CUT_CRASH_SEEDS * (1u64 + 2u64 * sweep.edges())
+            let (bad_at, bad_before) = sweep.first_bad()
+            assert bad_at == 0u64 && !bad_before
+        }
+    } else {
+        // Exhaustive cut edges run once (seed 0); every other seed replays a direct power-loss
+        // crash after a completed replace, covering crash seeds 1..31 across the sweep.
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, bm.dst.ReplaceSweepTarget } {
+            std.sim.Env.seed(seed)
+            std.sim.ClockCtrl.set_step(1 + t.pick(1000))
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+            std.sim.CutSweepTarget.setup()?
+            std.sim.CutSweepTarget.run()?
+            std.sim.Disk.crash(seed)
+            assert std.sim.CutSweepTarget.verify()?
+        }
+    }
+}
+
+test "DST: Client.spool cut sweep never exposes torn or partial spool files" (seed: u64, mut t: std.Tape) {
+    if seed == 0u64 {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, bm.dst.SpoolSweepTarget } {
+            std.sim.Env.seed(seed)
+            std.sim.ClockCtrl.set_step(1 + t.pick(1000))
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.baseline()
+            assert sweep.passed()
+            assert sweep.edges() >= 5u64
+            assert sweep.checks() == std.sim.CUT_CRASH_SEEDS * (1u64 + 2u64 * sweep.edges())
+            let (bad_at, bad_before) = sweep.first_bad()
+            assert bad_at == 0u64 && !bad_before
+        }
+    } else {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, bm.dst.SpoolSweepTarget } {
+            std.sim.Env.seed(seed)
+            std.sim.ClockCtrl.set_step(1 + t.pick(1000))
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+            std.sim.CutSweepTarget.setup()?
+            std.sim.CutSweepTarget.run()?
+            std.sim.Disk.crash(seed)
+            assert std.sim.CutSweepTarget.verify()?
+        }
+    }
+}
+
+// Seed zero runs every crash seed before and after each spool and mark mutation.
+@timeout(ms: 180000)
+@tag("native-cut")
+test "DST: backfill.tail crash cuts never advance cursor past sealed spool" (seed: u64) {
+    let step = 1u64 + ((seed * 2654435761u64) % 1000u64)
+    if seed == 0u64 {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, bm.dst.TailSweepTarget } {
+            std.sim.Env.seed(seed)
+            std.sim.ClockCtrl.set_step(step)
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.baseline()
+            assert sweep.passed()
+            assert sweep.edges() >= 5u64
+            assert sweep.checks() == std.sim.CUT_CRASH_SEEDS * (1u64 + 2u64 * sweep.edges())
+            let (bad_at, bad_before) = sweep.first_bad()
+            assert bad_at == 0u64 && !bad_before
+        }
+    } else {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, bm.dst.TailSweepTarget } {
+            std.sim.Env.seed(seed)
+            std.sim.ClockCtrl.set_step(step)
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+            std.sim.CutSweepTarget.setup()?
+            std.sim.CutSweepTarget.run()?
+            std.sim.Disk.crash(seed)
+            assert std.sim.CutSweepTarget.verify()?
+        }
+    }
+}
+
+test "DST: files.swap keeps the complete old or new file across power loss" (seed: u64, mut t: std.Tape) {
+    if seed == 0u64 {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, bm.dst.SwapSweepTarget } {
+            std.sim.Env.seed(seed)
+            std.sim.ClockCtrl.set_step(1 + t.pick(1000))
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.baseline() && sweep.passed()
+            assert sweep.checks() == std.sim.CUT_CRASH_SEEDS * (1u64 + 2u64 * sweep.edges())
+            let (bad_at, bad_before) = sweep.first_bad()
+            assert bad_at == 0u64 && !bad_before
+        }
+    } else {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, bm.dst.SwapSweepTarget } {
+            std.sim.Env.seed(seed)
+            std.sim.ClockCtrl.set_step(1 + t.pick(1000))
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+            std.sim.CutSweepTarget.setup()?
+            std.sim.CutSweepTarget.run()?
+            std.sim.Disk.crash(seed)
+            assert std.sim.CutSweepTarget.verify()?
+        }
+    }
+}
+
+test "DST: spool writes fail cleanly under SimFsFaults EIO, ENOSPC and tape-drawn faults" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(seed)
+        std.sim.ClockCtrl.set_step(1 + t.pick(1000))
+        let failures: u64 = 0
+        let successes: u64 = 0
+
+        let explicit: Vec<(u64, std.sim.SimFsFaults)> = [
+            (0u64, std.sim.SimFsFaults { eio_at: 1, space: 0 }),
+            (1u64, std.sim.SimFsFaults { eio_at: 2, space: 0 }),
+            (2u64, std.sim.SimFsFaults { eio_at: 3, space: 0 }),
+            (3u64, std.sim.SimFsFaults { eio_at: 4, space: 0 }),
+            (4u64, std.sim.SimFsFaults { eio_at: 5, space: 0 }),
+            (5u64, std.sim.SimFsFaults { eio_at: 0, space: 64 }),
+            (6u64, std.sim.SimFsFaults { eio_at: 0, space: 180 }),
+        ]
+        for (idx, f) in explicit {
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+            let c = bm.dst.sim_client("/fault")
+            bm.dst.write_text("/fault/spool/0000-old.jsonl", bm.dst.OLD_SPOOL)?
+            std.sim.Env.disk_faults(f)
+            let b = bm.dst.batch("s-fault", ["new-${idx}${seed}"])
+            let failed: bool = try { c.spool(move b)?; false } catch { bm.Error { .. } => true }
+            if failed { failures += 1u64 } else { successes += 1u64 }
+            // The existing sealed spool file must never be touched by a failed spool.
+            assert std.sys.Fs.read_text("/fault/spool/0000-old.jsonl")? == bm.dst.OLD_SPOOL
+            // Whatever was written must parse strictly as whole spool framing.
+            assert bm.dst.queued_batches(c)? is .Some(_)
+            // A handled failure cleans up its temp file; a success leaves no temp either.
+            for entry in std.sys.Fs.list("/fault/spool")? {
+                assert !entry.name.starts_with(".tmp-")
+                assert bm.files.extension(entry.name) == "jsonl"
+            }
+        }
+        assert failures > 0u64 && successes > 0u64
+
+        // Tape-drawn fault injection mixes EIO and ENOSPC across trials.
+        for i in 0..12u64 {
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+            let c = bm.dst.sim_client("/fault")
+            bm.dst.write_text("/fault/spool/0000-old.jsonl", bm.dst.OLD_SPOOL)?
+            std.sim.Env.disk_faults_from_tape(5, 400)
+            let b = bm.dst.batch("s-tape", ["tape-${i}-${seed}"])
+            let failed: bool = try { c.spool(move b)?; false } catch { bm.Error { .. } => true }
+            assert std.sys.Fs.read_text("/fault/spool/0000-old.jsonl")? == bm.dst.OLD_SPOOL
+            let .Some(batches) = bm.dst.queued_batches(c)? else { assert false; return }
+            let new_count: u64 = 0
+            for batch in batches {
+                for e in batch.events {
+                    if e.dedupe_key is .Some(k) && k.starts_with("tape-") { new_count += 1u64 }
+                }
+            }
+            if failed {
+                assert new_count == 0u64
+            } else {
+                assert new_count == 1u64
+            }
+        }
+    }
+}
+
+test "DST: sealed spool framing property round-trips and rejects torn or malformed bytes" {
+    verify.property(seed: 101, trials: 250, name: "sealed_spool_framing") { mut t =>
+        let sid = "s-${t.pick(1000)}"
+        let key = "k-${t.pick(10000)}"
+        let text = t.ascii(24)
+        let s = bm.Session { id: sid.clone(), host: "h", agent: "claude", project: "p", cwd: "/w/p", branch: "main", title: text.clone() }
+        let e = bm.Event { session_id: sid.clone(), kind: "user_message", content: text.clone(), role: "user", ts_ms: .Some(7), dedupe_key: .Some(key.clone()) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"session\":")
+        s.encode(mut out)
+        out.push_str("}\n{\"event\":")
+        e.encode(mut out)
+        out.push_str("}\n")
+        let all = out.view_of()
+        let decoded = bm.dst.parse_sealed(all)
+        if decoded is .None { return false }
+        let .Some(b) = decoded else { return false }
+        if b.events.len() != 1u64 || b.sessions.len() != 1u64 { return false }
+        if b.events[0].dedupe_key != .Some(key.clone()) || b.events[0].content != text || b.sessions[0].id != sid { return false }
+
+        // Truncating strictly inside a JSON line is torn framing. A cut on either side of the
+        // line's trailing newline leaves whole JSON lines, which the line reader accepts.
+        let cut = 1u64 + t.pick(out.len() - 1u64)
+        let complete = all[cut - 1u64] == '\n' || all[cut] == '\n'
+        if !complete && bm.dst.parse_sealed(all[0..cut]) is .Some(_) { return false }
+
+        // Empty and structurally wrong payloads are rejected.
+        if bm.dst.parse_sealed([]) is .Some(_) { return false }
+        if bm.dst.parse_sealed(std.bytes.of_str("{}\n")) is .Some(_) { return false }
+        if bm.dst.parse_sealed(std.bytes.of_str("{\"event\":{}}\n")) is .Some(_) { return false }
+        if bm.dst.parse_sealed(std.bytes.of_str("{\"unknown\":1}\n")) is .Some(_) { return false }
+        let junk = t.ascii(10)
+        if bm.dst.parse_sealed(std.bytes.of_str("{${junk}}\n")) is .Some(_) { return false }
+        true
+    }
+}
+
+test "DST: seeded sealed spool framing round-trip and torn-prefix rejection" (seed: u64, mut t: std.Tape) {
+    let salt = "seed-${seed}"
+    let s = bm.Session { id: "s-${salt}", host: "sim-host", agent: "claude", project: "p", cwd: "/w/p", branch: "main", title: t.ascii(10) }
+    let e = bm.Event { session_id: s.id.clone(), kind: "assistant_message", content: "${salt}:${t.ascii(20)}", role: "assistant", ts_ms: .Some(seed.to_i64()), dedupe_key: .Some("${salt}:key") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"session\":")
+    s.encode(mut out)
+    out.push_str("}\n{\"event\":")
+    e.encode(mut out)
+    out.push_str("}\n")
+    let all = out.view_of()
+    let .Some(b) = bm.dst.parse_sealed(all) else { assert false; return }
+    assert b.events.len() == 1u64 && b.events[0].content == e.content && b.events[0].dedupe_key == e.dedupe_key
+    // Sampled byte cuts strictly inside a JSON line must make the framing undecodable.
+    let checked: u64 = 0
+    let step = 17u64 + t.pick(17)
+    for cut in 1..out.len() {
+        if (cut - 1u64) % step != 0u64 { continue }
+        if all[cut - 1u64] == '\n' || all[cut] == '\n' { continue }
+        assert bm.dst.parse_sealed(all[0..cut]) is .None
+        checked += 1u64
+    }
+    assert checked > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Multi-client fleet sync & partition model (exhaustive verify.Model)
+// ---------------------------------------------------------------------------
+
+test "DST: fleet sync model proves safety invariants exhaustively" {
+    let sp = verify.spec<bm.dst.FleetModel, bm.dst.FleetState, bm.dst.FleetAct>(bm.dst.FleetModel { bug: bm.dst.FleetBug.Sound })
+    let space = sp.explore(.{ name: "fleet_sync_sound", deadlock: false })
+    assert verify.Space.states_len(space) > 1u64
+    assert verify.Space.is_exhausted(space)
+    assert verify.Space.generated_edges(space) > 0u64
+}
+
+test "DST: fleet sync mutants are caught by verify.breaks" {
+    let checks: Vec<verify.BreakVerdict> = []
+    let mutants: Vec<(str, bm.dst.FleetBug)> = [
+        ("delete_spool_before_ack", bm.dst.FleetBug.DeleteBeforeAck),
+        ("ack_without_server_insert", bm.dst.FleetBug.AckWithoutServer),
+        ("non_idempotent_replay", bm.dst.FleetBug.NonIdempotentReplay),
+        ("drop_spool_on_partition", bm.dst.FleetBug.DropSpoolOnPartition),
+    ]
+    for (name, bug) in mutants {
+        let proof = verify.spec<bm.dst.FleetModel, bm.dst.FleetState, bm.dst.FleetAct>(bm.dst.FleetModel { bug: bug })
+            .try_explore(.{ name: "fleet_sync_mutant_${name}" }).verdict
+        checks.push(verify.breaks(name, proof, .{}))
+    }
+    verify.assert_all_break(checks)
+}
+
+test "DST: dedupe key model rejects empty keys and catches accepting them" {
+    let sound = verify.spec<bm.dst.DedupeModel, bm.dst.DedupeState, bm.dst.DedupeAct>(bm.dst.DedupeModel { bug: bm.dst.DedupeBug.Sound })
+        .explore(.{ name: "dedupe_sound" })
+    assert verify.Space.is_exhausted(sound)
+    let bug_proof = verify.spec<bm.dst.DedupeModel, bm.dst.DedupeState, bm.dst.DedupeAct>(bm.dst.DedupeModel { bug: bm.dst.DedupeBug.AcceptEmptyDedupeKey })
+        .try_explore(.{ name: "dedupe_mutant" }).verdict
+    verify.breaks("accept_empty_dedupe_key", bug_proof, .{}).assert_caught()
+}
+
+test "DST: cursor ordering model proves cursor never advances past sealed spool" {
+    let sound = verify.spec<bm.dst.CursorModel, bm.dst.CursorState, bm.dst.CursorAct>(bm.dst.CursorModel { bug: bm.dst.CursorBug.Sound })
+        .explore(.{ name: "cursor_sound" })
+    assert verify.Space.is_exhausted(sound)
+    let bug_proof = verify.spec<bm.dst.CursorModel, bm.dst.CursorState, bm.dst.CursorAct>(bm.dst.CursorModel { bug: bm.dst.CursorBug.AdvanceBeforeSpool })
+        .try_explore(.{ name: "cursor_mutant" }).verdict
+    verify.breaks("cursor_advances_before_spool", bug_proof, .{}).assert_caught()
+}
+
+test "DST: verify.simulate catches randomized non-idempotent replay and emits a bt1_ token" {
+    let mutant_proof = verify.simulate("fleet_sim_replay", .{ seed: 7u64, trials: 64u64, max_steps: 48u64 }, { mut t, mut rt =>
+        let _ = rt
+        let s = bm.dst.FleetState {}
+        for c in 0..2u8 {
+            for k in 0..2u8 {
+                let spool = bm.dst.FleetAct.Spool { client: c, key: k }
+                s = bm.dst.fleet_apply(s, spool, bm.dst.FleetBug.NonIdempotentReplay)
+                if bm.dst.fleet_violation(s) is .Some(why) {
+                    return verify.Check.fail("state", verify.FailureKind.Custom(why), "spool invariant broken")
+                }
+                // Duplicate resends: with XOR replay the key is removed on the second Send.
+                let sends = if t.pick(2u64) == 0u64 { 2u64 } else { 4u64 }
+                for _ in 0..sends {
+                    s = bm.dst.fleet_apply(s, bm.dst.FleetAct.Send { client: c, key: k }, bm.dst.FleetBug.NonIdempotentReplay)
+                    if bm.dst.fleet_violation(s) is .Some(why) {
+                        return verify.Check.fail("state", verify.FailureKind.Custom(why), "send invariant broken")
+                    }
+                }
+                s = bm.dst.fleet_apply(s, bm.dst.FleetAct.Ack { client: c, key: k }, bm.dst.FleetBug.NonIdempotentReplay)
+                if bm.dst.fleet_violation(s) is .Some(why) {
+                    return verify.Check.fail("state", verify.FailureKind.Custom(why), "ack invariant broken")
+                }
+                s = bm.dst.fleet_apply(s, bm.dst.FleetAct.DupAck { client: c, key: k }, bm.dst.FleetBug.NonIdempotentReplay)
+                if bm.dst.fleet_violation(s) is .Some(why) {
+                    return verify.Check.fail("state", verify.FailureKind.Custom(why), "dup ack invariant broken")
+                }
+            }
+        }
+        s = bm.dst.fleet_apply(s, bm.dst.FleetAct.Replicate, bm.dst.FleetBug.NonIdempotentReplay)
+        if bm.dst.fleet_violation(s) is .Some(why) {
+            return verify.Check.fail("state", verify.FailureKind.Custom(why), "replica invariant broken")
+        }
+        verify.Check.Pass
+    })
+    assert mutant_proof is verify.Proof.Violated { .. }
+    let token: Option<str> = mutant_proof.token()
+    assert token is .Some(_)
+    let .Some(tok) = token else { assert false; return }
+    let decoded: std.tape.Replay = std.tape.decode_token(tok)?
+    assert decoded.suite == "fleet_sim_replay" && decoded.draws.len() > 0u64
+    verify.breaks("sim_non_idempotent_replay", mutant_proof, .{}).assert_caught()
+
+    // The same simulation over the sound protocol passes every randomized trial.
+    verify.simulate("fleet_sim_sound", .{ seed: 7u64, trials: 64u64, max_steps: 48u64 }, { mut t, mut rt =>
+        let _ = rt
+        let s = bm.dst.FleetState {}
+        for c in 0..2u8 {
+            for k in 0..2u8 {
+                s = bm.dst.fleet_apply(s, bm.dst.FleetAct.Spool { client: c, key: k }, bm.dst.FleetBug.Sound)
+                let sends = 1u64 + t.pick(3u64)
+                for _ in 0..sends {
+                    s = bm.dst.fleet_apply(s, bm.dst.FleetAct.Send { client: c, key: k }, bm.dst.FleetBug.Sound)
+                }
+                s = bm.dst.fleet_apply(s, bm.dst.FleetAct.Ack { client: c, key: k }, bm.dst.FleetBug.Sound)
+                s = bm.dst.fleet_apply(s, bm.dst.FleetAct.DupAck { client: c, key: k }, bm.dst.FleetBug.Sound)
+                if bm.dst.fleet_violation(s) is .Some(why) {
+                    return verify.Check.fail("state", verify.FailureKind.Custom(why), "sound protocol invariant broken")
+                }
+            }
+        }
+        s = bm.dst.fleet_apply(s, bm.dst.FleetAct.Replicate, bm.dst.FleetBug.Sound)
+        if bm.dst.fleet_violation(s) is .Some(why) {
+            return verify.Check.fail("state", verify.FailureKind.Custom(why), "sound replica invariant broken")
+        }
+        verify.Check.Pass
+    }).assert_ok()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Backfill & cursor state machine (SimFs + SimClock + std.Tape)
+// ---------------------------------------------------------------------------
+
+test "DST: backfill tail handles appends, limits, corrupt lines, truncations and rewrites" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(seed)
+        std.sim.ClockCtrl.set_step(1 + t.pick(1000))
+        let c = bm.dst.sim_client("/c")
+        let path = "/home/.claude/projects/p/t.jsonl"
+        let marks_path = "/state/backfill-state.json"
+        let salt = "s${seed}"
+        let first = "first-${salt}"
+        let line1 = "{\"type\":\"user\",\"sessionId\":\"sess-${salt}\",\"cwd\":\"/work/p\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"${first}\"}}\n"
+        let line2 = "{\"type\":\"assistant\",\"sessionId\":\"sess-${salt}\",\"cwd\":\"/work/p\",\"message\":{\"role\":\"assistant\",\"content\":\"second-${salt}\"}}\n"
+        let line3 = "{\"type\":\"assistant\",\"sessionId\":\"sess-${salt}\",\"cwd\":\"/work/p\",\"message\":{\"role\":\"assistant\",\"content\":\"third-${salt}\"}}\n"
+        let line4 = "{\"type\":\"user\",\"sessionId\":\"sess-${salt}\",\"cwd\":\"/work/p\",\"ts_ms\":1767225660000,\"message\":{\"role\":\"user\",\"content\":\"fourth-${salt}\"}}\n"
+        let ts0: i64 = 1767225600000
+
+        bm.dst.write_text(path, line1)?
+        assert bm.backfill.tail(c, "claude", path, .None, marks_path, .None, false)? == 1u64
+        let ev1 = bm.dst.spooled_events(c)?
+        assert ev1.len() == 1u64 && ev1[0].content == first && ev1[0].ts_ms == .Some(ts0)
+        assert ev1[0].session_id == "sess-${salt}"
+        let key1 = ev1[0].dedupe_key ?? ""
+        assert !key1.is_empty()
+        // Nothing new: the mark offset stops the importer from re-spooling.
+        assert bm.backfill.tail(c, "claude", path, .None, marks_path, .None, false)? == 0u64
+        assert bm.dst.spooled_events(c)?.len() == 1u64
+
+        // Append lines 2..4 (line 2 has no timestamp; inherits from the previous record).
+        bm.dst.write_text(path, "${line1}${line2}${line3}${line4}")?
+        assert bm.backfill.tail(c, "claude", path, .None, marks_path, .Some(1u64), false)? == 1u64
+        let ev2 = bm.dst.spooled_events(c)?
+        assert ev2.len() == 2u64 && ev2[1].content == "second-${salt}" && ev2[1].ts_ms == .Some(ts0)
+        assert bm.backfill.tail(c, "claude", path, .None, marks_path, .None, false)? == 2u64
+        let ev4 = bm.dst.spooled_events(c)?
+        assert ev4.len() == 4u64
+        assert ev4[2].content == "third-${salt}" && ev4[2].ts_ms == .Some(ts0)
+        assert ev4[3].content == "fourth-${salt}" && ev4[3].ts_ms == .Some(1767225660000)
+
+        // Corrupt JSON line is preserved verbatim as an unparsed system_note, not dropped.
+        let raw_bad = "not-json-${salt}"
+        bm.dst.write_text(path, "${line1}${line2}${line3}${line4}${raw_bad}\n")?
+        assert bm.backfill.tail(c, "claude", path, .None, marks_path, .None, false)? == 1u64
+        let ev5 = bm.dst.spooled_events(c)?
+        assert ev5.len() == 5u64 && ev5[4].kind == "system_note" && ev5[4].content.contains(raw_bad)
+
+        // A trailing partial line is not consumed until its newline arrives.
+        let partial_head = "{\"type\":\"user\",\"sessionId\":\"sess-${salt}\",\"message\":{\"role\":\"user\",\"content\":\"partial-${salt}"
+        let prefix = "${line1}${line2}${line3}${line4}${raw_bad}\n"
+        bm.dst.write_text(path, "${prefix}${partial_head}")?
+        assert bm.backfill.tail(c, "claude", path, .None, marks_path, .None, false)? == 0u64
+        assert bm.dst.spooled_events(c)?.len() == 5u64
+        bm.dst.write_text(path, "${prefix}${partial_head}\"}}\n")?
+        assert bm.backfill.tail(c, "claude", path, .None, marks_path, .None, false)? == 1u64
+        let ev6 = bm.dst.spooled_events(c)?
+        assert ev6.len() == 6u64 && ev6[5].content == "partial-${salt}"
+
+        // Truncation resets the offset (mark.offset > length) and re-reads from zero with the
+        // same deterministic dedupe key for the unchanged first line.
+        bm.dst.write_text(path, line1)?
+        assert bm.backfill.tail(c, "claude", path, .None, marks_path, .None, false)? == 1u64
+        let ev7 = bm.dst.spooled_events(c)?
+        assert ev7.len() == 7u64 && ev7[6].content == first && ev7[6].dedupe_key == .Some(key1.clone())
+
+        // Rewriting the first line changes first_hash: the importer resets and emits new keys.
+        let line1b = "{\"type\":\"user\",\"sessionId\":\"sess-${salt}\",\"cwd\":\"/work/p\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"rewritten-${salt}\"}}\n"
+        bm.dst.write_text(path, line1b)?
+        assert bm.backfill.tail(c, "claude", path, .None, marks_path, .None, false)? == 1u64
+        let ev8 = bm.dst.spooled_events(c)?
+        assert ev8.len() == 8u64 && ev8[7].content == "rewritten-${salt}"
+        assert ev8[7].dedupe_key != .Some(key1.clone())
+
+        // Truncating to empty yields nothing; the next non-empty file resets the mark by hash.
+        bm.dst.write_text(path, "")?
+        assert bm.backfill.tail(c, "claude", path, .None, marks_path, .None, false)? == 0u64
+        let fresh = "{\"type\":\"user\",\"sessionId\":\"sess-fresh-${salt}\",\"cwd\":\"/work/p\",\"timestamp\":\"2026-01-02T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"fresh-${salt}\"}}\n"
+        let line5 = "{\"type\":\"assistant\",\"sessionId\":\"sess-fresh-${salt}\",\"cwd\":\"/work/p\",\"timestamp\":\"2026-01-02T00:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":\"fifth-${salt}\"}}\n"
+        bm.dst.write_text(path, "${fresh}${line5}")?
+
+        // A replay mark file is independent of the normal marks: it reads the whole history
+        // again with the same dedupe keys while the normal run reads only what is new.
+        let replay_marks = "/state/backfill-replay-${bm.files.sha256("nightly")}.json"
+        assert bm.backfill.tail(c, "claude", path, .None, replay_marks, .None, false)? == 2u64
+        let replay_ev = bm.dst.spooled_events(c)?
+        assert replay_ev.len() == 10u64 && replay_ev[8].content == "fresh-${salt}" && replay_ev[9].content == "fifth-${salt}"
+        assert bm.backfill.tail(c, "claude", path, .None, marks_path, .None, false)? == 2u64
+        assert bm.backfill.tail(c, "claude", path, .None, replay_marks, .None, false)? == 0u64
+        let ev_all = bm.dst.spooled_events(c)?
+        assert ev_all.len() == 12u64
+        // Both the replay marks and the reset normal marks read these records from offset 0,
+        // so they produce identical dedupe keys (server dedupe makes the retry harmless).
+        assert ev_all[8].dedupe_key == ev_all[10].dedupe_key && ev_all[9].dedupe_key == ev_all[11].dedupe_key
+    }
+}
+
+test "DST: jcode snapshot revisions re-read changed history with stable message-id keys" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(seed)
+        std.sim.ClockCtrl.set_step(1 + t.pick(1000))
+        let c = bm.dst.sim_client("/jc")
+        let path = "/home/.jcode/sessions/s1.json"
+        let marks = "/state/jcode-marks.json"
+        let salt = "j${seed}"
+        let ts: i64 = 1_767_225_600_000
+        let m1 = bm.dst.jcode_msg("m1", "user", "hello-${salt}", ts)
+        let m2 = bm.dst.jcode_msg("m2", "assistant", "world-${salt}", ts + 1000i64)
+        let m3 = bm.dst.jcode_msg("m3", "user", "third-${salt}", ts + 2000i64)
+
+        bm.dst.write_text(path, bm.dst.jcode_json("j1", [m1.clone(), m2.clone()]))?
+        assert bm.jcode.collect(c, path, marks, 100u64, false)? == 2u64
+        let evs1 = bm.dst.spooled_events(c)?
+        assert evs1.len() == 2u64 && evs1[0].content == "hello-${salt}" && evs1[1].content == "world-${salt}"
+        assert evs1[0].session_id == "j1" && evs1[0].kind == "user_message" && evs1[1].kind == "assistant_message"
+        let key_m1 = evs1[0].dedupe_key ?? ""
+        let key_m2 = evs1[1].dedupe_key ?? ""
+        assert !key_m1.is_empty() && !key_m2.is_empty() && key_m1 != key_m2
+        // Unchanged snapshot is skipped by the whole-file hash.
+        assert bm.jcode.collect(c, path, marks, 100u64, false)? == 0u64
+        assert c.queued()?.len() == 1u64
+
+        // Appending m3 is an incremental revision: only the new message is read.
+        bm.dst.write_text(path, bm.dst.jcode_json("j1", [m1.clone(), m2.clone(), m3.clone()]))?
+        assert bm.jcode.collect(c, path, marks, 100u64, false)? == 1u64
+        let evs2 = bm.dst.spooled_events(c)?
+        assert evs2.len() == 3u64 && evs2[2].content == "third-${salt}"
+        assert evs2[0].dedupe_key == .Some(key_m1.clone()) && evs2[1].dedupe_key == .Some(key_m2.clone())
+        let key_m3 = evs2[2].dedupe_key ?? ""
+        assert !key_m3.is_empty() && key_m3 != key_m2 && key_m3 != key_m1
+
+        // Rewriting an earlier message breaks the prefix chain: all messages are read again.
+        // Unchanged m2/m3 keep the same keys (server dedupe); m1's new text gets a new key.
+        let m1b = bm.dst.jcode_msg("m1", "user", "hello-rewritten-${salt}", ts + 10i64)
+        bm.dst.write_text(path, bm.dst.jcode_json("j1", [m1b.clone(), m2.clone(), m3.clone()]))?
+        assert bm.jcode.collect(c, path, marks, 100u64, false)? == 3u64
+        let evs3 = bm.dst.spooled_events(c)?
+        assert evs3.len() == 6u64
+        assert evs3[3].content == "hello-rewritten-${salt}"
+        assert evs3[4].dedupe_key == .Some(key_m2.clone()) && evs3[5].dedupe_key == .Some(key_m3.clone())
+        assert evs3[3].dedupe_key != .Some(key_m1.clone())
+
+        // Changing the session id changes every event's session while keys stay text-based.
+        bm.dst.write_text(path, bm.dst.jcode_json("j2", [m1b.clone(), m2.clone(), m3.clone()]))?
+        assert bm.jcode.collect(c, path, marks, 100u64, false)? == 3u64
+        let evs4 = bm.dst.spooled_events(c)?
+        assert evs4.len() == 9u64
+        for i in 6..9u64 { assert evs4[i].session_id == "j2" }
+        assert evs4[6].dedupe_key != .Some(key_m1.clone())
+
+        // Dry run reads messages without spooling or writing marks.
+        let dry_marks = "/state/jcode-dry.json"
+        let before_files = c.queued()?.len()
+        assert bm.jcode.collect(c, path, dry_marks, 100u64, true)? == 3u64
+        assert c.queued()?.len() == before_files && !std.sys.Fs.exists(dry_marks)?
+
+        // Limit stops mid-snapshot; the next call resumes from the saved offset.
+        let path2 = "/home/.jcode/sessions/s2.json"
+        let marks2 = "/state/jcode-marks2.json"
+        bm.dst.write_text(path2, bm.dst.jcode_json("j3", [bm.dst.jcode_msg("a", "user", "a-${salt}", ts), bm.dst.jcode_msg("b", "assistant", "b-${salt}", ts + 1i64)]))?
+        assert bm.jcode.collect(c, path2, marks2, 1u64, false)? == 1u64
+        assert bm.jcode.collect(c, path2, marks2, 1u64, false)? == 1u64
+        assert bm.jcode.collect(c, path2, marks2, 1u64, false)? == 0u64
+
+        // Missing session id is a hard error, not a silent skip.
+        let path3 = "/home/.jcode/sessions/bad.json"
+        bm.dst.write_text(path3, "{\"messages\":[]}")?
+        let failed: bool = try { let _ = bm.jcode.collect(c, path3, "/state/jcode-marks3.json", 10u64, false)?; false } catch { bm.Error { .. } => true }
+        assert failed
+    }
+}
+
+test "DST: backfill record parsing properties for Claude, Codex and shared time/path helpers" {
+    verify.property(seed: 2026, trials: 160, name: "backfill_record_parsing") { mut t =>
+        let text = "msg-${t.pick(10000)}"
+        let tool = "tool-${t.pick(100)}"
+        let ms: i64 = 1_600_000_000_000i64 + t.uint_span(0u64, 1_000_000u64).to_i64()
+
+        // Claude assistant record with text + tool_use content parts.
+        let claude = bm.json.obj([
+            ("type", bm.json.s("assistant")),
+            ("sessionId", bm.json.s("sess-claude")),
+            ("cwd", bm.json.s("/w/proj")),
+            ("timestamp", bm.json.int(ms)),
+            ("message", bm.json.obj([
+                ("role", bm.json.s("assistant")),
+                ("content", bm.json.list([
+                    bm.json.obj([("type", bm.json.s("text")), ("text", bm.json.s(text))]),
+                    bm.json.obj([("type", bm.json.s("tool_use")), ("name", bm.json.s(tool)), ("input", bm.json.obj([]))]),
+                ])),
+            ])),
+        ])
+        let s1 = bm.Session { id: "", agent: "claude" }
+        let ev1 = (try { bm.backfill.parse_record(mut s1, claude.clone(), "origin-a")? } catch { bm.Error { .. } => [] })
+        if s1.id != "sess-claude" || s1.project != "proj" || s1.started_at != .Some(ms) { return false }
+        if ev1.len() != 2u64 { return false }
+        if ev1[0].kind != "assistant_message" || ev1[0].content != text || ev1[0].session_id != "sess-claude" { return false }
+        if ev1[1].kind != "tool_call" || ev1[1].tool_name != tool || ev1[1].role != "assistant" { return false }
+        let k0 = ev1[0].dedupe_key ?? ""
+        let k1 = ev1[1].dedupe_key ?? ""
+        if k0.is_empty() || k1.is_empty() || k0 == k1 { return false }
+        // Deterministic dedupe keys; differing origin breaks the key.
+        let s2 = bm.Session { id: "", agent: "claude" }
+        let ev2 = (try { bm.backfill.parse_record(mut s2, claude.clone(), "origin-a")? } catch { bm.Error { .. } => [] })
+        if ev2.len() != 2u64 || ev2[0].dedupe_key != .Some(k0.clone()) || ev2[1].dedupe_key != .Some(k1.clone()) { return false }
+        let s3 = bm.Session { id: "", agent: "claude" }
+        let ev3 = (try { bm.backfill.parse_record(mut s3, claude, "origin-b")? } catch { bm.Error { .. } => [] })
+        if ev3.len() != 2u64 || ev3[0].dedupe_key == .Some(k0.clone()) { return false }
+
+        // Claude subagent sidechain record.
+        let side = bm.json.obj([
+            ("type", bm.json.s("user")), ("isSidechain", bm.json.bool(true)), ("agentId", bm.json.s("a1")),
+            ("sessionId", bm.json.s("parent")), ("timestamp", bm.json.int(ms)),
+            ("message", bm.json.obj([("role", bm.json.s("user")), ("content", bm.json.s(text))])),
+        ])
+        let s4 = bm.Session { id: "", agent: "claude" }
+        let ev4 = (try { bm.backfill.parse_record(mut s4, side, "origin")? } catch { bm.Error { .. } => [] })
+        if s4.id != "parent:agent-a1" || ev4.len() != 1u64 || ev4[0].session_id != "parent:agent-a1" { return false }
+        if ev4[0].kind != "user_message" || ev4[0].content != text { return false }
+
+        // Codex session_meta header sets id, project, branch.
+        let meta = bm.json.obj([
+            ("type", bm.json.s("session_meta")), ("timestamp", bm.json.int(ms)),
+            ("payload", bm.json.obj([
+                ("id", bm.json.s("cx-${tool}")), ("cwd", bm.json.s("/w/codex")),
+                ("git", bm.json.obj([("branch", bm.json.s("dev"))])),
+            ])),
+        ])
+        let cs = bm.Session { id: "", agent: "codex" }
+        let mevs = (try { bm.backfill.parse_record(mut cs, meta, "origin")? } catch { bm.Error { .. } => [] })
+        if cs.id != "cx-${tool}" || cs.project != "codex" || cs.branch != "dev" || cs.started_at != .Some(ms) || mevs.len() != 1u64 { return false }
+
+        // Codex response_item tool call and tool output.
+        let call = bm.json.obj([
+            ("type", bm.json.s("response_item")), ("timestamp", bm.json.int(ms)),
+            ("payload", bm.json.obj([
+                ("type", bm.json.s("function_call")), ("name", bm.json.s(tool)), ("arguments", bm.json.s("{}")),
+            ])),
+        ])
+        let cs2 = bm.Session { id: "cx", agent: "codex" }
+        let cevs = (try { bm.backfill.parse_record(mut cs2, call, "origin")? } catch { bm.Error { .. } => [] })
+        if cevs.len() != 1u64 || cevs[0].kind != "tool_call" || cevs[0].tool_name != tool || cevs[0].role != "assistant" { return false }
+        let out = bm.json.obj([
+            ("type", bm.json.s("response_item")), ("timestamp", bm.json.int(ms)),
+            ("payload", bm.json.obj([("type", bm.json.s("function_call_output")), ("output", bm.json.s(text))])),
+        ])
+        let cs3 = bm.Session { id: "cx", agent: "codex" }
+        let oevs = (try { bm.backfill.parse_record(mut cs3, out, "origin")? } catch { bm.Error { .. } => [] })
+        if oevs.len() != 1u64 || oevs[0].kind != "tool_result" || oevs[0].role != "tool" || oevs[0].content != text { return false }
+
+        // Codex guardian_review replays user turns as system notes.
+        let gs = bm.Session { id: "g", agent: "codex", metadata: .Some(bm.json.obj([("thread_source", bm.json.s("guardian_review"))])) }
+        let urec = bm.json.obj([
+            ("type", bm.json.s("response_item")), ("timestamp", bm.json.int(ms)),
+            ("payload", bm.json.obj([("type", bm.json.s("user_message")), ("message", bm.json.s(text))])),
+        ])
+        let gevs = (try { bm.backfill.parse_record(mut gs, urec, "origin")? } catch { bm.Error { .. } => [] })
+        if gevs.len() != 1u64 || gevs[0].kind != "system_note" || gevs[0].content != text { return false }
+
+        // Shared role kind mapping.
+        if bm.backfill.role_kind("user") != "user_message" || bm.backfill.role_kind("assistant") != "assistant_message" { return false }
+        if bm.backfill.role_kind("tool") != "tool_result" || bm.backfill.role_kind("toolResult") != "tool_result" || bm.backfill.role_kind("weird") != "system_note" { return false }
+        true
+    }
+}
+
+test "DST: backfill time and archived codex origin properties" {
+    verify.property(seed: 77, trials: 120, name: "backfill_time_and_origin") { mut t =>
+        let sec = 1_000_000_000u64 + t.uint_span(0u64, 8_000_000_000u64)
+        let sec_i: i64 = sec.to_i64()
+        let ms_i: i64 = sec.to_i64() * 1000i64 + t.uint_span(0u64, 999u64).to_i64()
+        if bm.backfill.time_ms(bm.json.int(sec_i)) != .Some(sec_i * 1000i64) { return false }
+        if bm.backfill.time_ms(bm.json.int(ms_i)) != .Some(ms_i) { return false }
+        if bm.backfill.time_ms(bm.json.s("${sec_i}")) != .Some(sec_i * 1000i64) { return false }
+        if bm.backfill.time_ms(bm.json.s("2026-01-01T00:00:00Z")) != .Some(1_767_225_600_000i64) { return false }
+        if bm.backfill.time_ms(bm.json.int(42)) is .Some(_) { return false }
+        if bm.backfill.time_ms(bm.json.int(99_999_999_999_999i64)) is .Some(_) { return false }
+        if bm.backfill.time_ms(bm.json.s("not-a-time")) is .Some(_) { return false }
+        if bm.backfill.time_ms(bm.json.null()) is .Some(_) { return false }
+
+        let day = t.pick(28u64) + 1u64
+        let dd = if day < 10u64 { "0${day}" } else { "${day}" }
+        let mm = t.pick(12u64) + 1u64
+        let month = if mm < 10u64 { "0${mm}" } else { "${mm}" }
+        let stamp = "2026-${month}-${dd}T12-34-56"
+        let name = "rollout-${stamp}-${t.pick(10000)}.jsonl"
+        let archived = bm.files.join("/home/u/.codex/archived_sessions", name)
+        let want_dir = bm.files.join("/home/u/.codex/sessions", "2026")
+        let want_dir2 = bm.files.join(want_dir, month)
+        let want_dir3 = bm.files.join(want_dir2, dd)
+        let want = bm.files.join(want_dir3, name)
+        if bm.backfill.origin_path("codex", archived) != want { return false }
+        // Only archived codex rollout names are rewritten; other sources/paths stay as spelled.
+        if bm.backfill.origin_path("claude", archived) != archived { return false }
+        let other = bm.files.join("/home/u/.codex/sessions", name)
+        if bm.backfill.origin_path("codex", other) != other { return false }
+        if bm.backfill.project("/work/demo/") != "demo" || bm.backfill.project("demo") != "demo" { return false }
+        true
+    }
+}
+
+// Exercise the production request reader without a server task or a native peer_addr call.
+// EOF before the declared length is Stop.Gone, distinct from a protocol refusal.
+priv fn simulated_request(payload: str) -> (u16, str) needs { Sockets } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(8420)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move client)
+    let conn = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    std.sys.Net.send(client, payload)?
+    std.sys.Net.shutdown_write(client)?
+    let ready = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut ready) }
+    std.sys.Poll.register_fd(mut ready, conn.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
+    let line = Line { rx: std.bytes.Bytes.new(), until: std.sys.Clock.now() + READ_MS * 1_000_000 }
+    let head = false
+    try {
+        let req = read(conn, mut ready, mut line, .None, mut head)?
+        (200u16, move req.body)
+    } catch {
+        Stop.Gone => (0u16, ""),
+        Stop.Refuse { status } => (status, ""),
+        Stop.Io { e } => fail e,
+    }
+}
+
+test "DST: chunk delimiters, malformed headers, EOF and request limits" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.os.Libc } {
+        std.sim.Env.seed(seed)
+        let head = "POST / HTTP/1.1\r\nHost: localhost\r\n"
+        let chunks = "${head}Transfer-Encoding: chunked\r\n\r\n"
+        let n = 1u64 + t.pick(9)
+        let body = std.text.repeat("a", n)
+        let part = "${chunks}${n};a=b\r\n${body}"
+        let ok = simulated_request("${part}\r\n1\r\nx\r\n0\r\nX-End: yes\r\n\r\n")?
+        assert ok.0 == 200 && ok.1 == "${body}x"
+        assert simulated_request("${part}XX0\r\n\r\n")?.0 == 400
+        assert simulated_request("${part}\r\n0\r\n")?.0 == 0
+        assert simulated_request("${head}Content-Length: bad\r\n\r\n")?.0 == 400
+        assert simulated_request("${head}Content-Length: ${MAX_BODY}\r\n\r\n${body}")?.0 == 0
+        assert simulated_request("${head}Content-Length: ${MAX_BODY + 1}\r\n\r\n")?.0 == 413
+        assert simulated_request("${chunks}8000001\r\n")?.0 == 413
+    }
+}
+
+test "DST: proxy targets preserve queries containing slashes" {
+    verify.property(seed: 90, trials: 64, name: "origin_form") { mut t =>
+        let path = "/v1/${t.pick(100)}?next=http://example/${t.pick(100)}"
+        origin_form("Http://host${path}") == path && origin_form(path) == path &&
+            origin_form("http://host?next=${path}") == "/?next=${path}"
+    }
+}
+
+// Supply rows at the SQLite boundary. SimFs cannot intercept C SQLite.
+test "DST: OpenCode parts replay consistently in both row layouts" (seed: u64, mut t: std.Tape) {
+    let c = bm.dst.sim_client("/o")
+    let text = "value-${t.pick(10000)}"
+    for new in [false, true] {
+        let data = if new { "{\"text\":\"${text}\"}" } else { "{\"type\":\"text\",\"text\":\"${text}\"}" }
+        let row: Vec<bm.sqlite.Val> = [
+            bm.sqlite.int(seed.to_i64()), bm.sqlite.text("p:1"), bm.sqlite.text(data), bm.sqlite.text("sid"),
+            bm.sqlite.text("/work/project"), bm.sqlite.text("title"), bm.sqlite.int(1234), bm.sqlite.text("user"),
+            if new { bm.sqlite.text("text") } else { .Null },
+        ]
+        let b = bm.Batch {}
+        for _ in 0..2u64 { bm.opencode.read_row(c, row, new, mut b)? }
+        assert b.sessions[0].project == "project" && b.events.len() == 2
+        assert b.events[0].content == text && b.events[0].kind == "user_message"
+        assert b.events[0].dedupe_key is .Some(_) && b.events[0].dedupe_key == b.events[1].dedupe_key
+    }
+}
+
+// Queue one file per key on each client. Deliver in tape order and lose the first
+// response after commit. The model owns commit/replication, SimDisk owns the files.
+test "DST: partitioned HTTP flush retries converge despite skew and duplicate commits" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.os.Libc } {
+        std.sim.Env.seed(seed)
+        let server = std.sim.Endpoint.loopback(8420)
+        let clients = std.sim.Endpoint.any()
+        std.sim.Env.partition_both(clients, server)
+        let s = bm.dst.FleetState {}
+        let sound = bm.dst.FleetBug.Sound
+        let order: Vec<u8> = [0, 1, 2, 3]
+        std.sim.ClockCtrl.set_wall_base(1000000000000)
+        for i in order {
+            let c = i / 2u8
+            let k = i % 2u8
+            let client = bm.dst.sim_client("/fleet/${c}")
+            std.sim.ClockCtrl.set_wall_skew(if c == 0 { 3000000000i64 } else { -3000000000i64 })
+            let b = bm.dst.batch("shared", ["key-${k}"])
+            client.spool(move b)?
+            s = bm.dst.fleet_apply(s, .Spool { client: c, key: k }, sound)
+            if std.sim.NetCtrl.is_partitioned(0x7f000001, 5000, 0x7f000001, 8420) {
+                s = bm.dst.fleet_apply(s, .Partition, sound)
+            }
+            s = bm.dst.fleet_apply(s, .Send { client: c, key: k }, sound)
+            assert s.server == 0 && bm.dst.fleet_violation(s) is .None
+        }
+        std.sim.Env.heal_both(clients, server)
+        assert std.sim.NetCtrl.partition_count() == 0
+        s = bm.dst.fleet_apply(s, .Heal, sound)
+        while !order.is_empty() {
+            let idx = t.pick(order.len())
+            let i = order.remove(idx)?
+            let c = i / 2u8
+            let k = i % 2u8
+            let client = bm.dst.sim_client("/fleet/${c}")
+            let found = false
+            for name in client.queued()? {
+                let path = bm.files.join(client.config.spool_dir, name)
+                let (batch, _) = bm.read_queued(path)?
+                if batch.events[0].dedupe_key != .Some("key-${k}") { continue }
+                found = true
+                let body = batch.encode()
+                for attempt in 0..2u64 {
+                    let req = simulated_request("POST /v1/events/batch HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n${body}")?
+                    assert req.0 == 200 && req.1 == body
+                    s = bm.dst.fleet_apply(s, .Send { client: c, key: k }, sound)
+                    if attempt == 0 {
+                        s = bm.dst.fleet_apply(s, .DropAck { client: c, key: k }, sound)
+                        assert std.sys.Fs.exists(path)?
+                    } else {
+                        s = bm.dst.fleet_apply(s, .Ack { client: c, key: k }, sound)
+                        assert (s.acked & bm.dst.fleet_file_bit(c.to_u64(), k.to_u64())) != 0
+                        std.sys.Fs.remove(path)?
+                    }
+                    assert bm.dst.fleet_violation(s) is .None
+                }
+            }
+            assert found
+        }
+        s = bm.dst.fleet_apply(s, .Replicate, sound)
+        assert s.server == 3 && s.standby == s.server && s.acked == 15 && s.spooled == 0
+        for c in 0..2u8 { assert bm.dst.sim_client("/fleet/${c}").queued()?.is_empty() }
+    }
+}

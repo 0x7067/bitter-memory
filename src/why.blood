@@ -49,24 +49,265 @@ struct AgentSession {
     agent: str
 }
 
-priv const PLAIN: regex.CompileOptions = regex.CompileOptions {}
-
 /// Injected instructions, attachments and secret-shaped text are not evidence of user intent.
-priv const SKIP: Option<regex.Matcher> = try regex.Matcher.compile(
-    "(?im)^\\s*(?:# (?:AGENTS\\.md instructions|Files mentioned by the user)|</?(?:instructions|environment_context|image|system-reminder|bitter-memory-l0|permissions instructions|skills_instructions|turn_aborted)\\b)|data:[^\\s,]*;base64,|[A-Za-z0-9+/=_-]{80,}|-----BEGIN [^-]*PRIVATE KEY|\\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[\\w-]{12,}|\\bbearer\\s+\\S+|://[^\\s/]+:[^\\s/]+@|(?:token|secret|password|passwd|api[_ -]?key|authorization)['\"]?\\s*[:=]",
-    PLAIN,
-)
-priv const CORRECTION: Option<regex.Matcher> = try regex.Matcher.compile(
-    "(?i)\\b(?:instead|actually|must|never|don't|do not|rather than|keep|revert)\\b",
-    PLAIN,
-)
+///
+/// These scanners implement the former `SKIP` and `CORRECTION` patterns as explicit bounded
+/// byte loops. Word boundaries are ASCII (`[A-Za-z0-9_]`), which is equal to the Unicode
+/// boundary for ASCII source and stricter around non-ASCII word characters.
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn word_boundary(bytes: [u8], at: u64) -> bool {
+    assert at <= bytes.len
+    let before = at > 0 && is_word_byte(bytes[at - 1])
+    let after = at < bytes.len && is_word_byte(bytes[at])
+    before != after
+}
+
+priv fn lower_ascii(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Whether `needle`, compared ASCII case-insensitively, starts at `at`.
+priv fn eq_ci_at(s: str, at: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if at > s.len() || nb.len > s.len() - at { return false }
+    for i in 0..nb.len {
+        if lower_ascii(s.byte(at + i)) != lower_ascii(nb[i]) { return false }
+    }
+    true
+}
+
+priv fn find_ci(s: str, needle: str, from: u64) -> Option<u64> {
+    let nb: [u8] = needle
+    if nb.len == 0 || from > s.len() || nb.len > s.len() - from { return .None }
+    let limit = s.len() - nb.len
+    let i = from
+    while i <= limit {
+        if eq_ci_at(s, i, needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The byte width of the valid UTF-8 scalar at `at`.
+priv fn char_width(s: str, at: u64) -> u64 {
+    assert at < s.len()
+    let b = s.byte(at)
+    let w = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    assert at + w <= s.len()
+    w
+}
+
+priv fn space_at(s: str, at: u64) -> bool {
+    assert at <= s.len()
+    at < s.len() && bm.text.skip_space(s, at) > at
+}
+
+priv const SKIP_TAGS: [str; 8] = [
+    "instructions", "environment_context", "image", "system-reminder", "bitter-memory-l0",
+    "permissions instructions", "skills_instructions", "turn_aborted",
+]
+
+/// `(?im)^\s*(?:# (?:AGENTS\.md instructions|Files mentioned by the user)|</?(?:...)\b)`
+priv fn skip_heading(text: str) -> bool {
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < text.len() {
+        let q = bm.text.skip_space(text, at)
+        if q < text.len() {
+            if eq_ci_at(text, q, "# agents.md instructions") || eq_ci_at(text, q, "# files mentioned by the user") { return true }
+            if text.byte(q) == '<' {
+                let r = if q + 1 < text.len() && text.byte(q + 1) == '/' { q + 2 } else { q + 1 }
+                for tag in SKIP_TAGS {
+                    if eq_ci_at(text, r, tag) && word_boundary(bytes, r + tag.len()) { return true }
+                }
+            }
+        }
+        let .Some(nl) = bm.text.find(text, "\n", q) else { break }
+        at = nl + 1
+    }
+    false
+}
+
+/// `data:[^\s,]*;base64,`
+priv fn skip_data(text: str) -> bool {
+    let seek: u64 = 0
+    while seek < text.len() {
+        let .Some(start) = find_ci(text, "data:", seek) else { break }
+        let at = start + 5
+        while at < text.len() {
+            if eq_ci_at(text, at, ";base64,") { return true }
+            if text.byte(at) == ',' || space_at(text, at) { break }
+            at += char_width(text, at)
+        }
+        seek = at
+    }
+    false
+}
+
+priv fn is_blob_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/' ||
+    b == '=' || b == '_' || b == '-'
+}
+
+/// `[A-Za-z0-9+/=_-]{80,}`
+priv fn skip_blob(text: str) -> bool {
+    let run: u64 = 0
+    for i in 0..text.len() {
+        if is_blob_byte(text.byte(i)) {
+            run += 1
+            if run >= 80 { return true }
+        } else {
+            run = 0
+        }
+    }
+    false
+}
+
+/// `-----BEGIN [^-]*PRIVATE KEY` (any case).
+priv fn skip_private_header(text: str) -> bool {
+    let seek: u64 = 0
+    while seek < text.len() {
+        let .Some(start) = find_ci(text, "-----begin ", seek) else { break }
+        let from = start + 11
+        let dash = bm.text.find(text, "-", from) ?? text.len()
+        if find_ci(text[from..dash], "private key", 0).is_some() { return true }
+        seek = dash
+    }
+    false
+}
+
+priv const SKIP_SECRET_PREFIXES: [str; 13] = [
+    "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xoxb-", "xoxa-", "xoxp-",
+    "xoxr-", "xoxs-", "AKIA",
+]
+
+priv fn secret_prefix_len(text: str, at: u64) -> u64 {
+    for prefix in SKIP_SECRET_PREFIXES {
+        if eq_ci_at(text, at, prefix) { return prefix.len() }
+    }
+    0
+}
+
+/// `\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[\w-]{12,}`
+priv fn skip_secret_tokens(text: str) -> bool {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < text.len() {
+        if word_boundary(bytes, i) {
+            let plen = secret_prefix_len(text, i)
+            if plen > 0 {
+                let from = i + plen
+                let end = from
+                while end < text.len() {
+                    let b = text.byte(end)
+                    if !(is_word_byte(b) || b == '-') { break }
+                    end += 1
+                }
+                if end - from >= 12 { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// `\bbearer\s+\S+`
+priv fn skip_bearer(text: str) -> bool {
+    let bytes: [u8] = text
+    let seek: u64 = 0
+    while seek < text.len() {
+        let .Some(p) = find_ci(text, "bearer", seek) else { break }
+        if word_boundary(bytes, p) {
+            let q = p + 6
+            let after = bm.text.skip_space(text, q)
+            if after > q && after < text.len() && bm.text.skip_space(text, after) == after { return true }
+        }
+        seek = p + 1
+    }
+    false
+}
+
+/// `://[^\s/]+:[^\s/]+@`
+priv fn skip_url_credentials(text: str) -> bool {
+    let seek: u64 = 0
+    while seek < text.len() {
+        let .Some(p) = bm.text.find(text, "://", seek) else { break }
+        let start = p + 3
+        let r = start
+        let colon = text.len()
+        while r < text.len() {
+            let b = text.byte(r)
+            if b == '/' || space_at(text, r) { break }
+            if b == ':' && r > start && colon == text.len() { colon = r }
+            if b == '@' && r > colon + 1 { return true }
+            r += char_width(text, r)
+        }
+        seek = p + 1
+    }
+    false
+}
+
+priv const KEY_WORDS: [str; 5] = ["token", "secret", "password", "passwd", "authorization"]
+
+/// Length of a key word at `at`, or 0. `api` may carry an optional `_`, space or `-` before `key`.
+priv fn key_word_len(text: str, at: u64) -> u64 {
+    for word in KEY_WORDS {
+        if eq_ci_at(text, at, word) { return word.len() }
+    }
+    if eq_ci_at(text, at, "api") {
+        if eq_ci_at(text, at + 3, "key") { return 6 }
+        if at + 3 < text.len() {
+            let sep = text.byte(at + 3)
+            if (sep == '_' || sep == ' ' || sep == '-') && eq_ci_at(text, at + 4, "key") { return 7 }
+        }
+    }
+    0
+}
+
+/// `(?:token|secret|password|passwd|api[_ -]?key|authorization)['\"]?\s*[:=]`
+priv fn skip_key_value(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let klen = key_word_len(text, i)
+        if klen > 0 {
+            let q0 = i + klen
+            let q = if q0 < text.len() && (text.byte(q0) == '\'' || text.byte(q0) == '"') { q0 + 1 } else { q0 }
+            let after = bm.text.skip_space(text, q)
+            if after < text.len() && (text.byte(after) == ':' || text.byte(after) == '=') { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether `text` is an injected instruction, attachment or secret-shaped noise.
+priv fn skip_text(text: str) -> bool {
+    skip_heading(text) || skip_data(text) || skip_blob(text) || skip_private_header(text) ||
+        skip_secret_tokens(text) || skip_bearer(text) || skip_url_credentials(text) || skip_key_value(text)
+}
+
+priv const CORRECTION_WORDS: [str; 9] = [
+    "instead", "actually", "must", "never", "don't", "do not", "rather than", "keep", "revert",
+]
+
+/// `(?i)\b(?:instead|actually|must|never|don't|do not|rather than|keep|revert)\b`
+priv fn correction_text(text: str) -> bool {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < text.len() {
+        if word_boundary(bytes, i) {
+            for word in CORRECTION_WORDS {
+                if eq_ci_at(text, i, word) && word_boundary(bytes, i + word.len()) { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
 
 /// Words too common to describe what a request is about.
 priv const COMMON: str = " the for and from this that with are was but not can you how what why use add all new out into when then have has should will would want an as at be by do if in is it of on or so to up we no me my us he she its your our please make change file git diff index return def true false null "
-
-priv fn matches(rule: Option<regex.Matcher>, text: str) -> bool {
-    if rule is .Some(m) { regex.is_match(m, text) } else { false }
-}
 
 priv fn add_term(mut out: Vec<str>, token: str) {
     if token.len < 2 || COMMON.contains(" $token ") { return }
@@ -153,7 +394,7 @@ pub fn rank(rows: Vec<Row>, context: str) -> Vec<Evidence> {
     let scored: Vec<Scored> = []
     for row in rows {
         if row.role != "user" && row.role != "assistant" { continue }
-        if row.content.is_empty() || matches(SKIP, row.content) { continue }
+        if row.content.is_empty() || skip_text(row.content) { continue }
         let text = normalize(row.content)
         let n = std.text.char_count(text)
         let stop = if n > 50 { n - 50 } else { 1 }
@@ -177,7 +418,7 @@ pub fn rank(rows: Vec<Row>, context: str) -> Vec<Evidence> {
         matched.sort()
         let is_user = row.role == "user"
         if !is_user && matched.is_empty() { continue }
-        let correction: u64 = if matches(CORRECTION, best) { 1 } else { 0 }
+        let correction: u64 = if correction_text(best) { 1 } else { 0 }
         let has_match = !matched.is_empty()
         let weight = matched.len() + correction
         scored.push(Scored {
@@ -205,9 +446,11 @@ priv fn run_capture(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Proc
 
 priv fn run_input(cmd: std.sys.Command, input: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let child = std.sys.spawn_stdin(cmd)?
-    let _ = try child.write_all(input)
+    let written = try child.write_all(input)
     child.close_stdin()
-    (move child).close()?
+    let out = (move child).close()?
+    if written is .Err(e) { fail e }
+    out
 }
 
 priv fn command(program: str, args: [str], cwd: str) -> std.sys.Command {
@@ -273,11 +516,74 @@ priv fn parse_range(selector: str) -> Option<(u64, u64)> fails { bm.Error } {
     .Some((start, end))
 }
 
-priv fn single_hit(rule: Option<regex.Matcher>, lines: Vec<str>) -> Option<u64> {
+@derive(Copy)
+priv enum Locate { Definition, Declaration, Word }
+
+priv const DEFINITION_WORDS: [str; 11] = [
+    "def", "class", "function", "fn", "func", "const", "let", "var", "type", "struct", "interface",
+]
+
+/// `\b${selector}\b`
+priv fn line_has_word(line: str, selector: str) -> bool {
+    let bytes: [u8] = line
+    let n = selector.len()
+    if n == 0 || n > line.len() { return false }
+    let i: u64 = 0
+    while i + n <= line.len() {
+        // Compare only complete identifiers, even for long repeated prefixes.
+        let start = i
+        while i < bytes.len && is_word_byte(bytes[i]) { i += 1 }
+        if i - start == n && std.text.matches_at(line, start, selector) { return true }
+        if i == bytes.len { break }
+        i += 1
+    }
+    false
+}
+
+/// `\b(?:def|class|function|fn|func|const|let|var|type|struct|interface)\s+${selector}\b`
+priv fn line_definition(line: str, selector: str) -> bool {
+    let bytes: [u8] = line
+    let i: u64 = 0
+    while i < line.len() {
+        if word_boundary(bytes, i) {
+            for word in DEFINITION_WORDS {
+                if std.text.matches_at(line, i, word) && word_boundary(bytes, i + word.len()) {
+                    let q = i + word.len()
+                    let q2 = bm.text.skip_space(line, q)
+                    if q2 > q && std.text.matches_at(line, q2, selector) && word_boundary(bytes, q2 + selector.len()) { return true }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// `^\s*${selector}\s*\(\s*\)\s*\{`
+priv fn line_declaration(line: str, selector: str) -> bool {
+    let q = bm.text.skip_space(line, 0)
+    if !std.text.matches_at(line, q, selector) { return false }
+    let q2 = bm.text.skip_space(line, q + selector.len())
+    if q2 >= line.len() || line.byte(q2) != '(' { return false }
+    let q3 = bm.text.skip_space(line, q2 + 1)
+    if q3 >= line.len() || line.byte(q3) != ')' { return false }
+    let q4 = bm.text.skip_space(line, q3 + 1)
+    q4 < line.len() && line.byte(q4) == '{'
+}
+
+priv fn matches_line(kind: Locate, line: str, selector: str) -> bool {
+    match kind {
+        .Definition => line_definition(line, selector),
+        .Declaration => line_declaration(line, selector),
+        .Word => line_has_word(line, selector),
+    }
+}
+
+priv fn single_hit(kind: Locate, selector: str, lines: Vec<str>) -> Option<u64> {
     let found: u64 = 0
     let line_no: u64 = 0
     for i in 0..lines.len() {
-        if matches(rule, lines[i]) {
+        if matches_line(kind, lines[i], selector) {
             found += 1
             line_no = i + 1
         }
@@ -285,21 +591,14 @@ priv fn single_hit(rule: Option<regex.Matcher>, lines: Vec<str>) -> Option<u64> 
     if found == 1 { .Some(line_no) } else { .None }
 }
 
-priv fn regex_compile(pattern: str) -> Option<regex.Matcher> fails { bm.Error } {
-    try { .Some(regex.Matcher.compile(pattern, PLAIN)?) } catch { _ => fail bm.refused("invalid symbol pattern") }
-}
-
 priv fn location(path: str, selector: str) -> (u64, u64) needs { std.sys.Fs } fails { bm.Error } {
     if parse_range(selector)? is .Some(range) { return range }
     bm.ensure(valid_selector(selector), "Expected a line, line range or identifier")?
     let content = try { std.sys.Fs.read_text(path)? } catch { _ => fail bm.refused("cannot read $path") }
     let lines = std.text.lines(content)
-    let word = "\\b${selector}\\b"
-    let definition = "\\b(?:def|class|function|fn|func|const|let|var|type|struct|interface)\\s+$word"
-    let declaration = "^\\s*${selector}\\s*\\(\\s*\\)\\s*\\{"
-    if single_hit(regex_compile(definition)?, lines) is .Some(line) { return (line, line) }
-    if single_hit(regex_compile(declaration)?, lines) is .Some(line) { return (line, line) }
-    if single_hit(regex_compile(word)?, lines) is .Some(line) { return (line, line) }
+    if single_hit(.Definition, selector, lines) is .Some(line) { return (line, line) }
+    if single_hit(.Declaration, selector, lines) is .Some(line) { return (line, line) }
+    if single_hit(.Word, selector, lines) is .Some(line) { return (line, line) }
     fail bm.refused("Missing or ambiguous symbol, specify a line number")
 }
 
@@ -569,18 +868,18 @@ priv fn bounded(mut report: Report, as_json: bool, budget: u64) -> str {
         }
         if best_len > 1 {
             if best_commit is .Some(ci) && best_session is .Some(si) {
-                let _ = try report.commits[ci].sessions[si].evidence.pop()
+                let removed = try report.commits[ci].sessions[si].evidence.pop(); assert removed is .Ok(_)
             }
         } else if report.commits.len() > 1 {
-            let _ = try report.commits.pop()
+            let removed = try report.commits.pop(); assert removed is .Ok(_)
         } else if best_len > 0 {
             if best_commit is .Some(ci) && best_session is .Some(si) {
-                let _ = try report.commits[ci].sessions[si].evidence.pop()
+                let removed = try report.commits[ci].sessions[si].evidence.pop(); assert removed is .Ok(_)
             }
         } else if !report.commits.is_empty() && !report.commits[0].sessions.is_empty() {
-            let _ = try report.commits[0].sessions.pop()
+            let removed = try report.commits[0].sessions.pop(); assert removed is .Ok(_)
         } else if !report.commits.is_empty() {
-            let _ = try report.commits.pop()
+            let removed = try report.commits.pop(); assert removed is .Ok(_)
         } else {
             break
         }

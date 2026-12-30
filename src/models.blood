@@ -165,12 +165,14 @@ pub fn Batch.decode(move v: std.json.Value) -> Batch fails { Error } {
     let out = Batch {}
     if json.at(v, "sessions") is .Some(all) {
         ensure(all.is_array(), "sessions must be a list")?
+        if all.len() > bm.ingest.MAX_BATCH_SESSIONS { fail oversized("too many sessions") }
         for i in 0..all.len() {
             if all.at_view(i) is .Some(s) { out.sessions.push(Session.decode(s)?) }
         }
     }
     let events = json.take(mut v, "events") ?? .Null
     ensure(events.is_array(), "missing field `events`")?
+    if events.len() > bm.ingest.MAX_BATCH_EVENTS { fail oversized("too many events") }
     let list = json.into_list(move events)
     for e in mut list { out.events.push(Event.decode(mut e)?) }
     out

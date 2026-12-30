@@ -2,6 +2,10 @@
 /// startup facts, so it never waits on the server unless there is no snapshot yet.
 namespace bm.hooks
 
+/// One hook can produce two events, each with a copy of the whole JSON call.
+pub const MAX_METADATA_BYTES: u64 = 4_194_304
+priv const MAX_HOOK_EVENTS: u64 = 2
+
 pub const AGENTS: [str; 6] = ["claude", "codex", "antigravity", "grok", "cursor", "devin"]
 pub const EVENTS: [str; 4] = ["session-start", "user-prompt", "stop", "post-tool"]
 
@@ -32,6 +36,55 @@ priv fn pick(v: std.json.Value, keys: [str]) -> Option<view std.json.Value> from
     .None
 }
 
+const RESULT_KEYS: [str; 4] = ["tool_response", "tool_output", "tool_result", "result"]
+
+/// Shared canonical metadata and, for tool calls, the result to spool.
+pub struct Metadata { encoded: str }
+
+pub struct Payload {
+    metadata: Metadata
+    result: str
+    cleaned: Option<std.json.Value>
+}
+
+pub fn prepare(v: std.json.Value, event: str) -> Payload fails { bm.Error } {
+    let whole: str = ""
+    let result = if event == "post-tool" { tool_result(v, mut whole) } else { whole = bm.json.text(v); "" }
+    if whole.len() > MAX_METADATA_BYTES { fail bm.oversized("hook metadata exceeds $MAX_METADATA_BYTES bytes") }
+    // Every prefix survives canonical JSON encoding. Escapes can hide
+    // boundaries, so derive both copies from decoded fields on a hit.
+    if !bm.redact.has_candidate(whole) {
+        return Payload { metadata: Metadata { encoded: move whole }, result: move result, cleaned: .None }
+    }
+    let clean = bm.redact.clean_value(v)
+    if event == "post-tool" { result = bm.json.content(pick(clean, RESULT_KEYS) ?? clean) }
+    Payload { metadata: Metadata { encoded: bm.json.text(clean) }, result: move result, cleaned: .Some(move clean) }
+}
+
+/// Reuse the canonical encoding of a structured result in both the event
+/// content and the envelope. The parser already sorted and deduplicated keys.
+priv fn tool_result(v: std.json.Value, mut whole: str) -> str {
+    let .Object { keys, values } = v else { whole = bm.json.text(v); return bm.json.content(v) }
+    for name in RESULT_KEYS {
+        let .Some(data) = v.get_view(name) else { continue }
+        if data.is_str() { whole = bm.json.text(v); return bm.json.content(data) }
+        let content = bm.json.text(data)
+        let out = std.bytes.Bytes.with_capacity(content.len() + 512)
+        out.push_str("{")
+        for i in 0..keys.len() {
+            if i > 0 { out.push_str(",") }
+            bm.json.push_str(mut out, keys[i])
+            out.push_str(":")
+            if keys[i] == name { out.push_str(content) } else { out.push_str(bm.json.text(values[i])) }
+        }
+        out.push_str("}")
+        whole = (move out).into_str_lossy()
+        return move content
+    }
+    whole = bm.json.text(v)
+    whole.clone()
+}
+
 /// Handles one hook call. Answers what to print, if anything.
 pub fn run(c: bm.Client, agent: str, event: str, v: std.json.Value) -> Option<std.json.Value> needs { bm.Host } fails { bm.Error } {
     let cwd = bm.json.field(v, ["cwd", "workspace_root", "project_dir"])
@@ -54,7 +107,7 @@ pub fn run(c: bm.Client, agent: str, event: str, v: std.json.Value) -> Option<st
     if event == "session-start" {
         if !id.is_empty() { c.spool(bm.Batch { sessions: [move session] })? }
         if is_worker(v, transcript) {
-            let _ = try c.kick(.None)
+            kick(c, .None)
             return .None
         }
         let text = startup_facts(c, project)
@@ -71,13 +124,13 @@ pub fn run(c: bm.Client, agent: str, event: str, v: std.json.Value) -> Option<st
     let now = bm.now_ms()
     let events: Vec<bm.Event> = []
     let make = Maker { id: id.clone(), tool, now, key }
-    // Every event keeps the whole call as its metadata.
-    let whole = bm.json.text(v)
+    let Payload { metadata, result, cleaned } = prepare(v, event)?
+    let data: view std.json.Value = if cleaned is .Some(clean) { clean } else { v }
     match event {
-        "user-prompt" => events.push(make.event("user_message", "user", pick(v, ["prompt", "user_prompt", "message"]) ?? v)),
+        "user-prompt" => events.push(make.event("user_message", "user", pick(data, ["prompt", "user_prompt", "message"]) ?? data)),
         "post-tool" => {
-            if pick(v, ["tool_input", "input"]) is .Some(input) { events.push(make.event("tool_call", "assistant", input)) }
-            events.push(make.event("tool_result", "tool", pick(v, ["tool_response", "tool_output", "tool_result", "result"]) ?? v))
+            if pick(data, ["tool_input", "input"]) is .Some(input) { events.push(make.event("tool_call", "assistant", input)) }
+            events.push(make.with_content("tool_result", "tool", move result))
         }
         "stop" => {
             let missed = transcript.is_empty()
@@ -89,14 +142,15 @@ pub fn run(c: bm.Client, agent: str, event: str, v: std.json.Value) -> Option<st
                     },
                 }
             }
-            if missed && pick(v, ["last_assistant_message", "last-assistant-message"]) is .Some(text) {
+            if missed && pick(data, ["last_assistant_message", "last-assistant-message"]) is .Some(text) {
                 events.push(make.event("assistant_message", "assistant", text))
             }
-            events.push(make.event("outcome", "system", v))
+            events.push(make.event("outcome", "system", data))
         }
         _ => fail bm.refused("unknown hook event"),
     }
-    c.spool(bm.Batch { sessions: [move session], events }, .Some(whole))?
+    assert !events.is_empty() && events.len() <= MAX_HOOK_EVENTS
+    c.spool(bm.Batch { sessions: [move session], events }, .Some(metadata))?
     c.kick(.None)?
     .None
 }
@@ -104,10 +158,14 @@ pub fn run(c: bm.Client, agent: str, event: str, v: std.json.Value) -> Option<st
 priv struct Maker { id: str, tool: str, now: i64, key: Option<str> }
 
 priv fn Maker.event(m: Maker, kind: str, role: str, data: std.json.Value) -> bm.Event {
+    m.with_content(kind, role, bm.json.content(data))
+}
+
+priv fn Maker.with_content(m: Maker, kind: str, role: str, move content: str) -> bm.Event {
     bm.Event {
         session_id: m.id.clone(),
         kind: kind.clone(),
-        content: bm.json.content(data),
+        content: move content,
         role: role.clone(),
         tool_name: m.tool.clone(),
         ts_ms: .Some(m.now),
@@ -115,18 +173,23 @@ priv fn Maker.event(m: Maker, kind: str, role: str, data: std.json.Value) -> bm.
     }
 }
 
+/// A failed background launch must not prevent returning startup facts.
+priv fn kick(c: bm.Client, project: Option<str>) needs { bm.Host } {
+    try { c.kick(project)? } catch { e => bm.warn(e.msg) }
+}
+
 priv fn startup_facts(c: bm.Client, project: str) -> str needs { bm.Host } {
     if std.sys.Env.var("BM_SYNC_L0") == .Some("1") {
         // One deadline covers both: the facts first, then as much of the backlog as time allows.
         let until = std.sys.Clock.now() + c.config.timeout_ms() * 1_000_000
         let text = c.cached_l0(project)
-        let _ = try c.flush(false, .Some(until))
+        try { let _ = c.flush(false, .Some(until))? } catch { e => bm.warn("startup flush failed: ${e.msg}") }
         return text
     }
     if c.read_snapshot(project) is .Some(last) {
-        let _ = try c.kick(if last.fresh { .None } else { .Some(project.clone()) })
+        kick(c, if last.fresh { .None } else { .Some(project.clone()) })
         return last.text.clone()
     }
-    let _ = try c.kick(.None)
+    kick(c, .None)
     c.cached_l0(project)
 }

@@ -4,6 +4,16 @@ namespace bm.files
 
 pub bundle Disk = { std.sys.Fs, std.sys.Random }
 
+/// Largest file read whole into memory. Callers with smaller state read more tightly.
+pub const MAX_READ_BYTES: u64 = 67_108_864
+/// Total number of entries visited across a tree, including empty directories.
+const MAX_WALK_ENTRIES: u64 = 100_000
+pub const MAX_FAILURES: u64 = 256
+/// Most entries accepted from one directory listing.
+pub const MAX_DIR_ENTRIES: u64 = 10_000
+/// Deepest directory tree a walk descends.
+pub const MAX_WALK_DEPTH: u64 = 64
+
 pub fn home() -> str needs { std.sys.Env } fails { bm.Error } {
     // On Windows only some shells set HOME, and not always to the profile directory.
     let own: Option<str> = if std.os.windows() { std.sys.Env.var_non_empty("USERPROFILE") } else { .None }
@@ -81,12 +91,21 @@ pub fn sha256_bytes(bytes: [u8]) -> str {
 
 pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
-/// The file's bytes, or `.None` when there is no such file.
+/// The file's bytes, or `.None` when there is no such file. Reads are bounded to `MAX_READ_BYTES`.
 pub fn read(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { bm.Error } {
-    let into = std.bytes.Bytes.new()
-    try { std.sys.Fs.read_into(path, mut into)? } catch {
+    read_limited(path, MAX_READ_BYTES)?
+}
+
+/// Like `read`, but refuses files larger than `max` before allocating their contents.
+pub fn read_limited(path: str, max: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { bm.Error } {
+    let size = try { std.sys.Fs.stat(path)?.len } catch {
         e => if e.kind is .NotFound { return .None } else { fail bm.Error.io(e) },
     }
+    if size > max { fail bm.oversized("$path exceeds $max bytes") }
+    let into = try { std.sys.Fs.read_regular_bounded(path, max)? } catch {
+        e => if e.kind is .NotFound { return .None } else { fail bm.Error.io(e) },
+    }
+    bm.ensure(into.len() <= max, "file read exceeds byte limit")?
     .Some(move into)
 }
 
@@ -97,8 +116,8 @@ pub fn replace(path: str, bytes: [u8]) needs { Disk } fails { bm.Error } { publi
 /// Like `replace`, but fails if `path` exists.
 pub fn create(path: str, bytes: [u8]) needs { Disk } fails { bm.Error } { publish(path, bytes, .Create)? }
 
-/// Like `replace`, but does not wait for the disk. After a power failure `path` may hold what it
-/// held before, though never a part of either.
+/// Sync the contents before renaming, but skip the directory sync. Power loss may undo the
+/// rename, leaving the previous file (or no file on first creation), never partial contents.
 pub fn swap(path: str, bytes: [u8]) needs { Disk } fails { bm.Error } { publish(path, bytes, .Swap)? }
 
 /// Writes a new file that only the user can read and that need not outlive a crash.
@@ -116,6 +135,7 @@ pub fn unique() -> str needs { std.sys.Random } fails { bm.Error } {
     try { std.Uuid.v4()?.text() } catch { e => fail bm.Error.io(std.sys.io_of(e.code, "random bytes")) }
 }
 
+@derive(Copy)
 priv enum Publish { Replace, Create, Swap }
 
 priv fn publish(path: str, bytes: [u8], how: Publish) needs { Disk } fails { bm.Error } {
@@ -129,14 +149,9 @@ priv fn publish_from(temp: str, path: str, bytes: [u8], how: Publish) needs { st
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
     let failed: Option<std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, bytes)?
-        // On macOS a barrier keeps the file ahead of its name, and the full flush of the directory
-        // covers everything already synced on that drive. Elsewhere, sync the file before publishing
-        // its name so power loss never leaves an empty or partial spool file.
-        if !(how is .Swap) {
-            std.sys.Fs.sync(fd, if std.os.macos() { .Ordered } else { .Stable })?
-        } else if !std.os.linux() {
-            std.sys.Fs.sync(fd, .Ordered)?
-        }
+        // On macOS a barrier orders data before the rename. For durable publications
+        // the directory flush below also flushes the file on that drive.
+        std.sys.Fs.sync(fd, if std.os.macos() { .Ordered } else { .Stable })?
         if how is .Create {
             std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(path))?
             std.sys.Fs.remove(temp)?
@@ -145,7 +160,7 @@ priv fn publish_from(temp: str, path: str, bytes: [u8], how: Publish) needs { st
     } catch { e => .Some(e) }
     std.sys.Fs.close_quiet(move fd)
     if failed is .Some(e) {
-        let _ = try std.sys.Fs.remove(temp)
+        let _ = std.sys.Fs.remove(temp) ?? ()
         fail e.with_path(path)
     }
     if !(how is .Swap) { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
@@ -181,24 +196,36 @@ pub fn with_extension(path: str, ext: str) -> str { join(parent(path), "${stem(p
 /// to `failures`.
 pub fn walk(root: str, depth: u64, skip: [str], mut failures: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
-    let kind: Option<std.sys.Stat> = try std.sys.Fs.stat(root)
-    if kind is .Some(s) && s.kind is .File { return [root.clone()] }
-    descend(root, depth, skip, mut failures, mut out)
+    let cap = std.num.min(depth, MAX_WALK_DEPTH)
+    let kind = try { std.sys.Fs.stat(root)?.kind } catch { e => { failures.push("$e"); return [] } }
+    if kind is .File { return [root.clone()] }
+    let remaining = MAX_WALK_ENTRIES
+    descend(root, cap, skip, mut failures, mut out, mut remaining)
     out
 }
 
-priv fn descend(dir: str, depth: u64, skip: [str], mut failures: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } {
-    if depth == 0 { return }
+priv fn descend(dir: str, depth: u64, skip: [str], mut failures: Vec<str>, mut out: Vec<str>, mut remaining: u64) needs { std.sys.Fs } {
+    if depth == 0 || failures.len() >= MAX_FAILURES { return }
     let all = try { std.sys.Fs.list(dir)? } catch { e => { failures.push("$e"); return } }
+    if all.len() > MAX_DIR_ENTRIES {
+        failures.push("$dir: directory exceeds $MAX_DIR_ENTRIES entries")
+        return
+    }
     all.sort_by { (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering => a.name.cmp(b.name) }
     for e in all {
+        if failures.len() >= MAX_FAILURES { return }
+        if remaining == 0 {
+            failures.push("$dir: walk exceeds $MAX_WALK_ENTRIES entries")
+            return
+        }
+        remaining -= 1
         let skipped = false
         for s in skip { if s == e.name { skipped = true } }
         if skipped { continue }
         let path = join(dir, e.name)
         match e.kind {
             .File => { out.push(move path) }
-            .Dir => { descend(path, depth - 1, skip, mut failures, mut out) }
+            .Dir => { descend(path, depth - 1, skip, mut failures, mut out, mut remaining) }
             _ => {}
         }
     }

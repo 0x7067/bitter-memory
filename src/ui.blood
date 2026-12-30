@@ -14,6 +14,19 @@ const PROBE_EVENTS: i64 = 40
 const PREVIEW_CHARS: u64 = 200
 const TITLE_CHARS: u64 = 140
 
+/// Cap retained conversation state separately from the encoded response. Large histories
+/// remain readable in ranges through sessions_read.
+const MAX_OUTLINE_ROWS: u64 = 100_000
+const MAX_OUTLINE_BYTES: u64 = 134_217_728
+const MAX_ROW_BYTES: u64 = 8_388_608
+const MAX_RESPONSE_BYTES: u64 = 33_554_432
+/// Reserve space for sixfold JSON escaping and derived fields in assembled pages.
+const MAX_PAGE_BYTES: u64 = MAX_RESPONSE_BYTES / 16
+const MAX_PROBE_PAGES: u64 = 8
+const MAX_GROUPS: u64 = 4096
+const MAX_TITLES: u64 = 20_000
+const MAX_TITLE_KEY: u64 = 512
+
 // ---- text
 
 /// The first `max` characters of `s`, marked when that cuts something off.
@@ -316,7 +329,7 @@ priv fn Item.encode(x: Item, mut to: std.bytes.Bytes) {
     to.push_str(",\"ts\":${x.ts}}")
 }
 
-priv struct Row {
+struct Row {
     seq: i64
     ts: i64
     kind: str
@@ -361,31 +374,35 @@ priv fn opencode_part(metadata: str) -> Option<Part> {
 }
 
 /// Builds a session's items from its events in order.
-priv struct Outline {
+pub struct Outline {
+    rows: u64 = 0
+    bytes: u64 = 0
+    last_seq: i64 = 0
     items: Vec<Item> = []
     hidden: u64 = 0
     /// When each text was last seen, by its hash.
-    seen: std.SecureMap<u64, i64>
-    calls: std.SecureMap<str, u64>
+    seen: std.OrderedMap<u64, i64> = std.OrderedMap.new()
+    calls: std.OrderedMap<str, u64> = std.OrderedMap.new()
     /// Calls still waiting for a result, oldest first.
     open: Vec<u64> = []
     /// Calls saved without an ID, by the hash of their tool and arguments.
-    unnamed: std.SecureMap<u64, Vec<u64>>
+    unnamed: std.OrderedMap<u64, Vec<u64>> = std.OrderedMap.new()
     /// The call the previous event answered. One result can span several events.
     answered: Option<u64> = .None
     /// Results the last full record announced. Its later parts carry no metadata.
     answers: Vec<Answer> = []
 }
 
-priv fn Outline.new() -> Outline needs { std.sys.Random } fails { bm.Error } {
-    try { Outline { seen: std.SecureMap.new()?, calls: std.SecureMap.new()?, unnamed: std.SecureMap.new()? } } catch { e => fail bm.Error.io(e) }
-}
+pub fn Outline.new() -> Outline { Outline {} }
 
 priv fn digest(a: str, b: str) -> u64 { std.crypto.siphash13(std.crypto.siphash13(0, 0, a), 0, b) }
 
 /// How far apart two times are. Sessions can hold any number as a time, so this must not overflow.
 @overflow(wrap)
-fn apart(a: i64, b: i64) -> i64 { if a > b { a - b } else { b - a } }
+fn apart(a: i64, b: i64) -> i64 {
+    let diff = if a > b { a - b } else { b - a }
+    if diff < 0 { std.i64.MAX } else { diff }
+}
 
 /// Harnesses replay history and save a prompt in several places, so the same text soon after is a
 /// copy, unless a hook reports that it was sent again.
@@ -484,13 +501,14 @@ priv fn Outline.call(mut o: Outline, r: Row) {
     }
     o.open.push(index)
     let label: str = if !r.tool.is_empty() { r.tool.clone() } else if bm.json.at(call, "name") is .Some(x) { x.as_str() ?? "tool" } else { "tool" }
-    o.items.push(Item { seq: r.seq, ts: r.ts, kind: "tool", label, text: headline(args) })
+    o.items.push(Item { seq: r.seq, ts: r.ts, kind: "tool", label: clip(label, PREVIEW_CHARS), text: headline(args) })
 }
 
 priv fn Outline.result(mut o: Outline, r: Row) {
     o.announce(r.metadata)
-    let answer: Option<Answer> = if o.answers.is_empty() { .None } else { try o.answers.remove(0) }
+    let answer = o.answers.try_remove(0)
     if answer is .None && o.answered is .Some(at) && r.metadata.starts_with("{\"origin\":") {
+        assert at < o.items.len() && o.items[at].result.is_some()
         o.items[at].rest.push(r.seq)
         if o.items[at].out.is_empty() { o.items[at].out = one_line(joined_parts(r.content) ?? r.content, PREVIEW_CHARS) }
         return
@@ -501,6 +519,7 @@ priv fn Outline.result(mut o: Outline, r: Row) {
         o.message(r, "note", "Output without a saved call", text)
         return
     }
+    assert at < o.items.len() && o.items[at].seq < r.seq
     o.open.retain({ (i: u64) -> bool => i != at })
     o.answered = .Some(at)
     let ts = o.items[at].ts
@@ -508,6 +527,7 @@ priv fn Outline.result(mut o: Outline, r: Row) {
     if answer is .Some(a) && a.joint { end = if a.end is .Some(_) { a.end } else if r.ts > ts { .Some(r.ts) } else { .None } }
     o.items[at].rest = []
     o.items[at].end = if end is .Some(t) { .Some(std.num.max(t, ts)) } else { .None }
+    if o.items[at].end is .Some(t) { assert t >= ts }
     o.items[at].result = .Some(r.seq)
     o.items[at].failed = (answer is .Some(a) && a.failed) || failed(text)
     // Codex puts its own status lines before a script's output.
@@ -516,7 +536,24 @@ priv fn Outline.result(mut o: Outline, r: Row) {
     o.items[at].out = one_line(text[from..text.len()], PREVIEW_CHARS)
 }
 
-priv fn Outline.push(mut o: Outline, r: Row) {
+/// Accepts a single event in sequence order, with no database, clock or randomness.
+pub fn Outline.push(mut o: Outline, r: Row) fails { bm.Error } {
+    bm.ensure(r.seq > o.last_seq, "outline sequence must advance")?
+    let size = r.kind.len() + r.tool.len() + r.content.len() + r.metadata.len()
+    if o.rows >= MAX_OUTLINE_ROWS || size > MAX_ROW_BYTES || size > MAX_OUTLINE_BYTES - o.bytes {
+        fail bm.oversized("conversation too large, read a range with sessions_read")
+    }
+    let before = o.items.len()
+    o.add(r)
+    o.rows += 1
+    o.bytes += size
+    o.last_seq = r.seq
+    assert o.rows <= MAX_OUTLINE_ROWS && o.bytes <= MAX_OUTLINE_BYTES
+    assert o.items.len() >= before && o.items.len() <= before + 1
+    assert o.items.len() + o.hidden <= o.rows && o.open.len() <= o.items.len()
+}
+
+priv fn Outline.add(mut o: Outline, r: Row) {
     if r.kind == "user_message" && !r.metadata.is_empty() { o.announce(r.metadata) }
     if r.kind != "tool_result" { o.answered = .None }
     match r.kind {
@@ -551,7 +588,7 @@ priv fn Outline.push(mut o: Outline, r: Row) {
 }
 
 /// The items of session `id` by time, and how many events have none.
-priv fn outline(d: bm.sqlite.Conn, id: str) -> (Vec<Item>, u64) needs { bm.sqlite.Lib, std.sys.Random } fails { bm.Error } {
+priv fn outline(d: bm.sqlite.Conn, id: str) -> (Vec<Item>, u64) needs { bm.sqlite.Lib } fails { bm.Error } {
     // Harness notes are the bulk of a session and never show, so leave out their text. A prompt's
     // metadata matters only when tool results follow in the same record.
     let st = d.prepare("SELECT seq,ts_ms,event_type,tool_name,
@@ -559,16 +596,21 @@ priv fn outline(d: bm.sqlite.Conn, id: str) -> (Vec<Item>, u64) needs { bm.sqlit
             CASE WHEN event_type IN ('tool_call','tool_result') OR (event_type='user_message'
                 AND instr(metadata_json,'\"type\":\"tool_result\"')>0) THEN metadata_json ELSE '' END,
             CASE WHEN event_type='user_message' THEN instr(substr(metadata_json,1,4000),'\"hook_event_name\":')>0 ELSE 0 END
-         FROM events WHERE session_id=? ORDER BY seq")?
+         FROM events WHERE session_id=? ORDER BY seq,id LIMIT ${MAX_OUTLINE_ROWS + 1}")?
     defer st.close()
     st.bind([bm.sqlite.text(id)])?
-    let o = Outline.new()?
+    let o = Outline.new()
     while st.next()? {
+        if st.row_bytes() > MAX_ROW_BYTES { fail bm.oversized("outline row too large") }
         o.push(Row {
             seq: st.cell(0).as_int(), ts: st.cell(1).as_int(), kind: st.text(2), tool: st.text(3),
             content: st.text(4), metadata: st.text(5), hook: st.cell(6).as_int() != 0,
-        })
+        })?
     }
+    Outline.finish(move o)
+}
+
+fn Outline.finish(move o: Outline) -> (Vec<Item>, u64) {
     let hidden = o.hidden
     let items = std.mem.replace(mut o.items, [])
     items.sort_by { (a: Item, b: Item) -> Ordering =>
@@ -587,14 +629,13 @@ pub shareable service Titles {
     fn put(id: str, events: i64, title: str);
 }
 
-struct Known { all: std.SecureMap<str, (i64, str)> }
+struct Known { all: std.OrderedMap<str, (i64, str)> = std.OrderedMap.new() }
 
-priv fn nothing_known() -> std.sync.Shared<std.sync.Mutex<Known>> needs { std.sys.Random } {
-    let k = Known { all: std.SecureMap.with_key(std.crypto.SipKey.random() ?? std.crypto.SipKey.from_bytes([0u8; 16])) }
-    std.sync.Shared.new_mutex<Known>(move k)
+priv fn nothing_known() -> std.sync.Shared<std.sync.Mutex<Known>> {
+    std.sync.Shared.new_mutex<Known>(Known {})
 }
 
-pub layer TitlesInMemory: Titles needs { std.sys.Random } {
+pub layer TitlesInMemory: Titles {
     let store: std.sync.Shared<std.sync.Mutex<Known>> = nothing_known()
 
     fn get(id: str) -> Option<(i64, str)> {
@@ -602,8 +643,10 @@ pub layer TitlesInMemory: Titles needs { std.sys.Random } {
     }
     fn put(id: str, events: i64, title: str) {
         std.sync.Shared.with_mutex<Known, ()>(store, |mut k: Known| -> () {
-            if k.all.len() > 20_000 { k.all.clear() }
+            if id.len() > MAX_TITLE_KEY { return }
+            if k.all.len() >= MAX_TITLES { k.all.clear() }
             k.all.insert(id.clone(), (events, title.clone()))
+            assert k.all.len() <= MAX_TITLES
         })
     }
 }
@@ -614,13 +657,13 @@ priv fn title(d: bm.sqlite.Conn, id: str, stored: str, events: i64) -> str needs
         // A title from the first prompt is final; a generated one may improve.
         if known.0 == events || (known.0 > 400 && events - known.0 < 200) { return known.1.clone() }
     }
-    let made = d.first("SELECT json_extract(content,'$$.aiTitle') FROM events
+    let made = d.first("SELECT substr(json_extract(content,'$$.aiTitle'),1,4000) FROM events
              WHERE session_id=?1 AND seq>?2-200 AND event_type='system_note'
-             AND content GLOB '{\"aiTitle\"*' ORDER BY seq DESC LIMIT 1", [bm.sqlite.text(id), bm.sqlite.int(events)])?
+             AND json_valid(content) AND content GLOB '{\"aiTitle\"*' ORDER BY seq DESC,id DESC LIMIT 1", [bm.sqlite.text(id), bm.sqlite.int(events)])?
     let out: str = ""
-    if made is .Some(row) && !row[0].is_null() { out = row[0].as_text() } else {
+    if made is .Some(row) && !row[0].is_null() { out = one_line(row[0].as_text(), TITLE_CHARS) } else {
         let st = d.prepare("SELECT substr(content,1,4000) FROM events
-                 WHERE session_id=? AND event_type='user_message' ORDER BY ts_ms,seq LIMIT 12")?
+                 WHERE session_id=? AND event_type='user_message' ORDER BY ts_ms,seq,id LIMIT 12")?
         defer st.close()
         st.bind([bm.sqlite.text(id)])?
         while st.next()? {
@@ -647,28 +690,31 @@ priv fn add_titles(d: bm.sqlite.Conn, rows: Vec<std.json.Value>) -> Vec<std.json
 
 /// Names subagents after the call that started them. A forked Codex thread inherits its parent's
 /// prompts, so its own first prompt says nothing.
-@overflow(wrap)
 priv fn name_children(d: bm.sqlite.Conn, parent: str, mut rows: Vec<std.json.Value>) needs { bm.sqlite.Lib } fails { bm.Error } {
     let calls: Vec<(i64, str)> = []
-    for r in d.rows("SELECT ts_ms,content FROM events WHERE session_id=? AND event_type='tool_call'
-         AND tool_name IN ('Agent','Task','task','spawn_agent') ORDER BY ts_ms,seq", [bm.sqlite.text(parent)])? {
-        let call: Option<std.json.Value> = try bm.json.parse(r[1].as_text())
+    if rows.is_empty() { return }
+    let st = d.prepare("SELECT ts_ms,content FROM events WHERE session_id=? AND event_type='tool_call'
+         AND tool_name IN ('Agent','Task','task','spawn_agent') ORDER BY ts_ms,seq,id LIMIT $MAX_OUTLINE_ROWS")?
+    defer st.close()
+    st.bind([bm.sqlite.text(parent)])?
+    while st.next()? {
+        if st.row_bytes() > MAX_ROW_BYTES { fail bm.oversized("subagent call too large") }
+        let call: Option<std.json.Value> = try bm.json.parse(st.text(1))
         let args = arguments(call ?? .Null)
         let name: Option<str> = .None
         for k in ["description", "task_name"] { if name is .None && bm.json.at(args, k) is .Some(x) { name = x.as_str() } }
-        calls.push((r[0].as_int(), std.text.replace(name ?? "", "_", " ")))
+        calls.push((st.cell(0).as_int(), one_line(std.text.replace(name ?? "", "_", " "), TITLE_CHARS)))
     }
     // `rows` come in the order they started.
     for i in 0..rows.len() {
         if bm.json.field(rows[i], ["source"]) == "guardian_review" { continue }
-        let started = (bm.json.int_at(rows[i], "started_at") ?? 0) + 3000
+        let started = std.num.min(bm.json.int_at(rows[i], "started_at") ?? 0, std.i64.MAX - 3000) + 3000
         let at = calls.len()
         while at > 0 && calls[at - 1].0 > started { at -= 1 }
         if at == 0 { continue }
-        let name = calls[at - 1].1.clone()
-        let _ = try calls.remove(at - 1)
+        let .Some((_, name)) = calls.try_remove(at - 1) else { fail bm.refused("missing subagent call") }
         if !name.is_empty() {
-            let named = bm.json.with(rows[i].clone(), "title", bm.json.s(one_line(name, TITLE_CHARS)))
+            let named = bm.json.with(rows[i].clone(), "title", bm.json.s(name))
             rows[i] = named
         }
     }
@@ -693,12 +739,15 @@ pub fn sessions(path: str, p: Sessions) -> std.json.Value needs { View } fails {
     let found: Vec<std.json.Value> = []
     let next: Option<i64> = .None
     bm.db.with(path) { d =>
-        // A page can be all probes. Keep reading until there is something to show.
-        loop {
-            let more = page(d, p, limit, offset, mut found)?
-            offset += limit
+        // Even an entire page of probes must advance the continuation cursor.
+        for n in 0..MAX_PROBE_PAGES {
+            let remaining = limit - found.len().to_i64()
+            assert remaining > 0
+            let more = page(d, p, remaining, offset, mut found)?
+            offset += remaining
+            assert found.len() <= limit.to_u64()
             if !more { break }
-            if found.len() * 2 >= limit.to_u64() { next = .Some(offset); break }
+            if n + 1 == MAX_PROBE_PAGES || found.len() * 2 >= limit.to_u64() { next = .Some(offset); break }
         }
     }?
     bm.json.obj([("now", bm.json.int(bm.now_ms())), ("sessions", bm.json.list(found)), ("next", bm.json.opt_int(next))])
@@ -709,7 +758,7 @@ pub fn recent(path: str) needs { View } fails { bm.Error } { let _ = sessions(pa
 
 /// Adds one page to `found`, and answers whether there are more.
 priv fn page(d: bm.sqlite.Conn, p: Sessions, limit: i64, offset: i64, mut found: Vec<std.json.Value>) -> bool needs { bm.sqlite.Lib, Titles } fails { bm.Error } {
-    let rows = d.objects("SELECT s.session_id,s.host,s.agent,s.project,s.title,s.started_at,s.last_event_at,
+    let rows = d.objects_bounded("SELECT s.session_id,s.host,s.agent,s.project,s.title,s.started_at,s.last_event_at,
                 s.event_count,json_extract(s.metadata_json,'$$.thread_source') source
              FROM sessions s
              WHERE s.event_count>0 AND (?1 IS NULL OR s.agent=?1) AND (?2 IS NULL OR s.host=?2)
@@ -720,7 +769,7 @@ priv fn page(d: bm.sqlite.Conn, p: Sessions, limit: i64, offset: i64, mut found:
                     AND p.session_id=json_extract(s.metadata_json,'$$.parent_session_id')))
              ORDER BY s.last_event_at DESC,s.session_id LIMIT ?4 OFFSET ?5", [
         given(p.agent), given(p.host), given(p.project), bm.sqlite.int(limit + 1), bm.sqlite.int(offset),
-    ])?
+    ], MAX_PAGE_BYTES * 2 / MAX_PROBE_PAGES)?
     let more = rows.len() > limit.to_u64()
     if more { rows.truncate(limit.to_u64()) }
     for r in move add_titles(d, rows)? {
@@ -740,10 +789,10 @@ pub fn conversation(path: str, id: str, known: Option<str> = .None) -> Vec<str> 
         // One snapshot, so the header and the conversation agree while events arrive.
         d.script("BEGIN")?
         let key = bm.sqlite.text(id)
-        let found = d.objects("SELECT session_id,host,agent,project,cwd,branch,title,started_at,last_event_at,
+        let found = d.objects_bounded("SELECT session_id,host,agent,project,cwd,branch,title,started_at,last_event_at,
             event_count,turn_count,summary,summary_through_seq,$PARENT parent,
             json_extract(metadata_json,'$$.thread_source') source
-            FROM sessions WHERE session_id=?", [key.clone()])?
+            FROM sessions WHERE session_id=?", [key.clone()], MAX_PAGE_BYTES)?
         bm.ensure(!found.is_empty(), "session not found")?
         // Summaries and subagents arrive without adding events to this session.
         let version = d.value("SELECT s.event_count||'.'||length(s.title)||'.'||coalesce(s.summary_through_seq,0)
@@ -753,33 +802,41 @@ pub fn conversation(path: str, id: str, known: Option<str> = .None) -> Vec<str> 
         if known is .Some(have) && have == version {
             return [bm.json.text(bm.json.obj([("now", bm.json.int(bm.now_ms())), ("unchanged", bm.json.bool(true))]))]
         }
-        let children = add_titles(d, d.objects("SELECT session_id,host,agent,title,started_at,last_event_at,event_count,turn_count,
+        let children = add_titles(d, d.objects_bounded("SELECT session_id,host,agent,title,started_at,last_event_at,event_count,turn_count,
             json_extract(metadata_json,'$$.thread_source') source
-            FROM sessions WHERE event_count>0 AND $PARENT=? ORDER BY started_at LIMIT 200", [key.clone()])?)?
-        name_children(d, id, mut children)?
+            FROM sessions WHERE event_count>0 AND $PARENT=? ORDER BY started_at,session_id LIMIT 200", [key.clone()], MAX_PAGE_BYTES)?)?
         let (items, hidden) = outline(d, id)?
+        name_children(d, id, mut children)?
         let session = add_titles(d, found)?[0].clone()
         let out: Vec<str> = []
         let part = std.bytes.Bytes.with_capacity(PART + SPARE)
         part.push_str("{\"children\":${bm.json.text(bm.json.list(children))},\"hidden\":$hidden,\"items\":[")
+        let sent: u64 = 0
         let first = true
         // Each item goes as soon as it is written, so there is never a second copy of them all.
         for x in move items {
             if !first { part.push_str(",") }
             first = false
             x.encode(mut part)
-            if part.len() >= PART { out.push(std.mem.replace(mut part, std.bytes.Bytes.with_capacity(PART + SPARE)).into_str_lossy()) }
+            if part.len() >= PART {
+                sent += part.len()
+                if sent > MAX_RESPONSE_BYTES { fail bm.oversized("conversation response too large") }
+                out.push(std.mem.replace(mut part, std.bytes.Bytes.with_capacity(PART + SPARE)).into_str_lossy())
+            }
         }
         part.push_str("],\"now\":${bm.now_ms()},\"session\":${bm.json.text(session)},\"version\":${bm.json.text(bm.json.s(version))}}")
+        if sent + part.len() > MAX_RESPONSE_BYTES { fail bm.oversized("conversation response too large") }
         out.push((move part).into_str_lossy())
+        assert out.len() <= 1 + MAX_RESPONSE_BYTES / PART
         out
     }?
 }
 
 pub fn usage(path: str, hours: Option<i64>) -> std.json.Value needs { View } fails { bm.Error } {
-    let from = bm.now_ms() - std.num.clamp(hours ?? 24, 1, 24 * 7) * 3_600_000
+    let now = bm.now_ms()
+    let from = now - std.num.clamp(hours ?? 24, 1, 24 * 7) * 3_600_000
     bm.db.with(path) { d =>
-        let used = d.objects("SELECT s.agent,u.model,count(*) calls,
+        let used = d.objects_bounded("SELECT s.agent,u.model,count(*) calls,
             sum(CASE WHEN s.agent='codex'
                 THEN max(coalesce(u.input_tokens,0)-coalesce(u.cache_read_tokens,0),0)
                 ELSE coalesce(u.input_tokens,0) END) input,
@@ -787,11 +844,12 @@ pub fn usage(path: str, hours: Option<i64>) -> std.json.Value needs { View } fai
             sum(u.output_tokens) output,count(u.cost_usd) priced,sum(u.cost_usd) cost
          FROM event_usage u JOIN sessions s USING(session_id)
          WHERE u.ts_ms>=? AND coalesce(u.model,'')<>'<synthetic>'
-         GROUP BY 1,2 ORDER BY output DESC", [bm.sqlite.int(from)])?
-        let sources = d.objects("SELECT host,agent,sum(event_count>0) sessions,sum(event_count) events,
+         GROUP BY 1,2 ORDER BY output DESC,1,2 LIMIT ${MAX_GROUPS + 1}", [bm.sqlite.int(from)], MAX_PAGE_BYTES)?
+        let sources = d.objects_bounded("SELECT host,agent,sum(event_count>0) sessions,sum(event_count) events,
             max(last_event_at) FILTER (WHERE event_count>0) latest
-         FROM sessions GROUP BY 1,2 HAVING sessions>0 ORDER BY host,latest DESC", [])?
-        bm.json.obj([("now", bm.json.int(bm.now_ms())), ("usage", bm.json.list(used)), ("sources", bm.json.list(sources))])
+         FROM sessions GROUP BY 1,2 HAVING sessions>0 ORDER BY host,latest DESC,agent LIMIT ${MAX_GROUPS + 1}", [], MAX_PAGE_BYTES)?
+        if used.len() > MAX_GROUPS || sources.len() > MAX_GROUPS { fail bm.oversized("too many usage groups") }
+        bm.json.obj([("now", bm.json.int(now)), ("usage", bm.json.list(used)), ("sources", bm.json.list(sources))])
     }?
 }
 
@@ -831,11 +889,11 @@ pub fn find(path: str, q: str) -> std.json.Value needs { View } fails { bm.Error
     bm.db.with(path) { d =>
         d.script("BEGIN")?
         // Control characters mark matches, since code is full of brackets.
-        let sessions = d.objects("SELECT s.session_id,s.agent,s.host,s.project,s.title,s.last_event_at,s.event_count,
+        let sessions = d.objects_bounded("SELECT s.session_id,s.agent,s.host,s.project,s.title,s.last_event_at,s.event_count,
             snippet(sessions_fts,-1,char(1),char(2),'…',18) snippet
          FROM sessions_fts JOIN sessions s ON s.rowid=sessions_fts.rowid
          WHERE sessions_fts MATCH ?1 AND s.event_count>0
-         ORDER BY sessions_fts.rank LIMIT 8", [bm.sqlite.text(query)])?
+         ORDER BY sessions_fts.rank,s.session_id LIMIT 8", [bm.sqlite.text(query)], MAX_PAGE_BYTES)?
         // People look for what was said, and recently. Rank is negative, so scale it: prompts and
         // replies weigh more, and 90 days halves a match.
         let best = d.rows("SELECT e.id FROM events_fts JOIN events e ON e.id=events_fts.rowid
@@ -843,16 +901,16 @@ pub fn find(path: str, q: str) -> std.json.Value needs { View } fails { bm.Error
          ORDER BY events_fts.rank
             * CASE e.event_type WHEN 'user_message' THEN 2.0 WHEN 'assistant_message' THEN 1.6
                 WHEN 'tool_call' THEN 1.1 ELSE 1.0 END
-            / (1.0+max(0,?2-e.ts_ms)/7776000000.0)
+            / (1.0+max(0,?2-e.ts_ms)/7776000000.0),e.id
          LIMIT 80", [bm.sqlite.text(query), bm.sqlite.int(bm.now_ms())])?
         let ids: Vec<str> = []
         for r in best { ids.push("${r[0].as_int()}") }
         // The best rows in a second pass, as each statement holds every match of a prefix.
-        let hits = d.objects("WITH best AS MATERIALIZED (SELECT value AS id,key AS place FROM json_each(?2)) SELECT e.session_id,e.seq,e.event_type,e.tool_name,e.ts_ms,s.agent,s.host,s.project,
+        let hits = d.objects_bounded("WITH best AS MATERIALIZED (SELECT value AS id,key AS place FROM json_each(?2)) SELECT e.session_id,e.seq,e.event_type,e.tool_name,e.ts_ms,s.agent,s.host,s.project,
             s.title,s.event_count,snippet(events_fts,0,char(1),char(2),'…',22) snippet
          FROM events_fts CROSS JOIN best ON best.id=+events_fts.rowid CROSS JOIN events e ON e.id=best.id
             CROSS JOIN sessions s USING(session_id)
-         WHERE events_fts MATCH ?1 ORDER BY best.place", [bm.sqlite.text(query), bm.sqlite.text("[${std.text.join(ids, ",")}]")])?
+         WHERE events_fts MATCH ?1 ORDER BY best.place", [bm.sqlite.text(query), bm.sqlite.text("[${std.text.join(ids, ",")}]")], MAX_PAGE_BYTES)?
         let seen: Vec<str> = []
         let events: Vec<std.json.Value> = []
         for e in hits {

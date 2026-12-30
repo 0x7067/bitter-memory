@@ -5,12 +5,15 @@ namespace bm
 pub enum Fault {
     /// Bad input or a failed check.
     Refused
+    /// The caller sent or asked for more bytes than a limit allows.
+    TooLarge
     /// The server answered with this status.
     Status { code: u16 }
     /// The server could not be reached or did not answer in time.
     Offline
     Sqlite { code: i32 }
     Io
+    Internal
 }
 
 pub struct Error {
@@ -24,9 +27,39 @@ impl std.Show for Error {
 
 pub fn refused(msg: str) -> Error { Error { fault: .Refused, msg: msg.clone() } }
 
+pub fn internal(msg: str) -> Error { Error { fault: .Internal, msg: msg.clone() } }
+
+/// Failing an internal check cannot be fixed by changing the request.
+pub fn invariant(ok: bool, msg: str) fails { Error } {
+    if !ok { fail internal(msg) }
+}
+
+pub fn oversized(msg: str) -> Error { Error { fault: .TooLarge, msg: msg.clone() } }
+
 pub fn Error.io(e: std.sys.IoError) -> Error { Error { fault: .Io, msg: "$e" } }
 
 pub fn Error.context(e: Error, what: str) -> Error { Error { fault: e.fault, msg: "$what: ${e.msg}" } }
+
+/// Whether a SQLite failure is transient enough for a client to retry.
+fn retryable_sqlite(code: i32) -> bool {
+    // Extended SQLite codes carry the primary result in their low byte.
+    let primary = code & 255
+    primary == 5 || primary == 6 || primary == 7 || primary == 10 || primary == 13 || primary == 15
+}
+
+/// HTTP status for a failure crossing the API boundary. Validation is 422, oversized input is 413,
+/// and storage and internal errors are 5xx so clients keep their spool and try again.
+pub fn status_of(fault: Fault) -> u16 {
+    match fault {
+        .Refused => 422,
+        .TooLarge => 413,
+        .Status { code } => code,
+        .Offline => 503,
+        .Io => 503,
+        .Internal => 500,
+        .Sqlite { code } => if retryable_sqlite(code) { 503 } else { 500 },
+    }
+}
 
 /// Fails with `msg` unless `ok`.
 pub fn ensure(ok: bool, msg: str) fails { Error } {
