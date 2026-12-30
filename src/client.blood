@@ -211,7 +211,7 @@ pub fn Client.queued(c: Client) -> Vec<str> needs { std.sys.Fs } fails { Error }
     out
 }
 
-priv fn read_queued(path: str) -> Batch needs { std.sys.Fs } fails { Error } {
+pub fn read_queued(path: str) -> Batch needs { std.sys.Fs } fails { Error } {
     let out = Batch {}
     let .Some(bytes) = files.read(path)? else { fail refused("$path is gone") }
     let text = try { bytes.to_str()? } catch { _ => fail refused("spool file is not UTF-8") }
