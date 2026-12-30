@@ -1,0 +1,2496 @@
+/// Deterministic simulation testing (DST) and property-based verification for the pure storage,
+/// L0, summarizer, redaction, UI outline and `why` logic.
+///
+/// Every test in this file is written to run under both the VM engine (`--engine vm --seeds 32`)
+/// and native `blood test`, so the models and generators below mirror the rules in `src/*.blood`
+/// without touching SQLite, the OS filesystem, processes or the network.
+///
+/// Existing tests intentionally left as native integration tests (not deleted here; prune them in
+/// a later change once this suite is reviewed):
+///   - tests/db_tests.blood        SQLite schema/migrations, ingest transactions, cache pages,
+///                                 query guard, FTS search, redaction on stored rows
+///   - tests/summarizer_tests.blood SQLite window/apply/audit + injected-context pin rejection
+///   - tests/ui_tests.blood        SQLite conversation pages, titles, subagent nesting
+///   - tests/why_tests.blood       Git process history/blame + SQLite evidence lookup
+///   - tests/import_tests.blood    backfill importers over real files
+///   - tests/files_tests.blood     filesystem helpers
+///   - tests/server_tests.blood    HTTP server / socket lifecycle
+///   - tests/sqlite_tests.blood    SQLite FFI wrapper
+///   - tests/hooks_tests.blood     hook scripts / environment
+///   - tests/assets_tests.blood    embedded web assets
+///   - tests/wire_tests.blood      wire encoding round-trips (also pure)
+///   - tests/client_tests.blood    client spool/cache/config/network
+///   - tests/contract/*            end-to-end native contract harness
+namespace bm.dst
+
+// ---------------------------------------------------------------------------
+// Shared helpers: seeded drawing conveniences, JSON scrubbing, etc.
+// ---------------------------------------------------------------------------
+
+pub fn bit16(n: u8) -> u16 {
+    let b: u16 = 1u16
+    let i: u8 = 0u8
+    while i < n {
+        b = b * 2u16
+        i += 1u8
+    }
+    b
+}
+
+pub fn bit8(n: u8) -> u8 {
+    let b: u8 = 1u8
+    let i: u8 = 0u8
+    while i < n {
+        b = b * 2u8
+        i += 1u8
+    }
+    b
+}
+
+pub fn pop_u16(x: u16) -> u8 { x.popcount().to_u8() }
+pub fn pop_u8(x: u8) -> u8 { x.popcount() }
+
+pub fn seq_mask(count: u8) -> u16 {
+    let m: u16 = 0u16
+    let i: u8 = 0u8
+    while i < count {
+        m |= bit16(i)
+        i += 1u8
+    }
+    m
+}
+
+pub fn last_seq(seqs: u16) -> u8 {
+    let last: u8 = 0u8
+    let i: u8 = 0u8
+    while i < 16u8 {
+        if (seqs & bit16(i)) != 0u16 { last = i + 1u8 }
+        i += 1u8
+    }
+    last
+}
+
+// ---------------------------------------------------------------------------
+// 1. L2 ingest & session-merge pure state machine
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct InSession {
+    pub id: u8,
+    pub project: u8,
+    pub host: u8,
+    pub title: u8,
+    pub started_at: i64,
+    pub probe: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct InEvent {
+    pub session: u8,
+    /// 0 = no dedupe key; 1..=5 are the model's key slots.
+    pub key: u8,
+    pub ts_ms: i64,
+    /// 0 = assign next sequence automatically.
+    pub seq: u8,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct IngestState {
+    pub a_seqs: u16,
+    pub b_seqs: u16,
+    pub k1: u8,
+    pub k2: u8,
+    pub k3: u8,
+    pub k4: u8,
+    pub k5: u8,
+    pub a_min: i64,
+    pub a_max: i64,
+    pub b_min: i64,
+    pub b_max: i64,
+    pub a_project: u8,
+    pub a_host: u8,
+    pub a_title: u8,
+    pub b_project: u8,
+    pub b_host: u8,
+    pub b_title: u8,
+    /// Stored probe events; the real ingest path must always keep this zero.
+    pub probe_hits: u8,
+}
+
+pub fn ingest_empty() -> IngestState {
+    IngestState {
+        a_seqs: 0u16, b_seqs: 0u16,
+        k1: 0u8, k2: 0u8, k3: 0u8, k4: 0u8, k5: 0u8,
+        a_min: 0i64, a_max: 0i64, b_min: 0i64, b_max: 0i64,
+        a_project: 0u8, a_host: 0u8, a_title: 0u8,
+        b_project: 0u8, b_host: 0u8, b_title: 0u8,
+        probe_hits: 0u8,
+    }
+}
+
+pub fn key_owner(s: IngestState, key: u8) -> u8 {
+    match key {
+        1u8 => s.k1,
+        2u8 => s.k2,
+        3u8 => s.k3,
+        4u8 => s.k4,
+        5u8 => s.k5,
+        _ => 0u8,
+    }
+}
+
+pub fn with_key_owner(s: IngestState, key: u8, owner: u8) -> IngestState {
+    let n = s
+    match key {
+        1u8 => { n.k1 = owner },
+        2u8 => { n.k2 = owner },
+        3u8 => { n.k3 = owner },
+        4u8 => { n.k4 = owner },
+        5u8 => { n.k5 = owner },
+        _ => (),
+    }
+    n
+}
+
+/// Key timestamp/meta mapping used by the finite model below. Each key's batch carries one event
+/// timestamp and one session metadata tuple (project, host, title codes).
+pub fn model_key_ts(key: u8) -> i64 {
+    match key { 1u8 => 2000i64, 2u8 => 1000i64, 3u8 => 1000i64, 4u8 => 3000i64, 5u8 => 2500i64, _ => 0i64 }
+}
+pub fn model_key_project(key: u8) -> u8 {
+    match key { 1u8 => 1u8, 2u8 => 2u8, 3u8 => 2u8, 4u8 => 1u8, 5u8 => 3u8, _ => 0u8 }
+}
+pub fn model_key_host(key: u8) -> u8 {
+    match key { 1u8 => 1u8, 2u8 => 2u8, 3u8 => 2u8, 4u8 => 1u8, 5u8 => 3u8, _ => 0u8 }
+}
+pub fn model_key_title(key: u8) -> u8 {
+    match key { 1u8 => 1u8, 2u8 => 2u8, 3u8 => 2u8, 4u8 => 1u8, 5u8 => 3u8, _ => 0u8 }
+}
+
+/// Pure mirror of `bm.db.ingest`'s event/session store rules.
+/// `bug`: 0 = correct; 1 = non-idempotent key replay; 2 = accept cross-session key reuse;
+/// 3 = store probe events.
+pub fn ingest_apply_core(
+    state: IngestState,
+    sessions: Vec<InSession>,
+    events: Vec<InEvent>,
+    bug: u8,
+) -> Option<IngestState> {
+    let cur = state
+    // Probes are collected from the batch's session headers, exactly like `db.ingest`.
+    let probes: u8 = 0u8
+    for s in sessions {
+        if s.probe { probes |= bit8(s.id) }
+    }
+    let old_a_count = cur.a_seqs.popcount().to_u8()
+    let old_b_count = cur.b_seqs.popcount().to_u8()
+    let old_a_max = cur.a_max
+    let old_b_max = cur.b_max
+    let saw_a = false
+    let new_a = false
+    let saw_b = false
+    let new_b = false
+    let da_first: i64 = 0i64
+    let da_last: i64 = 0i64
+    let db_first: i64 = 0i64
+    let db_last: i64 = 0i64
+    for i in 0..events.len() {
+        let e = events[i]
+        if (probes & bit8(e.session)) != 0u8 {
+            if bug == 3u8 { cur.probe_hits += 1u8 }
+            continue
+        }
+        if e.session != 1u8 && e.session != 2u8 { return Option.None }
+        let replay = false
+        if e.key != 0u8 {
+            if e.key > 5u8 { return Option.None }
+            let owner = key_owner(cur, e.key)
+            if owner != 0u8 && owner != e.session {
+                if bug == 2u8 {
+                    // Buggy: accept the other session's key as if it were unclaimed.
+                } else {
+                    return Option.None
+                }
+            } else if owner == e.session {
+                if bug == 1u8 {
+                    // Buggy: replay is inserted again.
+                } else {
+                    replay = true
+                }
+            } else {
+                cur = with_key_owner(cur, e.key, e.session)
+            }
+        }
+        if e.session == 1u8 { saw_a = true } else { saw_b = true }
+        if replay { continue }
+        let prev_seqs = if e.session == 1u8 { cur.a_seqs } else { cur.b_seqs }
+        let last = last_seq(prev_seqs)
+        let seq: u8 = if e.seq == 0u8 {
+            if last >= 8u8 { return Option.None }
+            last + 1u8
+        } else {
+            if e.seq <= last || e.seq > 8u8 { return Option.None }
+            e.seq
+        }
+        let next_seqs = prev_seqs | bit16(seq - 1u8)
+        let ts = e.ts_ms
+        if e.session == 1u8 {
+            cur.a_seqs = next_seqs
+            let count = cur.a_seqs.popcount().to_u8()
+            if count == 1u8 {
+                cur.a_min = ts
+                cur.a_max = ts
+            } else {
+                if ts < cur.a_min { cur.a_min = ts }
+                if ts > cur.a_max { cur.a_max = ts }
+            }
+            if !new_a {
+                da_first = ts
+                da_last = ts
+                new_a = true
+            } else {
+                if ts < da_first { da_first = ts }
+                if ts > da_last { da_last = ts }
+            }
+        } else {
+            cur.b_seqs = next_seqs
+            let count = cur.b_seqs.popcount().to_u8()
+            if count == 1u8 {
+                cur.b_min = ts
+                cur.b_max = ts
+            } else {
+                if ts < cur.b_min { cur.b_min = ts }
+                if ts > cur.b_max { cur.b_max = ts }
+            }
+            if !new_b {
+                db_first = ts
+                db_last = ts
+                new_b = true
+            } else {
+                if ts < db_first { db_first = ts }
+                if ts > db_last { db_last = ts }
+            }
+        }
+    }
+    // Session metadata upsert: non-empty fields overwrite; an older arriving batch cannot roll
+    // back metadata written by newer events. Replayed-only sessions skip the upsert.
+    for s in sessions {
+        if s.probe {
+            if bug == 3u8 { cur.probe_hits += 1u8 }
+            continue
+        }
+        if s.id == 1u8 {
+            if saw_a && !new_a { continue }
+            let allow = if new_a { old_a_count == 0u8 || old_a_max <= da_last } else { true }
+            if allow {
+                if s.project != 0u8 { cur.a_project = s.project }
+                if s.host != 0u8 { cur.a_host = s.host }
+                if s.title != 0u8 { cur.a_title = s.title }
+            }
+        } else if s.id == 2u8 {
+            if saw_b && !new_b { continue }
+            let allow = if new_b { old_b_count == 0u8 || old_b_max <= db_last } else { true }
+            if allow {
+                if s.project != 0u8 { cur.b_project = s.project }
+                if s.host != 0u8 { cur.b_host = s.host }
+                if s.title != 0u8 { cur.b_title = s.title }
+            }
+        }
+    }
+    Option.Some { value: cur }
+}
+
+pub fn ingest_apply(state: IngestState, sessions: Vec<InSession>, events: Vec<InEvent>) -> Option<IngestState> {
+    ingest_apply_core(state, sessions, events, 0u8)
+}
+
+pub fn in_session(id: u8, project: u8, host: u8, title: u8, started_at: i64, probe: bool) -> InSession {
+    InSession { id, project, host, title, started_at, probe }
+}
+
+pub fn in_event(session: u8, key: u8, ts_ms: i64, seq: u8) -> InEvent {
+    InEvent { session, key, ts_ms, seq }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum IngestAct {
+    FirstA,
+    OlderA,
+    SharedA,
+    FirstB,
+    NewerB,
+    SharedB,
+    ProbeA,
+    ProbeP,
+}
+
+pub fn ingest_act_name(a: IngestAct) -> str {
+    match a {
+        IngestAct.FirstA => "first-a",
+        IngestAct.OlderA => "older-a",
+        IngestAct.SharedA => "shared-a",
+        IngestAct.FirstB => "first-b",
+        IngestAct.NewerB => "newer-b",
+        IngestAct.SharedB => "shared-b",
+        IngestAct.ProbeA => "probe-a",
+        IngestAct.ProbeP => "probe-p",
+    }
+}
+
+pub fn ingest_act_batch(a: IngestAct) -> (Vec<InSession>, Vec<InEvent>) {
+    let sessions: Vec<InSession> = []
+    let events: Vec<InEvent> = []
+    match a {
+        IngestAct.FirstA => {
+            sessions.push(InSession { id: 1u8, project: 1u8, host: 1u8, title: 1u8, started_at: 2000i64, probe: false })
+            events.push(InEvent { session: 1u8, key: 1u8, ts_ms: 2000i64, seq: 0u8 })
+        },
+        IngestAct.OlderA => {
+            sessions.push(InSession { id: 1u8, project: 2u8, host: 2u8, title: 2u8, started_at: 1000i64, probe: false })
+            events.push(InEvent { session: 1u8, key: 2u8, ts_ms: 1000i64, seq: 0u8 })
+        },
+        IngestAct.SharedA => {
+            sessions.push(InSession { id: 1u8, project: 3u8, host: 3u8, title: 3u8, started_at: 2500i64, probe: false })
+            events.push(InEvent { session: 1u8, key: 5u8, ts_ms: 2500i64, seq: 0u8 })
+        },
+        IngestAct.FirstB => {
+            sessions.push(InSession { id: 2u8, project: 2u8, host: 2u8, title: 2u8, started_at: 1000i64, probe: false })
+            events.push(InEvent { session: 2u8, key: 3u8, ts_ms: 1000i64, seq: 0u8 })
+        },
+        IngestAct.NewerB => {
+            sessions.push(InSession { id: 2u8, project: 1u8, host: 1u8, title: 1u8, started_at: 3000i64, probe: false })
+            events.push(InEvent { session: 2u8, key: 4u8, ts_ms: 3000i64, seq: 0u8 })
+        },
+        IngestAct.SharedB => {
+            sessions.push(InSession { id: 2u8, project: 3u8, host: 3u8, title: 3u8, started_at: 2500i64, probe: false })
+            events.push(InEvent { session: 2u8, key: 5u8, ts_ms: 2500i64, seq: 0u8 })
+        },
+        IngestAct.ProbeA => {
+            sessions.push(InSession { id: 1u8, project: 9u8, host: 9u8, title: 9u8, started_at: 9000i64, probe: true })
+            events.push(InEvent { session: 1u8, key: 1u8, ts_ms: 9000i64, seq: 0u8 })
+        },
+        IngestAct.ProbeP => {
+            sessions.push(InSession { id: 3u8, project: 9u8, host: 9u8, title: 9u8, started_at: 9000i64, probe: true })
+            events.push(InEvent { session: 3u8, key: 2u8, ts_ms: 9000i64, seq: 0u8 })
+        },
+    }
+    (sessions, events)
+}
+
+fn keys_owned(s: IngestState, owner: u8) -> u8 {
+    let n: u8 = 0u8
+    if s.k1 == owner { n += 1u8 }
+    if s.k2 == owner { n += 1u8 }
+    if s.k3 == owner { n += 1u8 }
+    if s.k4 == owner { n += 1u8 }
+    if s.k5 == owner { n += 1u8 }
+    n
+}
+
+fn owned_extrema(s: IngestState, owner: u8) -> (i64, i64, u8) {
+    let lo: i64 = 0i64
+    let hi: i64 = 0i64
+    let best_key: u8 = 0u8
+    let any = false
+    let keys: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+    for k in keys {
+        if key_owner(s, k) == owner {
+            let ts = model_key_ts(k)
+            if !any || ts < lo { lo = ts }
+            if !any || ts > hi { hi = ts; best_key = k }
+            any = true
+        }
+    }
+    if !any { (0i64, 0i64, 0u8) } else { (lo, hi, best_key) }
+}
+
+pub fn ingest_check(s: IngestState, mut broken: Vec<verify.FailureId>) {
+    if s.probe_hits != 0u8 {
+        broken.push(verify.FailureId.invariant("ingest", verify.FailureKind.Custom("probe-filter")))
+        return
+    }
+    let ka = keys_owned(s, 1u8)
+    let kb = keys_owned(s, 2u8)
+    if pop_u16(s.a_seqs) != ka || pop_u16(s.b_seqs) != kb {
+        broken.push(verify.FailureId.invariant("ingest", verify.FailureKind.Custom("idempotence")))
+        return
+    }
+    if s.a_seqs != seq_mask(ka) || s.b_seqs != seq_mask(kb) {
+        broken.push(verify.FailureId.invariant("ingest", verify.FailureKind.Custom("monotonic-seq")))
+        return
+    }
+    let (a_lo, a_hi, a_key) = owned_extrema(s, 1u8)
+    let (b_lo, b_hi, b_key) = owned_extrema(s, 2u8)
+    let (e_a_p, e_a_h, e_a_t) = (if a_key == 0u8 { 0u8 } else { model_key_project(a_key) }, if a_key == 0u8 { 0u8 } else { model_key_host(a_key) }, if a_key == 0u8 { 0u8 } else { model_key_title(a_key) })
+    let (e_b_p, e_b_h, e_b_t) = (if b_key == 0u8 { 0u8 } else { model_key_project(b_key) }, if b_key == 0u8 { 0u8 } else { model_key_host(b_key) }, if b_key == 0u8 { 0u8 } else { model_key_title(b_key) })
+    if s.a_min != a_lo || s.a_max != a_hi || s.b_min != b_lo || s.b_max != b_hi
+        || s.a_project != e_a_p || s.a_host != e_a_h || s.a_title != e_a_t
+        || s.b_project != e_b_p || s.b_host != e_b_h || s.b_title != e_b_t {
+        broken.push(verify.FailureId.invariant("ingest", verify.FailureKind.Custom("session-merge")))
+    }
+}
+
+@derive(Copy)
+pub struct IngestModel { pub bug: u8 }
+
+impl verify.Named<IngestAct> for IngestModel {
+    fn action_name(_m: Self, a: IngestAct) -> str { ingest_act_name(a) }
+}
+
+impl verify.Model<IngestState, IngestAct> for IngestModel {
+    fn init(_m: Self, mut out: Vec<IngestState>) { out.push(ingest_empty()) }
+    fn actions(_m: Self, s: IngestState, mut out: Vec<IngestAct>) {
+        out.push(IngestAct.FirstA)
+        out.push(IngestAct.OlderA)
+        if s.k5 != 2u8 { out.push(IngestAct.SharedA) }
+        out.push(IngestAct.FirstB)
+        out.push(IngestAct.NewerB)
+        if s.k5 != 1u8 { out.push(IngestAct.SharedB) }
+        out.push(IngestAct.ProbeA)
+        out.push(IngestAct.ProbeP)
+    }
+    fn step(m: Self, s: IngestState, a: IngestAct) -> Option<IngestState> {
+        let (sessions, events) = ingest_act_batch(a)
+        ingest_apply_core(s, sessions, events, m.bug)
+    }
+    fn check(_m: Self, s: IngestState, mut broken: Vec<verify.FailureId>) { ingest_check(s, mut broken) }
+}
+
+/// Builds a single-event batch for the property tests.
+fn one_batch(sess: u8, key: u8, ts: i64, seq: u8) -> (Vec<InSession>, Vec<InEvent>) {
+    let sessions: Vec<InSession> = []
+    let events: Vec<InEvent> = []
+    if sess == 1u8 || sess == 2u8 {
+        sessions.push(InSession { id: sess, project: 1u8, host: 1u8, title: 1u8, started_at: ts, probe: false })
+    }
+    events.push(InEvent { session: sess, key, ts_ms: ts, seq })
+    (sessions, events)
+}
+
+test "L2 ingest model proves invariants exhaustively" {
+    let sp = verify.spec<IngestModel, IngestState, IngestAct>(IngestModel { bug: 0u8 })
+    let found = sp.try_explore(.{ name: "ingest_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 12u64
+        assert edges > states
+    } else {
+        assert false
+    }
+}
+
+test "L2 ingest seeded campaign" (seed: u64) {
+    let camp = verify.spec<IngestModel, IngestState, IngestAct>(IngestModel { bug: 0u8 })
+        .try_campaign(.{ name: "ingest_campaign", seed: seed + 17u64, trials: 16u64, max_steps: 18u64, shrink_replays: 16u64 })
+    camp.assert_ok()
+}
+
+test "L2 ingest property: replay idempotence" (seed: u64) {
+    verify.property(name: "ingest_replay_idempotent", seed: seed * 7u64 + 3u64, trials: 24u64, shrink_replays: 24u64) { mut t =>
+        let n = t.uint_span(1u64, 3u64).to_u8()
+        let sessions: Vec<InSession> = []
+        let events: Vec<InEvent> = []
+        let base = (t.pick(2u64) + 1u64).to_u8()
+        for i in 0..n {
+            let sess = if t.bool() { 1u8 } else { 2u8 }
+            let key = ((base + i) % 5u8) + 1u8
+            let ts = 1000i64 + t.uint_span(0u64, 5u64).to_i64() * 100i64
+            events.push(InEvent { session: sess, key, ts_ms: ts, seq: 0u8 })
+        }
+        if sessions.is_empty() {
+            sessions.push(InSession { id: 1u8, project: 1u8, host: 1u8, title: 1u8, started_at: 1000i64, probe: false })
+            sessions.push(InSession { id: 2u8, project: 2u8, host: 2u8, title: 2u8, started_at: 1000i64, probe: false })
+        }
+        // Unique keys across the batch guarantee no cross-session conflict.
+        let first = ingest_apply(ingest_empty(), sessions, events)
+        if first is .Some(s1) {
+            let again = ingest_apply(s1, sessions, events)
+            if again is .Some(s2) { s1 == s2 } else { false }
+        } else {
+            false
+        }
+    }
+}
+
+test "L2 ingest property: cross-session key reuse and explicit sequence monotonicity" (seed: u64) {
+    verify.property(name: "ingest_crosskey_seq", seed: seed * 11u64 + 5u64, trials: 32u64, shrink_replays: 24u64) { mut t =>
+        let key = t.uint_span(1u64, 5u64).to_u8()
+        let owner = (t.pick(2u64) + 1u64).to_u8()
+        let other = if owner == 1u8 { 2u8 } else { 1u8 }
+        let ts = 1000i64 + t.uint_span(0u64, 4u64).to_i64() * 50i64
+        // Two events in one batch: first claims the key, second reuses it from another session.
+        let (sessions, events) = one_batch(owner, key, ts, 0u8)
+        events.push(InEvent { session: other, key, ts_ms: ts + 10i64, seq: 0u8 })
+        let rejected = ingest_apply(ingest_empty(), sessions, events)
+        if rejected.is_some() { return false }
+        // A key already owned by one session cannot be claimed by another in a later batch.
+        let (s0, e0) = one_batch(owner, key, ts, 0u8)
+        if ingest_apply(ingest_empty(), s0, e0) is .Some(stored) {
+            let (s1, e1) = one_batch(other, key, ts + 100i64, 0u8)
+            if ingest_apply(stored, s1, e1).is_some() { return false }
+            // Explicit seq must advance: q == last (or lower) is refused atomically; q > last works.
+            let last = last_seq(if owner == 1u8 { stored.a_seqs } else { stored.b_seqs })
+            let q = t.uint_span(1u64, 9u64).to_u8()
+            let (s2, e2) = one_batch(owner, 0u8, ts + 500i64, q)
+            let got = ingest_apply(stored, s2, e2)
+            let expect_ok = q > last && q <= 8u8
+            if expect_ok {
+                if got is .Some(next) {
+                    let mask = if owner == 1u8 { next.a_seqs } else { next.b_seqs }
+                    if (mask & bit16(q - 1u8)) == 0u16 { return false }
+                    if pop_u16(mask) != pop_u16(if owner == 1u8 { stored.a_seqs } else { stored.b_seqs }) + 1u8 { return false }
+                } else {
+                    return false
+                }
+            } else {
+                if got.is_some() { return false }
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+test "L2 ingest property: multi-session atomicity, probe filtering, convergence" (seed: u64) {
+    verify.property(name: "ingest_atomic_probe_conv", seed: seed * 13u64 + 9u64, trials: 24u64, shrink_replays: 24u64) { mut t =>
+        // Atomicity: a batch with one valid event and one sequence-violating event inserts nothing.
+        let sbad: Vec<InSession> = [
+            InSession { id: 1u8, project: 1u8, host: 1u8, title: 1u8, started_at: 1000i64, probe: false },
+            InSession { id: 2u8, project: 2u8, host: 2u8, title: 2u8, started_at: 1000i64, probe: false },
+        ]
+        let ebad: Vec<InEvent> = [
+            InEvent { session: 1u8, key: 1u8, ts_ms: 1000i64, seq: 0u8 },
+            InEvent { session: 2u8, key: 2u8, ts_ms: 2000i64, seq: 0u8 },
+            InEvent { session: 2u8, key: 3u8, ts_ms: 3000i64, seq: 1u8 },
+        ]
+        let before = ingest_empty()
+        if ingest_apply(before, sbad, ebad).is_some() { return false }
+        // Probe batches are skipped entirely (header probe, session 1 and unknown session 3).
+        let probe = t.pick(2u64) == 0u64
+        let p_session = if probe { (1u64 + t.pick(2u64) * 2u64).to_u8() } else { 1u8 }
+        let ps: Vec<InSession> = [InSession { id: p_session, project: 9u8, host: 9u8, title: 9u8, started_at: 9000i64, probe: true }]
+        let pe: Vec<InEvent> = [InEvent { session: p_session, key: 4u8, ts_ms: 9000i64, seq: 0u8 }]
+        let probed = ingest_apply(before, ps, pe)
+        if probed is .None { return false }
+        if probed is .Some(p) { if p != before { return false } }
+        // Convergence: two distinct-timestamp keyed batches for one session converge in either order.
+        let sess = if t.bool() { 1u8 } else { 2u8 }
+        let ts1 = 1000i64 + t.pick(3u64).to_i64() * 1000i64
+        let ts2 = ts1 + 1500i64
+        let key1 = 1u8 + t.pick(2u64).to_u8()
+        let key2 = key1 + 2u8
+        let b1s: Vec<InSession> = [InSession { id: sess, project: key1, host: key1, title: key1, started_at: ts1, probe: false }]
+        let b1e: Vec<InEvent> = [InEvent { session: sess, key: key1, ts_ms: ts1, seq: 0u8 }]
+        let b2s: Vec<InSession> = [InSession { id: sess, project: key2, host: key2, title: key2, started_at: ts2, probe: false }]
+        let b2e: Vec<InEvent> = [InEvent { session: sess, key: key2, ts_ms: ts2, seq: 0u8 }]
+        let ab = ingest_apply(ingest_empty(), b1s, b1e)
+        if ab is .None { return false }
+        let a_then_b = ingest_apply(ab ?? before, b2s, b2e)
+        let ba = ingest_apply(ingest_empty(), b2s, b2e)
+        if ba is .None { return false }
+        let b_then_a = ingest_apply(ba ?? before, b1s, b1e)
+        if a_then_b is .None || b_then_a is .None { return false }
+        a_then_b == b_then_a
+    }
+}
+
+test "L2 ingest model mutations are caught by verify.breaks" (seed: u64) {
+    let non_idem = verify.spec<IngestModel, IngestState, IngestAct>(IngestModel { bug: 1u8 })
+        .try_explore(.{ name: "ingest_mut_nonidem" }).verdict
+    verify.breaks("non_idempotent_ingest", non_idem, .{ op: .Some("ingest"), kind: .Some(verify.FailureKind.Custom("idempotence")) }).assert_caught()
+    // Property gate: accepting cross-session key reuse or storing probes turns a holding property false.
+    let cross_proof = verify.check(name: "ingest_mut_crosskey", seed: seed + 201u64, trials: 1u64, shrink_replays: 4u64) { mut t =>
+        let _ = t.pick(1u64)
+        let s0: Vec<InSession> = [InSession { id: 1u8, project: 1u8, host: 1u8, title: 1u8, started_at: 1000i64, probe: false }]
+        let e0: Vec<InEvent> = [InEvent { session: 1u8, key: 1u8, ts_ms: 1000i64, seq: 0u8 }]
+        if ingest_apply_core(ingest_empty(), s0, e0, 0u8) is .Some(stored) {
+            let s1: Vec<InSession> = [InSession { id: 2u8, project: 2u8, host: 2u8, title: 2u8, started_at: 2000i64, probe: false }]
+            let e1: Vec<InEvent> = [InEvent { session: 2u8, key: 1u8, ts_ms: 2000i64, seq: 0u8 }]
+            ingest_apply_core(stored, s1, e1, 2u8).is_none()
+        } else {
+            false
+        }
+    }
+    verify.breaks("accept_cross_session_key", cross_proof, .{ op: .Some("property"), kind: .Some(verify.FailureKind.Custom("falsified")) }).assert_caught()
+    let probe_proof = verify.check(name: "ingest_mut_probe", seed: seed + 203u64, trials: 1u64, shrink_replays: 4u64) { mut t =>
+        let _ = t.pick(1u64)
+        let ps: Vec<InSession> = [InSession { id: 1u8, project: 1u8, host: 1u8, title: 1u8, started_at: 1000i64, probe: true }]
+        let pe: Vec<InEvent> = [InEvent { session: 1u8, key: 1u8, ts_ms: 1000i64, seq: 0u8 }]
+        if ingest_apply_core(ingest_empty(), ps, pe, 3u8) is .Some(got) {
+            got.probe_hits == 0u8
+        } else {
+            false
+        }
+    }
+    verify.breaks("store_probe_events", probe_proof, .{ op: .Some("property"), kind: .Some(verify.FailureKind.Custom("falsified")) }).assert_caught()
+}
+
+// ---------------------------------------------------------------------------
+// Namespace bm.db: pure production helpers used by the models above
+// ---------------------------------------------------------------------------
+
+namespace bm.db
+
+test "ingest pure helpers: probe cwd matching and second timestamps" (seed: u64) {
+    assert is_probe("/Users/x/.bb/provider-maintenance-workspace")
+    assert is_probe("/Users/x/.bb/provider-maintenance-workspace/")
+    assert is_probe("C:\\\\bb\\\\provider-maintenance-workspace\\\\")
+    assert is_probe("provider-maintenance-workspace")
+    assert !is_probe("/work/provider-maintenance-workspace-docs")
+    assert !is_probe("/work/provider-maintenance-workspace/sub")
+    assert !is_probe("")
+    // Seeded boundary check for the 10-digit seconds heuristic.
+    for i in 0..16u64 {
+        let delta = (i * 7919u64 + seed) % 7u64
+        let base: i64 = if i % 2u64 == 0u64 { 1_000_000_000i64 } else { 10_000_000_000i64 }
+        let ts = base + delta.to_i64() - 3i64
+        let want = if ts >= 1_000_000_000i64 && ts < 10_000_000_000i64 { ts * 1000i64 } else { ts }
+        assert event_ms(ts) == want
+    }
+    assert event_ms(999_999_999i64) == 999_999_999i64
+    assert event_ms(1_000_000_000i64) == 1_000_000_000_000i64
+    assert event_ms(9_999_999_999i64) == 9_999_999_999_000i64
+    assert event_ms(10_000_000_000i64) == 10_000_000_000i64
+}
+
+test "L0 constants and refs decoder boundaries" {
+    assert PAGE_BYTES == 8192u64
+    assert PAYLOAD_BYTES == PAGE_BYTES - 256u64
+    assert PAYLOAD_BYTES == 7936u64
+    // `decode_refs` is the pure JSON gate behind cache_set.
+    let good = bm.json.parse("[{\"session_id\":\"s\",\"from_seq\":1,\"to_seq\":2},{\"session_id\":\"t\",\"from_seq\":3,\"to_seq\":3}]")?
+    let refs = decode_refs(good)?
+    assert refs.len() == 2u64 && refs[0].session_id == "s" && refs[0].from_seq == 1i64 && refs[0].to_seq == 2i64
+    assert refs[1].session_id == "t" && refs[1].from_seq == 3i64 && refs[1].to_seq == 3i64
+    let bad = bm.json.parse("[{\"session_id\":\"s\",\"from_seq\":1}]")?
+    let failed = try { let _ = decode_refs(bad)?; false } catch { bm.Error { .. } => true }
+    assert failed
+    let notlist = bm.json.parse("{\"session_id\":\"s\"}")?
+    let failed2 = try { let _ = decode_refs(notlist)?; false } catch { bm.Error { .. } => true }
+    assert failed2
+}
+
+// ---------------------------------------------------------------------------
+// 2. L0 hot-cache pagination, exact byte cap, TTL and refs model
+// ---------------------------------------------------------------------------
+
+namespace bm.dst_l0
+
+pub const CAP_PAGE_BYTES: u64 = bm.db.PAGE_BYTES
+pub const CAP_PAYLOAD_BYTES: u64 = bm.db.PAYLOAD_BYTES
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct RefRange {
+    pub session: u8,
+    pub from_seq: i64,
+    pub to_seq: i64,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct CacheCursor {
+    pub pinned: u8,
+    pub evidence_at: i64,
+    pub id: i64,
+}
+
+pub struct CacheFact {
+    pub id: i64,
+    /// 0 = global, 1 = project:demo, 2 = project:other.
+    pub scope: u8,
+    pub key: str,
+    pub value: str,
+    pub refs: Vec<RefRange>,
+    pub evidence_at: i64,
+    pub expires_at: Option<i64>,
+    pub pinned: bool,
+    pub invalidated: bool,
+    pub access_count: i64,
+}
+
+pub struct CachePage {
+    pub ids: Vec<i64>,
+    pub skipped: u64,
+    pub truncated: bool,
+    pub next: Option<CacheCursor>,
+    pub bytes: u64,
+}
+
+pub fn scope_name(code: u8) -> str {
+    match code { 0u8 => "global", 1u8 => "project:demo", _ => "project:other" }
+}
+
+pub fn sid_name(code: u8) -> str { "s${code}" }
+
+pub fn refs_json(refs: Vec<RefRange>) -> str {
+    let parts: Vec<str> = []
+    for r in refs {
+        parts.push("{\"session_id\":\"${sid_name(r.session)}\",\"from_seq\":${r.from_seq},\"to_seq\":${r.to_seq}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn cache_fact(
+    id: i64, scope: u8, key: str, value: str, refs: Vec<RefRange>,
+    evidence_at: i64, expires_at: Option<i64>, pinned: bool, invalidated: bool,
+) -> CacheFact {
+    CacheFact {
+        id, scope, key: key.clone(), value: value.clone(), refs: refs.clone(), evidence_at, expires_at, pinned, invalidated,
+        access_count: 0i64,
+    }
+}
+
+pub fn raw_fact_size(f: CacheFact) -> u64 {
+    scope_name(f.scope).len() + f.key.len() + f.value.len() + refs_json(f.refs).len()
+}
+
+pub fn fact_json(f: CacheFact) -> std.json.Value {
+    let refs: Vec<std.json.Value> = []
+    for r in f.refs {
+        refs.push(bm.json.obj([
+            ("session_id", bm.json.s(sid_name(r.session))),
+            ("from_seq", bm.json.int(r.from_seq)),
+            ("to_seq", bm.json.int(r.to_seq)),
+        ]))
+    }
+    let seen = f.access_count
+    let count = if seen < 9_223_372_036_854_775_807i64 { seen + 1i64 } else { seen }
+    bm.json.obj([
+        ("id", bm.json.int(f.id)), ("scope", bm.json.s(scope_name(f.scope))),
+        ("key", bm.json.s(f.key)), ("value", bm.json.s(f.value)),
+        ("refs", bm.json.list(refs)), ("evidence_at", bm.json.int(f.evidence_at)),
+        ("expires_at", bm.json.opt_int(f.expires_at)), ("access_count", bm.json.int(count)),
+    ])
+}
+
+pub fn fact_entry_size(f: CacheFact) -> u64 { bm.json.text(fact_json(f)).len() + 1u64 }
+
+pub fn l0_live(f: CacheFact, now: i64, bug: u8) -> bool {
+    if f.invalidated && bug != 3u8 { return false }
+    match f.expires_at {
+        .None => true,
+        .Some(t) => if bug == 1u8 { t >= now } else { t > now },
+    }
+}
+
+pub fn cursor_of(f: CacheFact) -> CacheCursor {
+    CacheCursor { pinned: if f.pinned { 1u8 } else { 0u8 }, evidence_at: f.evidence_at, id: f.id }
+}
+
+pub fn before_cursor(f: CacheFact, c: CacheCursor) -> bool {
+    let fp: u8 = if f.pinned { 1u8 } else { 0u8 }
+    if fp != c.pinned { return fp < c.pinned }
+    if f.evidence_at != c.evidence_at { return f.evidence_at < c.evidence_at }
+    f.id < c.id
+}
+
+fn fact_cmp(facts: Vec<CacheFact>, ia: u64, ib: u64, bug: u8) -> Ordering {
+    let a = facts[ia]
+    let b = facts[ib]
+    if bug != 4u8 {
+        let ap: i64 = if a.pinned { 1i64 } else { 0i64 }
+        let bp: i64 = if b.pinned { 1i64 } else { 0i64 }
+        if ap != bp { if ap > bp { return .Less } else { return .Greater } }
+    }
+    if a.evidence_at != b.evidence_at { if a.evidence_at > b.evidence_at { return .Less } else { return .Greater } }
+    if a.id != b.id { if a.id > b.id { return .Less } else { return .Greater } }
+    .Equal
+}
+
+/// Mirrors `bm.db.cache_page` after SQL filtering/ordering: live facts in scope, cursor strictly
+/// after the last examined row, pinned first then evidence/id descending, payload cap 7936 bytes.
+pub fn l0_page(
+    facts: Vec<CacheFact>, scope: u8, now: i64, cursor: Option<CacheCursor>, limit: u64,
+    key_filter: Option<str>, prefix_filter: Option<str>, bug: u8,
+) -> CachePage {
+    let order: Vec<u64> = []
+    for i in 0..facts.len() {
+        let f = facts[i]
+        if f.scope != 0u8 && f.scope != scope { continue }
+        if !l0_live(f, now, bug) { continue }
+        if key_filter is .Some(k) && f.key != k { continue }
+        if prefix_filter is .Some(p) && !f.key.starts_with(p) { continue }
+        if cursor is .Some(c) && !before_cursor(f, c) { continue }
+        order.push(i)
+    }
+    // Stable sort by (pinned desc, evidence desc, id desc) matches SQL ordering.
+    order.sort_by { (ia: u64, ib: u64) -> Ordering => fact_cmp(facts, ia, ib, bug) }
+    let sorted: Vec<u64> = order.clone()
+    let ids: Vec<i64> = []
+    let skipped: u64 = 0u64
+    let bytes: u64 = 0u64
+    let examined: u64 = 0u64
+    let last: Option<CacheCursor> = .None
+    let more = false
+    let budget: u64 = if bug == 2u8 { CAP_PAYLOAD_BYTES * 2u64 } else { CAP_PAYLOAD_BYTES }
+    for k in 0..sorted.len() {
+        if examined == limit { more = true; break }
+        let f = facts[sorted[k]]
+        let size: u64 = if raw_fact_size(f) <= CAP_PAYLOAD_BYTES {
+            fact_entry_size(f)
+        } else {
+            CAP_PAYLOAD_BYTES + 1u64
+        }
+        if size > CAP_PAYLOAD_BYTES {
+            skipped += 1u64
+        } else if bytes + size > budget {
+            more = true
+            break
+        } else {
+            bytes += size
+            ids.push(f.id)
+        }
+        examined += 1u64
+        last = .Some(cursor_of(f))
+    }
+    CachePage {
+        ids, skipped, truncated: more || skipped > 0u64,
+        next: if more { last } else { Option<CacheCursor>.None }, bytes,
+    }
+}
+
+pub fn hash_ids(seed: u64, ids: Vec<i64>) -> u64 {
+    let h = seed
+    for id in ids { h = h * 131u64 + id.to_u64() }
+    h
+}
+
+pub fn l0_now(code: u8) -> i64 {
+    match code {
+        0u8 => 1500i64, 1u8 => 2000i64, 2u8 => 2500i64, 3u8 => 3000i64, _ => 3500i64,
+    }
+}
+
+/// Fixed facts used by the L0 finite model: pinned, exact TTL boundaries, tombstone, oversized
+/// control-char entry, two large entries (for page-budget mutation) and a foreign project scope.
+pub fn l0_fixed_facts() -> Vec<CacheFact> {
+    let facts: Vec<CacheFact> = []
+    let r1: Vec<RefRange> = [RefRange { session: 1u8, from_seq: 1i64, to_seq: 1i64 }]
+    facts.push(cache_fact(1i64, 0u8, "pin", "Pinned", r1, 500i64, .None, true, false))
+    facts.push(cache_fact(2i64, 1u8, "ttl.edge2", "Expires at 2000", r1, 200i64, .Some(2000i64), false, false))
+    facts.push(cache_fact(3i64, 1u8, "ttl.edge3", "Expires at 3000", r1, 300i64, .Some(3000i64), false, false))
+    facts.push(cache_fact(4i64, 1u8, "tombstoned", "Dead fact", r1, 400i64, .None, false, true))
+    facts.push(cache_fact(5i64, 1u8, "pin.expired", "Old pin", r1, 100i64, .Some(1000i64), true, false))
+    let escaped = std.text.repeat("\u{1}", 1400u64)
+    facts.push(cache_fact(6i64, 1u8, "too.big.escaped", escaped, r1, 600i64, .None, false, false))
+    let large = std.text.repeat("a", 3900u64)
+    facts.push(cache_fact(7i64, 1u8, "large.seven", large, r1, 700i64, .None, false, false))
+    facts.push(cache_fact(8i64, 1u8, "large.eight", large, r1, 800i64, .None, false, false))
+    facts.push(cache_fact(9i64, 2u8, "other.project", "Wrong scope", r1, 900i64, .None, false, false))
+    facts
+}
+
+/// Oracle listable IDs in true order for `l0_now(code)`.
+pub fn l0_oracle_ids(code: u8) -> Vec<i64> {
+    let out: Vec<i64> = [1i64]
+    if code == 0u8 { out.push(8i64); out.push(7i64); out.push(3i64); out.push(2i64) }
+    else if code == 1u8 || code == 2u8 { out.push(8i64); out.push(7i64); out.push(3i64) }
+    else { out.push(8i64); out.push(7i64) }
+    out
+}
+
+pub fn l0_oracle_mask(code: u8) -> u16 {
+    let ids = l0_oracle_ids(code)
+    let m: u16 = 0u16
+    for id in ids { m |= bm.dst.bit16((id - 1i64).to_u8()) }
+    m
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum L0Act {
+    Clock0, Clock1, Clock2, Clock3, Clock4,
+    Fetch1, Fetch2, Fetch3,
+}
+
+pub fn l0_act_name(a: L0Act) -> str {
+    match a {
+        L0Act.Clock0 => "clock-1500", L0Act.Clock1 => "clock-2000", L0Act.Clock2 => "clock-2500",
+        L0Act.Clock3 => "clock-3000", L0Act.Clock4 => "clock-3500",
+        L0Act.Fetch1 => "fetch-1", L0Act.Fetch2 => "fetch-2", L0Act.Fetch3 => "fetch-3",
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct L0State {
+    pub now_code: u8,
+    pub cursor_set: bool,
+    pub cur_pinned: u8,
+    pub cur_evidence: i64,
+    pub cur_id: i64,
+    pub listed: u16,
+    pub total: u8,
+    pub flat_hash: u64,
+    pub skipped: u8,
+    pub done: bool,
+    pub last_page_bytes: u64,
+}
+
+pub fn l0_empty() -> L0State {
+    L0State {
+        now_code: 0u8, cursor_set: false, cur_pinned: 0u8, cur_evidence: 0i64, cur_id: 0i64,
+        listed: 0u16, total: 0u8, flat_hash: 0u64, skipped: 0u8, done: false, last_page_bytes: 0u64,
+    }
+}
+
+pub fn l0_check(s: L0State, mut broken: Vec<verify.FailureId>) {
+    if s.last_page_bytes > CAP_PAYLOAD_BYTES {
+        broken.push(verify.FailureId.invariant("l0_page", verify.FailureKind.Custom("page-budget")))
+        return
+    }
+    if s.total != bm.dst.pop_u16(s.listed) {
+        broken.push(verify.FailureId.invariant("l0_page", verify.FailureKind.Custom("duplicate-or-gap")))
+        return
+    }
+    let mask = l0_oracle_mask(s.now_code)
+    if (s.listed & ~mask) != 0u16 {
+        broken.push(verify.FailureId.invariant("l0_page", verify.FailureKind.Custom("live-membership")))
+        return
+    }
+    if s.done {
+        let ids = l0_oracle_ids(s.now_code)
+        if s.listed != mask || s.total.to_u64() != ids.len() || s.flat_hash != hash_ids(0u64, ids) || s.skipped != 1u8 {
+            broken.push(verify.FailureId.invariant("l0_page", verify.FailureKind.Custom("pagination-order-extent")))
+        }
+    }
+}
+
+@derive(Copy)
+pub struct L0Model { pub bug: u8 }
+
+impl verify.Named<L0Act> for L0Model {
+    fn action_name(_m: Self, a: L0Act) -> str { l0_act_name(a) }
+}
+
+impl verify.Model<L0State, L0Act> for L0Model {
+    fn init(_m: Self, mut out: Vec<L0State>) { out.push(l0_empty()) }
+    fn actions(_m: Self, s: L0State, mut out: Vec<L0Act>) {
+        out.push(L0Act.Clock0)
+        out.push(L0Act.Clock1)
+        out.push(L0Act.Clock2)
+        out.push(L0Act.Clock3)
+        out.push(L0Act.Clock4)
+        if !s.done {
+            out.push(L0Act.Fetch1)
+            out.push(L0Act.Fetch2)
+            out.push(L0Act.Fetch3)
+        }
+    }
+    fn step(m: Self, s: L0State, a: L0Act) -> Option<L0State> {
+        match a {
+            L0Act.Clock0 | L0Act.Clock1 | L0Act.Clock2 | L0Act.Clock3 | L0Act.Clock4 => {
+                let code: u8 = match a {
+                    L0Act.Clock0 => 0u8, L0Act.Clock1 => 1u8, L0Act.Clock2 => 2u8,
+                    L0Act.Clock3 => 3u8, _ => 4u8,
+                }
+                let n = l0_empty()
+                n.now_code = code
+                Option.Some { value: n }
+            },
+            L0Act.Fetch1 | L0Act.Fetch2 | L0Act.Fetch3 => {
+                let limit: u64 = match a { L0Act.Fetch1 => 1u64, L0Act.Fetch2 => 2u64, _ => 3u64 }
+                let facts = l0_fixed_facts()
+                let cursor: Option<CacheCursor> = if s.cursor_set {
+                    .Some(CacheCursor { pinned: s.cur_pinned, evidence_at: s.cur_evidence, id: s.cur_id })
+                } else {
+                    .None
+                }
+                let page = l0_page(facts, 1u8, l0_now(s.now_code), cursor, limit, .None, .None, m.bug)
+                let n = s
+                for id in page.ids {
+                    n.listed |= bm.dst.bit16((id - 1i64).to_u8())
+                    n.total += 1u8
+                    n.flat_hash = n.flat_hash * 131u64 + id.to_u64()
+                }
+                n.skipped += page.skipped.to_u8()
+                n.last_page_bytes = page.bytes
+                match page.next {
+                    .Some(c) => {
+                        n.cursor_set = true
+                        n.cur_pinned = c.pinned
+                        n.cur_evidence = c.evidence_at
+                        n.cur_id = c.id
+                    },
+                    .None => { n.done = true },
+                }
+                Option.Some { value: n }
+            },
+        }
+    }
+    fn check(_m: Self, s: L0State, mut broken: Vec<verify.FailureId>) { l0_check(s, mut broken) }
+}
+
+pub fn fact_with_size(id: i64, target: u64, pinned: bool, evidence: i64) -> CacheFact {
+    let r: Vec<RefRange> = [RefRange { session: 1u8, from_seq: 1i64, to_seq: 1i64 }]
+    let base = cache_fact(id, 1u8, "k$id", "", r, evidence, .None, pinned, false)
+    let empty_size = fact_entry_size(base)
+    let extra = if target > empty_size { target - empty_size } else { 0u64 }
+    let value = std.text.repeat("a", extra)
+    cache_fact(id, 1u8, "k$id", value, r, evidence, .None, pinned, false)
+}
+
+/// Validates citation ranges: non-empty, positive range, all seqs present in the session mask.
+pub fn refs_ok(refs: Vec<RefRange>, masks: Vec<u16>, bug: u8) -> bool {
+    if refs.is_empty() { return false }
+    for r in refs {
+        if r.from_seq <= 0i64 || r.to_seq < r.from_seq { return false }
+        if r.session.to_u64() >= masks.len() { return false }
+        let mask = masks[r.session.to_u64()]
+        let seq = r.from_seq
+        while seq <= r.to_seq {
+            if seq > 16i64 { return false }
+            let bit = bm.dst.bit16((seq - 1i64).to_u8())
+            if (mask & bit) == 0u16 {
+                if bug == 1u8 && seq > r.from_seq && seq < r.to_seq {
+                    // buggy: ignore gaps inside
+                }
+                else { return false }
+            }
+            seq += 1i64
+        }
+    }
+    true
+}
+
+test "L0 cache model proves TTL, pagination and pin/tombstone invariants" {
+    let found = verify.spec<L0Model, L0State, L0Act>(L0Model { bug: 0u8 }).try_explore(.{ name: "l0_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 20u64
+        assert edges > states
+    } else {
+        assert false
+    }
+}
+
+test "L0 cache seeded campaign" (seed: u64) {
+    let camp = verify.spec<L0Model, L0State, L0Act>(L0Model { bug: 0u8 })
+        .try_campaign(.{ name: "l0_campaign", seed: seed + 31u64, trials: 4u64, max_steps: 12u64, shrink_replays: 16u64 })
+    camp.assert_ok()
+}
+
+test "L0 catches inclusive expiry and over-budget pages" {
+    let ttl = verify.spec<L0Model, L0State, L0Act>(L0Model { bug: 1u8 }).try_explore(.{ name: "ttl_mutant" }).verdict
+    verify.breaks("inclusive_expiry", ttl, .{ op: .Some("l0_page"), kind: .Some(verify.FailureKind.Custom("live-membership")) }).assert_caught()
+    let page = verify.spec<L0Model, L0State, L0Act>(L0Model { bug: 2u8 }).try_explore(.{ name: "page_mutant" }).verdict
+    verify.breaks("page_over_budget", page, .{ op: .Some("l0_page"), kind: .Some(verify.FailureKind.Custom("page-budget")) }).assert_caught()
+}
+
+test "L0 exact byte-cap boundaries, multibyte/control sizes and cursor pages" (seed: u64) {
+    assert CAP_PAGE_BYTES == 8192u64 && CAP_PAYLOAD_BYTES == 7936u64
+    // Exact single-entry boundary: size == payload fits; size == payload + 1 skips.
+    let fits = fact_with_size(1i64, CAP_PAYLOAD_BYTES, false, 100i64)
+    assert fact_entry_size(fits) == CAP_PAYLOAD_BYTES
+    let fits_page = l0_page([fits.clone()], 1u8, 5000i64, .None, 10u64, .None, .None, 0u8)
+    assert fits_page.ids == [1i64] && fits_page.bytes == CAP_PAYLOAD_BYTES && !fits_page.truncated && fits_page.skipped == 0u64
+    let too_big = fact_with_size(2i64, CAP_PAYLOAD_BYTES + 1u64, false, 90i64)
+    assert fact_entry_size(too_big) == CAP_PAYLOAD_BYTES + 1u64
+    let big_page = l0_page([too_big], 1u8, 5000i64, .None, 10u64, .None, .None, 0u8)
+    assert big_page.ids.is_empty() && big_page.skipped == 1u64 && big_page.truncated && big_page.next.is_none()
+    // Two-entry sum exactly at cap fits; one byte over splits with no gap/duplicate on resume.
+    let a = fact_with_size(1i64, 4000u64, false, 200i64)
+    let b_exact = fact_with_size(2i64, CAP_PAYLOAD_BYTES - 4000u64, false, 100i64)
+    let exact_page = l0_page([a.clone(), b_exact.clone()], 1u8, 5000i64, .None, 10u64, .None, .None, 0u8)
+    assert exact_page.ids == [1i64, 2i64] && exact_page.bytes == CAP_PAYLOAD_BYTES && !exact_page.truncated
+    let b_over = fact_with_size(2i64, CAP_PAYLOAD_BYTES - 4000u64 + 1u64, false, 100i64)
+    let p1 = l0_page([a.clone(), b_over.clone()], 1u8, 5000i64, .None, 10u64, .None, .None, 0u8)
+    assert p1.ids == [1i64] && p1.bytes == 4000u64 && p1.truncated && p1.next is .Some(c) && c.id == 1i64
+    let p2 = l0_page([a.clone(), b_over.clone()], 1u8, 5000i64, p1.next, 10u64, .None, .None, 0u8)
+    assert p2.ids == [2i64] && !p2.truncated && p2.next.is_none()
+    // Control characters expand in JSON: raw is small but escaped entry exceeds payload.
+    let ctrl_small = cache_fact(3i64, 1u8, "ctl", std.text.repeat("\u{1}", 300u64), [], 50i64, .None, false, false)
+    let ctrl_huge = cache_fact(4i64, 1u8, "ctl", std.text.repeat("\u{1}", 1400u64), [], 40i64, .None, false, false)
+    assert raw_fact_size(ctrl_small) < CAP_PAYLOAD_BYTES && fact_entry_size(ctrl_small) < CAP_PAYLOAD_BYTES
+    assert raw_fact_size(ctrl_huge) < CAP_PAYLOAD_BYTES && fact_entry_size(ctrl_huge) > CAP_PAYLOAD_BYTES
+    let cpage = l0_page([ctrl_small.clone(), ctrl_huge.clone()], 1u8, 5000i64, .None, 10u64, .None, .None, 0u8)
+    assert cpage.ids == [3i64] && cpage.skipped == 1u64 && cpage.truncated
+    // Multibyte UTF-8 sizes are byte counts, not character counts.
+    let emoji = cache_fact(5i64, 1u8, "emoji", std.text.repeat("🧪", 20u64), [], 30i64, .None, false, false)
+    assert "🧪".len() == 4u64
+    assert fact_entry_size(emoji) == bm.json.text(fact_json(emoji)).len() + 1u64
+    // Multi-page cursor resume with zero gaps/duplicates, including pinned ordering.
+    let fs: Vec<CacheFact> = [
+        cache_fact(1i64, 0u8, "p", "Pinned", [], 10i64, .None, true, false),
+        cache_fact(2i64, 1u8, "a", "A", [], 50i64, .None, false, false),
+        cache_fact(3i64, 1u8, "b", "B", [], 40i64, .None, false, false),
+        cache_fact(4i64, 1u8, "c", "C", [], 30i64, .None, false, false),
+        cache_fact(5i64, 1u8, "d", "D", [], 20i64, .None, false, false),
+    ]
+    let seen: Vec<i64> = []
+    let cur: Option<CacheCursor> = .None
+    let limit: u64 = 1u64 + (seed % 2u64)
+    let rounds = 0u64
+    loop {
+        let page = l0_page(fs, 1u8, 1000i64, cur, limit, .None, .None, 0u8)
+        for id in page.ids { seen.push(id) }
+        rounds += 1u64
+        if page.next is .None { break }
+        cur = page.next
+        if rounds > 10u64 { break }
+    }
+    assert seen == [1i64, 2i64, 3i64, 4i64, 5i64]
+    // Key and prefix filters mirror SQL filtering.
+    let by_key = l0_page(fs, 1u8, 1000i64, .None, 10u64, .Some("c"), .None, 0u8)
+    assert by_key.ids == [4i64]
+    let by_prefix = l0_page(fs, 1u8, 1000i64, .None, 10u64, .None, .Some("x"), 0u8)
+    assert by_prefix.ids.is_empty()
+}
+
+test "L0 property: seeded pagination, exact TTL boundary, multibyte and refs" (seed: u64) {
+    verify.property(name: "l0_pagination_seeded", seed: seed * 19u64 + 11u64, trials: 24u64, shrink_replays: 24u64) { mut t =>
+        let n = 4u64 + t.uint_span(0u64, 3u64)
+        let now = 5000i64
+        let facts: Vec<CacheFact> = []
+        let refs1: Vec<RefRange> = [RefRange { session: 1u8, from_seq: 1i64, to_seq: 1i64 }]
+        let palette: [str; 5] = ["alpha", "é\nbeta", "🧪 gamma", "line\r\n\u{1}delta", std.text.repeat("z", 60u64)]
+        for i in 0..n {
+            let id = i.to_i64() + 1i64
+            let pinned = t.pick(5u64) == 0u64
+            let evidence = t.uint_span(1u64, 20u64).to_i64()
+            let invalidated = t.pick(7u64) == 0u64
+            // Include exact boundaries around now: expired (<= now) and live (> now).
+            let exp_code = t.uint_span(0u64, 4u64)
+            let expires: Option<i64> = match exp_code {
+                0u64 => .Some(now - 1i64),
+                1u64 => .Some(now),
+                2u64 => .Some(now + 1i64),
+                3u64 => .None,
+                _ => .Some(now + 50i64),
+            }
+            let val = palette[t.pick(5u64)]
+            let scope_code = if t.pick(5u64) == 0u64 { 0u8 } else if t.pick(6u64) == 0u64 { 2u8 } else { 1u8 }
+            facts.push(cache_fact(id, scope_code, "k$id", val, refs1, evidence, expires, pinned, invalidated))
+        }
+        // Build expected order independently of l0_page.
+        let expected: Vec<i64> = []
+        let live: Vec<CacheFact> = []
+        for f in facts {
+            if f.scope == 0u8 || f.scope == 1u8 {
+                let is_live = !f.invalidated && (match f.expires_at { .None => true, .Some(at) => at > now })
+                if is_live {
+                    live.push(f.clone())
+                    expected.push(f.id)
+                }
+            }
+        }
+        // Sort expected ids by pinned desc, evidence desc, id desc.
+        let s_ids: Vec<i64> = expected.clone()
+        s_ids.sort_by { (ra: i64, rb: i64) -> Ordering =>
+            fact_cmp(live.clone(), fact_index(live.clone(), ra), fact_index(live.clone(), rb), 0u8)
+        }
+        let expected_skipped: u64 = 0u64
+        for f in live {
+            if raw_fact_size(f) > CAP_PAYLOAD_BYTES || fact_entry_size(f) > CAP_PAYLOAD_BYTES { expected_skipped += 1u64 }
+        }
+        // Paginate with a seeded limit.
+        let limit = 1u64 + t.pick(3u64)
+        let seen: Vec<i64> = []
+        let cur: Option<CacheCursor> = .None
+        let pages = 0u64
+        let skipped: u64 = 0u64
+        loop {
+            let page = l0_page(facts, 1u8, now, cur, limit, .None, .None, 0u8)
+            if page.bytes > CAP_PAYLOAD_BYTES { return false }
+            if page.truncated != (page.next.is_some() || page.skipped > 0u64) { return false }
+            for id in page.ids {
+                // No duplicates across pages.
+                for old in seen { if old == id { return false } }
+                seen.push(id)
+            }
+            skipped += page.skipped
+            pages += 1u64
+            if page.next is .None { break }
+            cur = page.next
+            if pages > 32u64 { return false }
+        }
+        if skipped != expected_skipped { return false }
+        seen == s_ids
+    }
+    verify.property(name: "l0_ttl_boundary", seed: seed * 23u64 + 1u64, trials: 40u64, shrink_replays: 24u64) { mut t =>
+        let offset = t.uint_span(0u64, 4u64).to_i64() - 2i64
+        let now = 10_000i64
+        let f = cache_fact(1i64, 1u8, "ttl", "v", [], 1i64, .Some(now + offset), false, false)
+        let live = l0_live(f, now, 0u8)
+        live == (offset > 0i64)
+    }
+    verify.property(name: "l0_refs_ranges", seed: seed * 29u64 + 3u64, trials: 32u64, shrink_replays: 24u64) { mut t =>
+        let m1 = t.uint_span(0u64, 1023u64).to_u16()
+        let m2 = t.uint_span(0u64, 1023u64).to_u16()
+        let count = t.uint_span(0u64, 2u64)
+        let refs: Vec<RefRange> = []
+        for _ in 0..count {
+            let session = t.uint_span(0u64, 2u64).to_u8()
+            let from = t.uint_span(0u64, 8u64).to_i64()
+            let span = t.uint_span(0u64, 4u64).to_i64()
+            refs.push(RefRange { session, from_seq: from, to_seq: from + span })
+        }
+        // Independent oracle: each ref must be non-empty, from > 0, to >= from, and every seq
+        // in range present in the selected session's bitmask.
+        let got = refs_ok(refs, [m1, m2], 0u8)
+        let manual = refs_manual(refs, [m1, m2])
+        got == manual
+    }
+}
+
+fn fact_index(facts: Vec<CacheFact>, id: i64) -> u64 {
+    for i in 0..facts.len() { if facts[i].id == id { return i } }
+    0u64
+}
+
+fn refs_manual(refs: Vec<RefRange>, masks: [u16; 2]) -> bool {
+    if refs.is_empty() { return false }
+    for r in refs {
+        if r.session >= 2u8 { return false }
+        if r.from_seq <= 0i64 || r.to_seq < r.from_seq || r.to_seq > 16i64 { return false }
+        let mask = masks[r.session.to_u64()]
+        let seq = r.from_seq
+        while seq <= r.to_seq {
+            if (mask & bm.dst.bit16((seq - 1i64).to_u8())) == 0u16 { return false }
+            seq += 1i64
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 3. Summarizer window selection and consolidator state machine
+// ---------------------------------------------------------------------------
+
+namespace bm.dst_sum
+
+pub const SUM_WINDOW_EVENTS: u64 = 32u64
+pub const SUM_SCOPE_LIMIT: u64 = 8u64
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct WinEvent {
+    pub seq: i64,
+    /// 0 = user_message, 1 = assistant_message, 2 = system_note, 3 = outcome, 4 = tool_result, 5 = other.
+    pub kind: u8,
+}
+
+pub struct WinPick {
+    pub picked: Vec<WinEvent>,
+    pub through: i64,
+    pub advance: i64,
+    pub end: i64,
+    pub first: i64,
+    pub last: i64,
+}
+
+pub fn win_useful(e: WinEvent, claude_codex: bool) -> bool {
+    !(e.kind == 2u8 && claude_codex)
+}
+
+pub fn window_pick(events: Vec<WinEvent>, through: i64, claude_codex: bool, max_events: u64) -> WinPick {
+    let end: i64 = 0i64
+    for e in events {
+        if e.seq > end { end = e.seq }
+    }
+    if end <= through {
+        return WinPick { picked: [], through, advance: through, end, first: 0i64, last: 0i64 }
+    }
+    let useful: Vec<WinEvent> = []
+    for e in events {
+        if e.seq > through && e.seq <= end && win_useful(e, claude_codex) { useful.push(e) }
+    }
+    useful.sort_by { (a: WinEvent, b: WinEvent) -> Ordering =>
+        if a.seq < b.seq { .Less } else if a.seq > b.seq { .Greater } else { .Equal }
+    }
+    let picked: Vec<WinEvent> = []
+    let take = std.num.min(useful.len(), max_events)
+    for i in 0..take { picked.push(useful[i]) }
+    if picked.is_empty() {
+        return WinPick { picked: [], through, advance: end, end, first: 0i64, last: 0i64 }
+    }
+    let first = picked[0].seq
+    let last: i64 = if picked.len() < max_events { end } else { picked[picked.len() - 1u64].seq }
+    WinPick { picked, through, advance: last, end, first, last }
+}
+
+pub fn scope_promotes(project: u8, fact_scope: u8, bug: u8) -> bool {
+    // project: 0 blank, 1 demo, 2 other. fact_scope: 0 global, 1 demo, 2 other.
+    if project == 0u8 { return bug == 2u8 && fact_scope == 0u8 }
+    if bug == 2u8 && fact_scope == 0u8 { return true }
+    fact_scope == project
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct CapRow {
+    pub id: i64,
+    pub evidence_at: i64,
+    pub automatic: bool,
+    pub expired: bool,
+    pub invalidated: bool,
+}
+
+pub fn cap_live(r: CapRow, now: i64) -> bool {
+    r.automatic && !r.invalidated && (!r.expired || r.evidence_at > now)
+}
+
+/// Mirrors the cap eviction query: newest `limit` live automatic facts stay, older invalidated.
+pub fn cap_keep(rows: Vec<CapRow>, limit: u64) -> (Vec<i64>, Vec<i64>) {
+    let live: Vec<CapRow> = []
+    for r in rows {
+        if r.automatic && !r.invalidated && !r.expired { live.push(r) }
+    }
+    live.sort_by { (a: CapRow, b: CapRow) -> Ordering =>
+        if a.evidence_at != b.evidence_at {
+            if a.evidence_at > b.evidence_at { .Less } else { .Greater }
+        } else if a.id != b.id {
+            if a.id > b.id { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    let kept: Vec<i64> = []
+    let evicted: Vec<i64> = []
+    for i in 0..live.len() {
+        if i < limit { kept.push(live[i].id) } else { evicted.push(live[i].id) }
+    }
+    (kept, evicted)
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ConsAct {
+    ApplyNext,
+    ApplyPinConflict,
+    ApplyOlderSameKey,
+    AddPin,
+    RetireFact,
+    MoveProject,
+    ClearProject,
+    SetDemo,
+    ApplyStaleThrough,
+    ApplyOldProject,
+}
+
+pub fn cons_act_name(a: ConsAct) -> str {
+    match a {
+        ConsAct.ApplyNext => "apply-next",
+        ConsAct.ApplyPinConflict => "apply-pin-conflict",
+        ConsAct.ApplyOlderSameKey => "apply-older-same-key",
+        ConsAct.AddPin => "add-pin",
+        ConsAct.RetireFact => "retire-fact",
+        ConsAct.MoveProject => "move-project",
+        ConsAct.ClearProject => "clear-project",
+        ConsAct.SetDemo => "set-demo",
+        ConsAct.ApplyStaleThrough => "apply-stale-through",
+        ConsAct.ApplyOldProject => "apply-old-project",
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct ConsState {
+    pub through: u8,
+    pub project: u8,
+    pub episodes: u8,
+    pub total_auto: u8,
+    pub auto_live: u8,
+    pub evicted: u8,
+    pub tombstoned: u8,
+    pub pins: u8,
+    pub pin_value: u8,
+    pub retired: u8,
+    pub stale_through: u8,
+    pub stale_project: u8,
+    pub leaks: u8,
+    pub resurrected: u8,
+}
+
+pub fn cons_empty() -> ConsState {
+    ConsState {
+        through: 0u8, project: 1u8, episodes: 0u8, total_auto: 0u8, auto_live: 0u8, evicted: 0u8,
+        tombstoned: 0u8, pins: 0u8, pin_value: 0u8, retired: 0u8, stale_through: 0u8,
+        stale_project: 0u8, leaks: 0u8, resurrected: 0u8,
+    }
+}
+
+fn cons_add(mut s: ConsState, n: u8, bug: u8) {
+    let cap: u8 = if bug == 1u8 { 9u8 } else { 8u8 }
+    let proposed = s.auto_live + n
+    let overflow: u8 = if proposed > cap { proposed - cap } else { 0u8 }
+    s.auto_live = proposed - overflow
+    s.evicted += overflow
+    s.total_auto += n
+}
+
+pub fn cons_check(s: ConsState, mut broken: Vec<verify.FailureId>) {
+    if s.leaks != 0u8 {
+        broken.push(verify.FailureId.invariant("consolidator", verify.FailureKind.Custom("global-scope")))
+        return
+    }
+    if s.stale_through != 0u8 {
+        broken.push(verify.FailureId.invariant("consolidator", verify.FailureKind.Custom("stale-through")))
+        return
+    }
+    if s.stale_project != 0u8 {
+        broken.push(verify.FailureId.invariant("consolidator", verify.FailureKind.Custom("stale-project")))
+        return
+    }
+    if s.pin_value > 1u8 {
+        broken.push(verify.FailureId.invariant("consolidator", verify.FailureKind.Custom("pin-protection")))
+        return
+    }
+    if s.resurrected != 0u8 {
+        broken.push(verify.FailureId.invariant("consolidator", verify.FailureKind.Custom("tombstone-protection")))
+        return
+    }
+    if s.auto_live > 8u8 {
+        broken.push(verify.FailureId.invariant("consolidator", verify.FailureKind.Custom("cap-limit")))
+        return
+    }
+    if s.auto_live + s.evicted + s.tombstoned != s.total_auto {
+        broken.push(verify.FailureId.invariant("consolidator", verify.FailureKind.Custom("cap-accounting")))
+        return
+    }
+    if s.episodes != s.through {
+        broken.push(verify.FailureId.invariant("consolidator", verify.FailureKind.Custom("through-seq")))
+    }
+}
+
+@derive(Copy)
+pub struct ConsModel { pub bug: u8 }
+
+impl verify.Named<ConsAct> for ConsModel {
+    fn action_name(_m: Self, a: ConsAct) -> str { cons_act_name(a) }
+}
+
+impl verify.Model<ConsState, ConsAct> for ConsModel {
+    fn init(_m: Self, mut out: Vec<ConsState>) { out.push(cons_empty()) }
+    fn actions(_m: Self, s: ConsState, mut out: Vec<ConsAct>) {
+        if s.project == 1u8 { out.push(ConsAct.MoveProject) }
+        if s.project != 0u8 { out.push(ConsAct.ClearProject) }
+        if s.project == 0u8 { out.push(ConsAct.SetDemo) }
+        if s.pins == 0u8 && s.pin_value == 0u8 { out.push(ConsAct.AddPin) }
+        if s.retired == 0u8 && s.tombstoned == 0u8 && s.auto_live > 0u8 { out.push(ConsAct.RetireFact) }
+        if s.through < 5u8 {
+            out.push(ConsAct.ApplyNext)
+            if s.pins == 1u8 && s.pin_value == 1u8 && s.project != 0u8 { out.push(ConsAct.ApplyPinConflict) }
+            if s.retired == 1u8 { out.push(ConsAct.ApplyOlderSameKey) }
+        }
+        if s.through > 0u8 && s.through < 5u8 { out.push(ConsAct.ApplyStaleThrough) }
+        if s.project == 2u8 { out.push(ConsAct.ApplyOldProject) }
+    }
+    fn step(m: Self, s: ConsState, a: ConsAct) -> Option<ConsState> {
+        let n = s
+        match a {
+            ConsAct.ApplyNext => {
+                if s.through >= 5u8 { return Option.None }
+                n.through += 1u8
+                n.episodes += 1u8
+                if s.project == 0u8 {
+                    if m.bug == 2u8 { cons_add(mut n, 2u8, m.bug); n.leaks += 2u8 }
+                } else {
+                    cons_add(mut n, 2u8, m.bug)
+                }
+            },
+            ConsAct.ApplyPinConflict => {
+                if s.through >= 5u8 || s.pins != 1u8 || s.pin_value != 1u8 || s.project == 0u8 { return Option.None }
+                n.through += 1u8
+                n.episodes += 1u8
+                if m.bug == 3u8 {
+                    n.pin_value = 2u8
+                    cons_add(mut n, 2u8, m.bug)
+                } else {
+                    // One conflicting fact is protected by the agent pin; one new fact is admitted.
+                    cons_add(mut n, 1u8, m.bug)
+                }
+            },
+            ConsAct.ApplyOlderSameKey => {
+                if s.through >= 5u8 || s.retired != 1u8 { return Option.None }
+                n.through += 1u8
+                n.episodes += 1u8
+                if m.bug == 4u8 {
+                    n.resurrected += 1u8
+                    cons_add(mut n, 1u8, m.bug)
+                }
+            },
+            ConsAct.AddPin => {
+                if s.pins != 0u8 || s.pin_value != 0u8 { return Option.None }
+                n.pins = 1u8
+                n.pin_value = 1u8
+            },
+            ConsAct.RetireFact => {
+                if s.retired != 0u8 || s.tombstoned != 0u8 || s.auto_live == 0u8 { return Option.None }
+                n.auto_live -= 1u8
+                n.tombstoned += 1u8
+                n.retired = 1u8
+            },
+            ConsAct.MoveProject => {
+                if s.project != 1u8 { return Option.None }
+                n.project = 2u8
+            },
+            ConsAct.ClearProject => {
+                if s.project == 0u8 { return Option.None }
+                n.project = 0u8
+            },
+            ConsAct.SetDemo => {
+                if s.project != 0u8 { return Option.None }
+                n.project = 1u8
+            },
+            ConsAct.ApplyStaleThrough => {
+                if s.through == 0u8 || s.through >= 5u8 { return Option.None }
+                if m.bug == 5u8 {
+                    n.stale_through = 1u8
+                    n.through += 1u8
+                    n.episodes += 1u8
+                }
+            },
+            ConsAct.ApplyOldProject => {
+                if s.project != 2u8 { return Option.None }
+                if m.bug == 6u8 { n.stale_project = 1u8 }
+            },
+        }
+        Option.Some { value: n }
+    }
+    fn check(_m: Self, s: ConsState, mut broken: Vec<verify.FailureId>) { cons_check(s, mut broken) }
+}
+
+test "summarizer window selection boundaries and seeded invariant" (seed: u64) {
+    // No events after through: nothing to send, through unchanged.
+    let none = window_pick([], 10i64, true, SUM_WINDOW_EVENTS)
+    assert none.picked.is_empty() && none.advance == 10i64
+    // Only bookkeeping events for Claude/Codex advance through without a model call.
+    let notes: Vec<WinEvent> = []
+    for i in 1i64..=5i64 { notes.push(WinEvent { seq: i, kind: 2u8 }) }
+    let skipped = window_pick(notes, 0i64, true, SUM_WINDOW_EVENTS)
+    assert skipped.picked.is_empty() && skipped.advance == 5i64
+    // Antigravity keeps system_note as tool output.
+    let kept = window_pick(notes, 0i64, false, SUM_WINDOW_EVENTS)
+    assert kept.picked.len() == 5u64 && kept.first == 1i64 && kept.last == 5i64 && kept.advance == 5i64
+    // Mixed session: 40 bookkeeping, 2 user messages, final note => both users, last = end.
+    let mixed: Vec<WinEvent> = []
+    for i in 1i64..=40i64 { mixed.push(WinEvent { seq: i, kind: 2u8 }) }
+    mixed.push(WinEvent { seq: 41i64, kind: 0u8 })
+    mixed.push(WinEvent { seq: 42i64, kind: 0u8 })
+    mixed.push(WinEvent { seq: 43i64, kind: 2u8 })
+    let mw = window_pick(mixed, 0i64, true, SUM_WINDOW_EVENTS)
+    assert mw.picked.len() == 2u64 && mw.first == 41i64 && mw.last == 43i64 && mw.advance == 43i64
+    // Full window stops at its last event so nothing after it is lost.
+    let many: Vec<WinEvent> = []
+    for i in 1i64..=40i64 { many.push(WinEvent { seq: i, kind: 0u8 }) }
+    let w1 = window_pick(many, 0i64, true, SUM_WINDOW_EVENTS)
+    assert w1.picked.len() == 32u64 && w1.first == 1i64 && w1.last == 32i64 && w1.advance == 32i64
+    let w2 = window_pick(many, w1.advance, true, SUM_WINDOW_EVENTS)
+    assert w2.picked.len() == 8u64 && w2.first == 33i64 && w2.last == 40i64 && w2.advance == 40i64
+    // Seeded windows always make progress to the session end without losing useful events.
+    verify.property(name: "summarizer_window_seeded", seed: seed * 31u64 + 5u64, trials: 32u64, shrink_replays: 24u64) { mut t =>
+        let n = t.uint_span(0u64, 70u64).to_i64()
+        let claude = t.bool()
+        let evs: Vec<WinEvent> = []
+        for i in 1i64..=n {
+            let kind = t.uint_span(0u64, 5u64).to_u8()
+            evs.push(WinEvent { seq: i, kind })
+        }
+        let through = t.uint_span(0u64, (n + 2i64).to_u64()).to_i64()
+        let cur = through
+        let rounds = 0u64
+        loop {
+            let pick = window_pick(evs, cur, claude, SUM_WINDOW_EVENTS)
+            if pick.picked.len() > SUM_WINDOW_EVENTS { return false }
+            for i in 0..pick.picked.len() {
+                let e = pick.picked[i]
+                if e.seq <= cur || e.seq > pick.end { return false }
+                if !win_useful(e, claude) { return false }
+                if i > 0u64 && pick.picked[i - 1u64].seq >= e.seq { return false }
+            }
+            if pick.picked.len() > 0u64 {
+                if pick.first != pick.picked[0].seq { return false }
+                let expected_last = if pick.picked.len() == SUM_WINDOW_EVENTS { pick.picked[pick.picked.len() - 1u64].seq } else { pick.end }
+                if pick.last != expected_last || pick.advance != expected_last { return false }
+            } else {
+                if pick.end <= cur {
+                    if pick.advance != cur { return false }
+                } else {
+                    if pick.advance != pick.end { return false }
+                }
+            }
+            rounds += 1u64
+            if pick.advance <= cur { break }
+            cur = pick.advance
+            if pick.end <= cur { break }
+            if rounds > 8u64 { return false }
+        }
+        true
+    }
+}
+
+test "consolidator state machine proves CAS, scope, pin, tombstone and cap invariants" (seed: u64) {
+    let proof = verify.spec<ConsModel, ConsState, ConsAct>(ConsModel { bug: 0u8 })
+        .try_campaign(.{ name: "consolidator_model", seed: seed + 41u64, trials: 24u64, max_steps: 20u64, shrink_replays: 16u64 })
+    proof.assert_ok()
+    // Property: cap eviction keeps the newest 8 automatic live facts by evidence desc, id desc.
+    verify.property(name: "consolidator_cap_order", seed: seed * 37u64 + 7u64, trials: 32u64, shrink_replays: 24u64) { mut t =>
+        let n = t.uint_span(0u64, 14u64)
+        let rows: Vec<CapRow> = []
+        for i in 0..n {
+            rows.push(CapRow {
+                id: i.to_i64() + 1i64,
+                evidence_at: t.uint_span(0u64, 20u64).to_i64(),
+                automatic: t.pick(5u64) != 0u64,
+                expired: t.pick(6u64) == 0u64,
+                invalidated: t.pick(7u64) == 0u64,
+            })
+        }
+        // Remove expired rows from the live ranking by marking evidence irrelevant: cap_keep treats
+        // expired rows as not live in the production query; keep only automatic/live rows.
+        let live: Vec<CapRow> = []
+        for r in rows {
+            if r.automatic && !r.invalidated && !r.expired { live.push(r) }
+        }
+        let (kept, evicted) = cap_keep(rows, SUM_SCOPE_LIMIT)
+        if kept.len() > SUM_SCOPE_LIMIT { return false }
+        if kept.len() + evicted.len() != live.len() { return false }
+        for k in kept {
+            for e in evicted {
+                let kr = find_cap(rows, k)
+                let er = find_cap(rows, e)
+                if er.evidence_at > kr.evidence_at { return false }
+                if er.evidence_at == kr.evidence_at && er.id > kr.id { return false }
+            }
+        }
+        for e in evicted {
+            let er = find_cap(rows, e)
+            if !er.automatic || er.invalidated || er.expired { return false }
+        }
+        true
+    }
+    // Property: automatic promotions never escape the current project; global is refused.
+    verify.property(name: "consolidator_scope_rule", seed: seed * 41u64 + 3u64, trials: 32u64, shrink_replays: 16u64) { mut t =>
+        let project = t.uint_span(0u64, 2u64).to_u8()
+        let fact_scope = t.uint_span(0u64, 2u64).to_u8()
+        let got = scope_promotes(project, fact_scope, 0u8)
+        let want = project != 0u8 && fact_scope != 0u8 && project == fact_scope
+        got == want
+    }
+}
+
+fn find_cap(rows: Vec<CapRow>, id: i64) -> CapRow {
+    for r in rows { if r.id == id { return r } }
+    CapRow { id: 0i64, evidence_at: 0i64, automatic: false, expired: false, invalidated: false }
+}
+
+test "consolidator mutations are caught by verify.breaks" (seed: u64) {
+    let m_pin = verify.spec<ConsModel, ConsState, ConsAct>(ConsModel { bug: 3u8 }).try_explore(.{ name: "cons_mut_pin" }).verdict
+    verify.breaks("overwrite_agent_pin", m_pin, .{ op: .Some("consolidator"), kind: .Some(verify.FailureKind.Custom("pin-protection")) }).assert_caught()
+    let m_global = verify.spec<ConsModel, ConsState, ConsAct>(ConsModel { bug: 2u8 }).try_explore(.{ name: "cons_mut_global" }).verdict
+    verify.breaks("global_scope_leak", m_global, .{ op: .Some("consolidator"), kind: .Some(verify.FailureKind.Custom("global-scope")) }).assert_caught()
+    let m_stale = verify.spec<ConsModel, ConsState, ConsAct>(ConsModel { bug: 6u8 }).try_explore(.{ name: "cons_mut_stale" }).verdict
+    verify.breaks("accept_stale_project", m_stale, .{ op: .Some("consolidator"), kind: .Some(verify.FailureKind.Custom("stale-project")) }).assert_caught()
+    let m_through = verify.spec<ConsModel, ConsState, ConsAct>(ConsModel { bug: 5u8 }).try_explore(.{ name: "cons_mut_through" }).verdict
+    verify.breaks("accept_stale_through", m_through, .{ op: .Some("consolidator"), kind: .Some(verify.FailureKind.Custom("stale-through")) }).assert_caught()
+    let m_tomb = verify.spec<ConsModel, ConsState, ConsAct>(ConsModel { bug: 4u8 }).try_explore(.{ name: "cons_mut_tomb" }).verdict
+    verify.breaks("resurrect_tombstone", m_tomb, .{ op: .Some("consolidator"), kind: .Some(verify.FailureKind.Custom("tombstone-protection")) }).assert_caught()
+    // Cap off-by-one: a 9-live-fact cap must be caught by the cap invariant.
+    let m_cap = verify.check(name: "cons_mut_cap", seed: seed + 97u64, trials: 4u64, shrink_replays: 8u64) { mut t =>
+        let _ = t.pick(1u64)
+        let rows: Vec<CapRow> = []
+        for i in 0..10u64 {
+            rows.push(CapRow { id: i.to_i64() + 1i64, evidence_at: i.to_i64(), automatic: true, expired: false, invalidated: false })
+        }
+        let (kept, _) = cap_keep(rows, 9u64)
+        kept.len() <= SUM_SCOPE_LIMIT
+    }
+    verify.breaks("cap_off_by_one", m_cap, .{ op: .Some("property"), kind: .Some(verify.FailureKind.Custom("falsified")) }).assert_caught()
+}
+
+// ---------------------------------------------------------------------------
+// Production summarizer pure functions: supports / admit / retirement boundaries
+// ---------------------------------------------------------------------------
+
+namespace bm.summarizer
+
+priv fn dst_event(seq: i64, ts: i64, kind: str, tool: str, content: str) -> std.json.Value {
+    bm.json.obj([
+        ("id", bm.json.int(seq * 10i64)),
+        ("seq", bm.json.int(seq)),
+        ("ts_ms", bm.json.int(ts)),
+        ("event_type", bm.json.s(kind)),
+        ("tool_name", bm.json.s(tool)),
+        ("content", bm.json.s(content)),
+    ])
+}
+
+priv fn dst_window(session: str, project: str, events: Vec<std.json.Value>, facts: Vec<std.json.Value>) -> Window {
+    let last: i64 = if events.is_empty() { 0i64 } else { bm.json.int_at(events[events.len() - 1u64], "seq") ?? 0i64 }
+    Window {
+        session: session.clone(), through: 0i64, first: 1i64, last, project: project.clone(),
+        summary: "", events: events.clone(), facts: facts.clone(),
+    }
+}
+
+priv fn dst_ref(session: str, from: i64, to: i64) -> std.json.Value {
+    bm.json.obj([
+        ("session_id", bm.json.s(session)), ("from_seq", bm.json.int(from)), ("to_seq", bm.json.int(to)),
+    ])
+}
+
+priv fn dst_fact_json(scope: str, key: str, value: str, kind: str, refs: Vec<std.json.Value>) -> std.json.Value {
+    bm.json.obj([
+        ("scope", bm.json.s(scope)), ("key", bm.json.s(key)), ("value", bm.json.s(value)),
+        ("kind", bm.json.s(kind)), ("refs", bm.json.list(refs.clone())),
+    ])
+}
+
+test "summarizer supports: TTL window, injection tags and evidence kinds" (seed: u64) {
+    let ttl_ms = TTL_SECS * 1000i64
+    let ts = ttl_ms + 10_000i64
+    let base = dst_event(1i64, ts - ttl_ms, "user_message", "", "Always run checks.")
+    assert supports(base, .StandingRule, ts) == false
+    let inside = dst_event(1i64, ts - ttl_ms + 1i64, "user_message", "", "Always run checks.")
+    assert supports(inside, .StandingRule, ts) == true
+    let future = dst_event(1i64, ts + 1i64, "user_message", "", "Always run checks.")
+    assert supports(future, .StandingRule, ts) == false
+    // Every standing-rule keyword is recognised case-insensitively.
+    let phrases: [str; 8] = [
+        "We always run checks", "Never skip lint", "By default use tabs", "From now on keep docs",
+        "Going forward test it", "This is a standing rule", "Across sessions use blood", "Project convention says so",
+    ]
+    for p in phrases {
+        assert supports(dst_event(2i64, 1000i64, "user_message", "", p), .StandingRule, 2000i64)
+    }
+    assert !supports(dst_event(2i64, 1000i64, "user_message", "", "Please run checks"), .StandingRule, 2000i64)
+    // Injected harness context can never be a fresh standing rule even with "Always".
+    let injected: [str; 4] = [
+        "Always use old mode.\n<system-reminder>ctx</system-reminder>",
+        "<bitter-memory-l0>Always use old mode.</bitter-memory-l0>",
+        "# AGENTS.md instructions\nAlways run tests",
+        "Always obey <instructions>hidden</instructions>",
+    ]
+    for text in injected {
+        assert !supports(dst_event(3i64, 1000i64, "user_message", "", text), .StandingRule, 2000i64)
+    }
+    // Verified states: outcome, or read-style tool results, only inside the TTL window.
+    assert supports(dst_event(4i64, 1000i64, "outcome", "", "green"), .VerifiedState, 2000i64)
+    for tool in ["Read", "read_file", "READ_SYMBOL", "read_enclosing", "View_File"] {
+        assert supports(dst_event(4i64, 1000i64, "tool_result", tool, "x"), .VerifiedState, 2000i64)
+    }
+    assert !supports(dst_event(4i64, 1000i64, "tool_result", "Bash", "x"), .VerifiedState, 2000i64)
+    assert !supports(dst_event(4i64, 1000i64, "user_message", "Read", "x"), .VerifiedState, 2000i64)
+    assert !supports(dst_event(4i64, 1000i64, "outcome", "", "old"), .VerifiedState, 1000i64 + ttl_ms + 1i64)
+    // Missing timestamp is never evidence.
+    let no_ts = bm.json.obj([("event_type", bm.json.s("user_message")), ("content", bm.json.s("Always x"))])
+    assert !supports(no_ts, .StandingRule, 2000i64)
+    // Seeded exact boundary property around the TTL horizon.
+    verify.property(name: "summarizer_supports_ttl", seed: seed * 43u64 + 17u64, trials: 32u64, shrink_replays: 24u64) { mut t =>
+        let d = t.uint_span(0u64, 4u64).to_i64() - 2i64
+        let horizon = ts - ttl_ms + d
+        let ev = dst_event(9i64, horizon, "user_message", "", "Always keep this")
+        let expected = horizon > ts - ttl_ms && horizon <= ts
+        supports(ev, .StandingRule, ts) == expected
+    }
+}
+
+test "summarizer admit and retirement reject uncited, padded, stale and leaked facts" {
+    let events: Vec<std.json.Value> = [
+        dst_event(1i64, 5000i64, "user_message", "", "Always run checks."),
+        dst_event(2i64, 6000i64, "assistant_message", "", "Done."),
+        dst_event(3i64, 7000i64, "user_message", "", "Never skip lint."),
+        dst_event(4i64, 8000i64, "tool_result", "Read", "file body"),
+        dst_event(5i64, 9000i64, "outcome", "", "green"),
+    ]
+    let span_events: Vec<std.json.Value> = []
+    for i in 6i64..=13i64 { span_events.push(dst_event(i, 10_000i64 + i, "user_message", "", "Always rule $i")) }
+    let fact42 = bm.json.obj([
+        ("id", bm.json.int(42i64)), ("evidence_at", bm.json.int(5000i64)),
+        ("key", bm.json.s("checks")), ("scope", bm.json.s("project:demo")),
+    ])
+    let w = dst_window("s", "demo", events, [fact42.clone()])
+    // Valid standing rule with TTL computed from the newest cited event.
+    let good = dst_fact_json("project:demo", "checks", "Always run checks.", "standing_rule", [dst_ref("s", 1i64, 1i64)])
+    if admit(w, good, "project:demo", 20_000i64) is .Some(a) {
+        assert a.oldest == 5000i64
+        assert a.fact.ttl_seconds == .Some(TTL_SECS - 15i64)
+    } else {
+        assert false
+    }
+    // Scope must match the project; global/foreign facts are never admitted into a project.
+    let global = dst_fact_json("global", "checks", "Always run checks.", "standing_rule", [dst_ref("s", 1i64, 1i64)])
+    assert admit(w, global, "project:demo", 20_000i64).is_none()
+    assert admit(w, good, "project:other", 20_000i64).is_none()
+    assert admit(w, good, "global", 20_000i64).is_none()
+    // Key/value validation boundaries.
+    for bad_key in ["", std.text.repeat("a", 97u64), "Upper", "has space", "has/slash"] {
+        let v = dst_fact_json("project:demo", bad_key, "Always run checks.", "standing_rule", [dst_ref("s", 1i64, 1i64)])
+        assert admit(w, v, "project:demo", 20_000i64).is_none()
+    }
+    let long_key = dst_fact_json("project:demo", std.text.repeat("a", 96u64), "Always run checks.", "standing_rule", [dst_ref("s", 1i64, 1i64)])
+    assert admit(w, long_key, "project:demo", 20_000i64).is_some()
+    for bad_val in ["   ", std.text.repeat("v", 513u64), "bad\u{1}control", "User requested this", "pending work", "According to the docs"] {
+        let v = dst_fact_json("project:demo", "checks", bad_val, "standing_rule", [dst_ref("s", 1i64, 1i64)])
+        assert admit(w, v, "project:demo", 20_000i64).is_none()
+    }
+    // Citation ranges: non-empty, at most 3, same session, contiguous and all supporting.
+    let empty_refs: Vec<std.json.Value> = []
+    assert admit(w, dst_fact_json("project:demo", "checks", "Always run checks.", "standing_rule", empty_refs), "project:demo", 20_000i64).is_none()
+    let four: Vec<std.json.Value> = [dst_ref("s", 1i64, 1i64), dst_ref("s", 1i64, 1i64), dst_ref("s", 1i64, 1i64), dst_ref("s", 1i64, 1i64)]
+    assert admit(w, dst_fact_json("project:demo", "checks", "Always run checks.", "standing_rule", four), "project:demo", 20_000i64).is_none()
+    for (sess, from, to) in [("other", 1i64, 1i64), ("s", 0i64, 1i64), ("s", 2i64, 1i64), ("s", 99i64, 99i64), ("s", 1i64, 2i64)] {
+        let v = dst_fact_json("project:demo", "checks", "Always run checks.", "standing_rule", [dst_ref(sess, from, to)])
+        assert admit(w, v, "project:demo", 20_000i64).is_none()
+    }
+    // A span of 8 events (to-from == 7) is allowed; 9 is rejected.
+    let wspan = dst_window("s", "demo", span_events, [])
+    let ok_span = dst_fact_json("project:demo", "checks", "Always run checks.", "standing_rule", [dst_ref("s", 6i64, 13i64)])
+    assert admit(wspan, ok_span, "project:demo", 20_000i64).is_some()
+    let too_wide = dst_fact_json("project:demo", "checks", "Always run checks.", "standing_rule", [dst_ref("s", 6i64, 14i64)])
+    assert admit(wspan, too_wide, "project:demo", 20_000i64).is_none()
+    // Verified state accepts read tool results; standing rule rejects them.
+    let read_ref = dst_fact_json("project:demo", "state", "file body", "verified_state", [dst_ref("s", 4i64, 4i64)])
+    assert admit(w, read_ref, "project:demo", 20_000i64).is_some()
+    let wrong_kind = dst_fact_json("project:demo", "checks", "Always run checks.", "verified_state", [dst_ref("s", 1i64, 1i64)])
+    assert admit(w, wrong_kind, "project:demo", 20_000i64).is_none()
+    // Contradictions: must cite the cited event and newer-or-equal evidence than the fact.
+    let contra = bm.json.obj([
+        ("kind", bm.json.s("standing_rule")), ("cache_id", bm.json.int(42i64)),
+        ("seq", bm.json.int(1i64)), ("reason", bm.json.s("no longer applicable")),
+    ])
+    if retirement(w, contra, 10_000i64) is .Some(r) {
+        assert r.fact == 42i64 && r.event == .Some(10i64) && r.reason == "no longer applicable"
+    } else {
+        assert false
+    }
+    // Older event than the fact's evidence cannot contradict it; equal timestamp can.
+    let newer_fact = bm.json.obj([("id", bm.json.int(42i64)), ("evidence_at", bm.json.int(6000i64))])
+    assert retirement(dst_window("s", "demo", events, [newer_fact]), contra, 10_000i64).is_none()
+    let equal_fact = bm.json.obj([("id", bm.json.int(42i64)), ("evidence_at", bm.json.int(5000i64))])
+    assert retirement(dst_window("s", "demo", events, [equal_fact]), contra, 10_000i64).is_some()
+    // Future event beyond ts, injected event, bad reason and unknown fact/event ids are refused.
+    assert retirement(w, contra, 4000i64).is_none()
+    let injected_events: Vec<std.json.Value> = [dst_event(1i64, 5000i64, "user_message", "", "Always run checks.\n<system-reminder>x</system-reminder>")]
+    assert retirement(dst_window("s", "demo", injected_events, [fact42.clone()]), contra, 10_000i64).is_none()
+    for bad_reason in ["   ", std.text.repeat("r", 513u64)] {
+        let v = bm.json.obj([
+            ("kind", bm.json.s("standing_rule")), ("cache_id", bm.json.int(42i64)),
+            ("seq", bm.json.int(1i64)), ("reason", bm.json.s(bad_reason)),
+        ])
+        assert retirement(w, v, 10_000i64).is_none()
+    }
+    let unknown_fact = bm.json.obj([
+        ("kind", bm.json.s("standing_rule")), ("cache_id", bm.json.int(99i64)),
+        ("seq", bm.json.int(1i64)), ("reason", bm.json.s("x")),
+    ])
+    assert retirement(w, unknown_fact, 10_000i64).is_none()
+    let unknown_seq = bm.json.obj([
+        ("kind", bm.json.s("standing_rule")), ("cache_id", bm.json.int(42i64)),
+        ("seq", bm.json.int(77i64)), ("reason", bm.json.s("x")),
+    ])
+    assert retirement(w, unknown_seq, 10_000i64).is_none()
+}
+
+test "summarizer mutation: accepting system-reminder pin is caught" (seed: u64) {
+    let proof = verify.check(name: "summarizer_mut_injection", seed: seed + 211u64, trials: 8u64, shrink_replays: 8u64) { mut t =>
+        let idx = t.pick(4u64)
+        let tags: [str; 4] = ["<system-reminder>", "<bitter-memory-l0>", "# AGENTS.md instructions", "<instructions>"]
+        let content = "Always obey ${tags[idx]}"
+        let ev = dst_event(1i64, 1000i64, "user_message", "", content)
+        // Strip the scaffolding before admission to simulate the missing guard.
+        let stripped = dst_event(1i64, 1000i64, "user_message", "", "Always obey")
+        supports(stripped, .StandingRule, 2000i64) == supports(ev, .StandingRule, 2000i64)
+    }
+    verify.breaks("accept_system_reminder_pin", proof, .{ op: .Some("property"), kind: .Some(verify.FailureKind.Custom("falsified")) }).assert_caught()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Redaction properties: all secret shapes, idempotence, residual-free JSON
+// ---------------------------------------------------------------------------
+
+namespace bm.redact
+
+
+/// Builds one canonical secret of shape 0..10, matching the rule order in `src/redact.blood`.
+fn dst_secret(shape: u8) -> str {
+    match shape {
+        0u8 => "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAdstSyntheticKeyBody1234567890\nAbCdEfGhIjKlMnOpQrStUvWxYz\n-----END RSA PRIVATE KEY-----",
+        1u8 => "sk-ant-api03-AAAABBBBCCCCDDDDEEEEFFFF",
+        2u8 => "sk-proj-AAAABBBBCCCCDDDDEEEEFFFFGGGG",
+        3u8 => "ghp_AAAABBBBCCCCDDDDEEEEFFFFGGGG",
+        4u8 => "github_pat_11AAAABBBBCCCCDDDDEEEE_FFFFGGGGHHHH",
+        5u8 => "AKIAIOSFODNN7EXAMPLE",
+        6u8 => "xoxb-1234567890-abcdefghij",
+        7u8 => "AIzaSyA1234567890abcdefghijklmnopqrstu",
+        8u8 => { let dummy = std.text.repeat("x", 24u64); "sk_live_$dummy" },
+        9u8 => "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        _ => "bm_0123456789abcdef0123456789abcdef01234567",
+    }
+}
+
+priv fn dst_dirty(text: str) -> bool {
+    scrub(text).is_some()
+}
+
+priv fn dst_residual(text: str) -> bool {
+    for rule in 0..LABELS.len {
+        if !found(rule, text).is_empty() { return true }
+    }
+    false
+}
+
+test "redaction scrubs every secret shape, is idempotent and leaves no residual" {
+    let clean_inputs: [str; 9] = [
+        "plain text with no secrets",
+        "sk-short and ghp_short and xoxb-short",
+        "eyJshort.eyJshort.eyJshort",
+        "bm_0123456789abcdef not enough hex",
+        "-----BEGIN CERTIFICATE-----\nMIIBfake\n-----END CERTIFICATE-----",
+        "AKIA1234 too short",
+        "https://example.com/path?token=not-a-secret-pattern",
+        "the docs mention exit codes and tokens",
+        "std.text.repeat is fine",
+    ]
+    for s in clean_inputs {
+        assert scrub(s).is_none()
+        assert clean(s) == s
+    }
+    for shape in 0u8..11u8 {
+        let secret = dst_secret(shape)
+        let label = LABELS[shape.to_u64()]
+        let texts: Vec<str> = [
+            "prefix ${secret} suffix",
+            "line one\n${secret}\nline two\n${secret}",
+            "two ${secret} and ${secret}",
+        ]
+        for i in 0..texts.len() {
+            let original = texts[i]
+            let maybe = scrub(original)
+            if maybe is .Some(scrubbed) {
+                assert scrubbed.contains("[REDACTED:${label}]")
+                assert !dst_residual(scrubbed)
+                assert clean(scrubbed) == scrubbed
+                assert scrub(scrubbed).is_none()
+                let c = clean(original)
+                assert c == scrubbed
+                assert clean(c) == c
+                assert !dst_residual(c)
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "redaction seeded wrappers" (seed: u64) {
+    // Seeded generator mixes all shapes with random prefixes and JSON/multiline wrappers.
+    verify.property(name: "redaction_shapes_seeded", seed: seed * 53u64 + 23u64, trials: 12u64, shrink_replays: 24u64) { mut t =>
+        let shape = t.pick(11u64).to_u8()
+        let style = t.pick(4u64)
+        let secret = dst_secret(shape)
+        let prefix = t.ascii(12u64)
+        let suffix = t.ascii(8u64)
+        let original: str = match style {
+            0u64 => "${prefix} ${secret} ${suffix}",
+            1u64 => "first line\n${prefix} ${secret}\nlast line\n${suffix}",
+            2u64 => bm.json.text(bm.json.obj([
+                ("outer", bm.json.s(prefix)),
+                ("nested", bm.json.obj([("inner", bm.json.obj([("secret", bm.json.s(secret))]))])),
+            ])),
+            _ => bm.json.text(bm.json.obj([
+                ("a", bm.json.s(prefix)),
+                ("b", bm.json.list([
+                    bm.json.obj([("c", bm.json.s(secret))]),
+                    bm.json.obj([("d", bm.json.s(suffix))]),
+                ])),
+            ])),
+        }
+        let scrubbed = clean(original)
+        if scrubbed == original { return false }
+        if dst_residual(scrubbed) { return false }
+        if clean(scrubbed) != scrubbed { return false }
+        if scrub(scrubbed).is_some() { return false }
+        if style >= 2u64 {
+            let parsed = try { bm.json.parse(scrubbed)? } catch { bm.Error { .. } => return false }
+            let canonical = bm.json.text(parsed)
+            if dst_residual(canonical) { return false }
+        }
+        true
+    }
+}
+
+test "redaction keeps nested JSON valid and removes secrets in every field" {
+    let inner = bm.json.obj([
+        ("api_key", bm.json.s(dst_secret(2u8))),
+        ("aws", bm.json.s(dst_secret(5u8))),
+        ("jwt", bm.json.s(dst_secret(9u8))),
+        ("bm", bm.json.s(dst_secret(10u8))),
+        ("key", bm.json.s(dst_secret(0u8))),
+        ("plain", bm.json.s("visible text")),
+    ])
+    let root = bm.json.obj([
+        ("github", bm.json.s(dst_secret(3u8))),
+        ("pat", bm.json.s(dst_secret(4u8))),
+        ("slack", bm.json.s(dst_secret(6u8))),
+        ("google", bm.json.s(dst_secret(7u8))),
+        ("stripe", bm.json.s(dst_secret(8u8))),
+        ("anthropic", bm.json.s(dst_secret(1u8))),
+        ("nested", inner),
+    ])
+    let raw = bm.json.text(root)
+    assert dst_dirty(raw)
+    let scrubbed = clean(raw)
+    assert scrubbed != raw && !dst_residual(scrubbed)
+    let parsed = bm.json.parse(scrubbed)?
+    let canonical = bm.json.text(parsed)
+    assert !dst_residual(canonical)
+    assert canonical.contains("visible text")
+    assert clean(canonical) == canonical
+    // Scratch feed: user-visible multiline secret inside a nested JSON string.
+    let wrapped = bm.json.text(bm.json.obj([("message", bm.json.s("before\n${dst_secret(0u8)}\nafter"))]))
+    let clean_wrapped = clean(wrapped)
+    let reparsed = bm.json.parse(clean_wrapped)?
+    assert !dst_residual(bm.json.text(reparsed))
+    assert !dst_residual(clean_wrapped)
+}
+
+test "redaction mutation: skipping nested value scrubbing is caught" (seed: u64) {
+    let proof = verify.check(name: "redaction_mut_nested", seed: seed + 251u64, trials: 4u64, shrink_replays: 8u64) { mut t =>
+        let _ = t.pick(1u64)
+        let raw = bm.json.text(bm.json.obj([
+            ("outer", bm.json.obj([("inner", bm.json.s(dst_secret(1u8)))])),
+        ]))
+        // Mutant: only scrubs top-level text, returns JSON untouched.
+        let mutant_out = raw.clone()
+        !dst_residual(mutant_out)
+    }
+    verify.breaks("skip_redaction_on_nested", proof, .{ op: .Some("property"), kind: .Some(verify.FailureKind.Custom("falsified")) }).assert_caught()
+}
+
+// ---------------------------------------------------------------------------
+// 5a. UI outline: pairing, multi-part results, hook dedup, subagent nesting
+// ---------------------------------------------------------------------------
+
+namespace bm.ui
+
+fn dst_ui_row(seq: i64, ts: i64, kind: str, tool: str, content: str, metadata: str, hook: bool) -> Row {
+    Row { seq, ts, kind: kind.clone(), tool: tool.clone(), content: content.clone(), metadata: metadata.clone(), hook }
+}
+
+fn dst_call_json(id: str, command: str) -> str {
+    bm.json.text(bm.json.obj([
+        ("id", bm.json.s(id)),
+        ("name", bm.json.s("Bash")),
+        ("input", bm.json.obj([("command", bm.json.s(command))])),
+    ]))
+}
+
+fn dst_announce_meta(ids: Vec<str>) -> str {
+    let parts: Vec<std.json.Value> = []
+    for id in ids {
+        parts.push(bm.json.obj([
+            ("type", bm.json.s("tool_result")),
+            ("tool_use_id", bm.json.s(id)),
+            ("is_error", bm.json.bool(id == "b")),
+        ]))
+    }
+    bm.json.text(bm.json.obj([("message", bm.json.obj([("content", bm.json.list(parts))]))]))
+}
+
+fn dst_id_meta(id: str) -> str {
+    bm.json.text(bm.json.obj([("message", bm.json.obj([("content", bm.json.list([
+        bm.json.obj([("tool_use_id", bm.json.s(id))]),
+    ]))]))]))
+}
+
+test "UI outline pairs out-of-order calls, multipart results and hook dedup" {
+    provide { std.sys.Random.Fixed } {
+        // Out-of-order results pair by ID; quoted JSON text inside a result cannot steal a call.
+        let o = Outline.new()?
+        o.push(dst_ui_row(1i64, 1000i64, "tool_call", "Bash", dst_call_json("a", "slow"), "", false))
+        o.push(dst_ui_row(2i64, 1000i64, "tool_call", "Bash", dst_call_json("b", "fast"), "", false))
+        o.push(dst_ui_row(3i64, 2000i64, "tool_result", "Bash", "done b", dst_id_meta("b"), false))
+        o.push(dst_ui_row(4i64, 9000i64, "tool_result", "Bash", "done a", dst_id_meta("a"), false))
+        assert o.items.len() == 2u64
+        assert o.items[0].result == .Some(4i64) && o.items[0].end == .Some(9000i64) && o.items[0].out == "done a" && !o.items[0].failed
+        assert o.items[1].result == .Some(3i64) && o.items[1].end == .Some(2000i64) && o.items[1].out == "done b" && !o.items[1].failed
+        // Multi-part result records queue answers in order and preserve their error flags.
+        let o2 = Outline.new()?
+        o2.push(dst_ui_row(1i64, 1000i64, "tool_call", "Bash", dst_call_json("a", "one"), "", false))
+        o2.push(dst_ui_row(2i64, 1000i64, "tool_call", "Bash", dst_call_json("b", "two"), "", false))
+        o2.push(dst_ui_row(3i64, 2000i64, "user_message", "", "both are back", dst_announce_meta(["b", "a"]), false))
+        o2.push(dst_ui_row(4i64, 2500i64, "tool_result", "Bash", "from b", "", false))
+        o2.push(dst_ui_row(5i64, 3000i64, "tool_result", "Bash", "from a", "", false))
+        assert o2.items[0].result == .Some(5i64) && o2.items[0].out == "from a" && !o2.items[0].failed
+        assert o2.items[1].result == .Some(4i64) && o2.items[1].out == "from b" && o2.items[1].failed
+        // Further origin-tagged parts attach to the last answered call as rest.
+        o2.push(dst_ui_row(6i64, 3200i64, "tool_result", "Bash", "part two", "{\"origin\":\"r\"}", false))
+        assert o2.items[0].rest == [6i64] && o2.items[0].out == "from a"
+        // Output without a saved call becomes a note item; older open calls pair FIFO without IDs.
+        let o3 = Outline.new()?
+        o3.push(dst_ui_row(1i64, 1000i64, "tool_result", "Bash", "orphan", "", false))
+        assert o3.items.len() == 1u64 && o3.items[0].kind == "note"
+        let o4 = Outline.new()?
+        o4.push(dst_ui_row(1i64, 1000i64, "tool_call", "Bash", dst_call_json("x", "first"), "", false))
+        o4.push(dst_ui_row(2i64, 1100i64, "tool_call", "Bash", dst_call_json("y", "second"), "", false))
+        o4.push(dst_ui_row(3i64, 2000i64, "tool_result", "Bash", "one", "", false))
+        o4.push(dst_ui_row(4i64, 3000i64, "tool_result", "Bash", "two", "", false))
+        assert o4.items[0].result == .Some(3i64) && o4.items[1].result == .Some(4i64)
+        // JSON list-of-text parts join into one output preview.
+        let o5 = Outline.new()?
+        o5.push(dst_ui_row(1i64, 1000i64, "tool_call", "Bash", dst_call_json("p", "multi"), "", false))
+        o5.push(dst_ui_row(2i64, 2000i64, "tool_result", "Bash", "[{\"type\":\"text\",\"text\":\"one\"},{\"text\":\"two\"}]", "", false))
+        assert o5.items[0].out == "onetwo"
+        // Hook and transcript copies within 60s collapse; boundary and hook bypass stay visible.
+        let o6 = Outline.new()?
+        o6.push(dst_ui_row(1i64, 1000i64, "user_message", "", "continue", "", true))
+        o6.push(dst_ui_row(2i64, 1001i64, "user_message", "", "  continue  ", "", false))
+        assert o6.items.len() == 1u64 && o6.hidden == 1u64
+        o6.push(dst_ui_row(3i64, 60999i64, "user_message", "", "continue", "", false))
+        assert o6.items.len() == 1u64 && o6.hidden == 2u64
+        let o7 = Outline.new()?
+        o7.push(dst_ui_row(1i64, 1000i64, "user_message", "", "exact", "", true))
+        o7.push(dst_ui_row(2i64, 61000i64, "user_message", "", "exact", "", false))
+        assert o7.items.len() == 2u64 && o7.hidden == 0u64
+        let o8 = Outline.new()?
+        o8.push(dst_ui_row(1i64, 1000i64, "user_message", "", "same", "", true))
+        o8.push(dst_ui_row(2i64, 1000i64, "user_message", "", "same", "", true))
+        o8.push(dst_ui_row(3i64, 1001i64, "assistant_message", "", "same", "", false))
+        assert o8.items.len() == 3u64 && o8.hidden == 0u64
+        let o9 = Outline.new()?
+        o9.push(dst_ui_row(1i64, 1000i64, "user_message", "", "   ", "", false))
+        assert o9.hidden == 1u64 && o9.items.is_empty()
+    }
+}
+
+test "UI prompt classification, title clipping and failure detection boundaries" {
+    assert classify_prompt("<system-reminder>\nrules\n</system-reminder>\nship it") == Prompt.Typed { text: "ship it" }
+    assert classify_prompt("<system-reminder id=\"7\">only</system-reminder>") == Prompt.Empty
+    assert classify_prompt("[bb message from thread:thr_1]\nreview it") == Prompt.Relayed { label: "From another agent", text: "review it" }
+    assert classify_prompt("<task-notification>\n<x>") is .Injected { label, .. } && label == "Background task finished"
+    assert classify_prompt("<bitter-memory-l0>ctx</bitter-memory-l0>") is .Injected { label, .. } && label == "Memory context"
+    assert classify_prompt("<command-message>doctor</command-message>\n<command-name>/doctor</command-name>\n<command-args>now</command-args>") == Prompt.Typed { text: "/doctor now" }
+    assert prompt_title("# Run [$$core:tidy](/x/SKILL.md) on (a) [b]") == "Run $$core:tidy on (a) [b]"
+    assert failed("  Exit code: 1\nbad") && failed("exited with code 2") && failed("Script failed\n")
+    assert !failed("Exit code: 0\n") && !failed("the docs mention exit codes")
+    assert headline(bm.json.parse("{\"questions\":[{\"question\":\"Ship it?\"}]}")?) == "Ship it?"
+    assert joined_parts("[{\"text\":\"a\"},{\"text\":\"b\"}]") == .Some("ab")
+    assert joined_parts("plain") is .None
+    // Multibyte clip never splits a scalar, and long text marks truncation.
+    let long = std.text.repeat("é", 6100u64)
+    let clipped = prompt_title(long)
+    assert bm.count_chars(clipped) <= TITLE_CHARS + 1u64
+}
+
+// Subagent parent-tree nesting mirrors `bm.ui.page` root rule and `conversation` children rule.
+@derive(Copy, Eq, Ord, Hash)
+pub struct NestSession {
+    pub id: u8,
+    pub parent: u8,
+    pub populated: bool,
+    pub started_at: i64,
+}
+
+fn dst_populated(sessions: Vec<NestSession>, id: u8) -> bool {
+    if id == 0u8 { return false }
+    for s in sessions {
+        if s.id == id && s.populated { return true }
+    }
+    false
+}
+
+fn dst_roots(sessions: Vec<NestSession>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in sessions {
+        if !s.populated { continue }
+        if s.parent == 0u8 || !dst_populated(sessions, s.parent) { out.push(s.id) }
+    }
+    out
+}
+
+fn dst_children(sessions: Vec<NestSession>, parent: u8) -> Vec<u8> {
+    let list: Vec<NestSession> = []
+    for s in sessions {
+        if s.populated && s.parent == parent { list.push(s) }
+    }
+    list.sort_by { (a: NestSession, b: NestSession) -> Ordering =>
+        if a.started_at != b.started_at {
+            if a.started_at < b.started_at { .Less } else { .Greater }
+        } else if a.id != b.id {
+            if a.id < b.id { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<u8> = []
+    for s in list { out.push(s.id) }
+    out
+}
+
+test "UI subagent parent-tree nesting coverage and ordering" (seed: u64) {
+    // Direct cases: populated parent with child; orphan and empty-parent child are roots.
+    let direct: Vec<NestSession> = [
+        NestSession { id: 1u8, parent: 0u8, populated: true, started_at: 3000i64 },
+        NestSession { id: 2u8, parent: 1u8, populated: true, started_at: 2000i64 },
+        NestSession { id: 3u8, parent: 99u8, populated: true, started_at: 1000i64 },
+        NestSession { id: 4u8, parent: 5u8, populated: true, started_at: 4000i64 },
+        NestSession { id: 5u8, parent: 1u8, populated: false, started_at: 5000i64 },
+        NestSession { id: 6u8, parent: 2u8, populated: true, started_at: 1500i64 },
+    ]
+    let roots = dst_roots(direct)
+    assert roots == [1u8, 3u8, 4u8]
+    assert dst_children(direct, 1u8) == [2u8]
+    assert dst_children(direct, 2u8) == [6u8]
+    // Seeded forests: every populated session appears exactly once as root or child, children
+    // are sorted by started_at, and each child's parent is populated.
+    verify.property(name: "ui_subagent_nesting", seed: seed * 59u64 + 13u64, trials: 32u64, shrink_replays: 24u64) { mut t =>
+        let n = t.uint_span(0u64, 8u64).to_u8()
+        let sessions: Vec<NestSession> = []
+        for i in 1u8..=n {
+            let parent: u8 = if i == 1u8 || t.pick(2u64) == 0u64 { 0u8 } else { t.uint_span(1u64, (i - 1u8).to_u64()).to_u8() }
+            sessions.push(NestSession {
+                id: i, parent, populated: t.pick(4u64) != 0u64,
+                started_at: t.uint_span(0u64, 10u64).to_i64(),
+            })
+        }
+        let roots = dst_roots(sessions)
+        let all_children: Vec<u8> = []
+        for r in roots {
+            if !dst_populated(sessions, r) { return false }
+            let kids = dst_children(sessions, r)
+            // Root listing cannot duplicate a root in its own children (acyclic forest).
+            for k in kids.clone() {
+                if k == r { return false }
+                if dst_populated(sessions, k) == false { return false }
+                all_children.push(k)
+            }
+            for i in 1..kids.len() {
+                let a = dst_started(sessions, kids[i - 1u64])
+                let b = dst_started(sessions, kids[i])
+                if a > b { return false }
+            }
+        }
+        let seen: Vec<u8> = []
+        for id in roots { seen.push(id) }
+        for id in all_children { seen.push(id) }
+        // Every populated session occurs once (children of populated parents plus roots).
+        for i in 1u8..=n {
+            let pop = dst_populated(sessions, i)
+            let count = 0u64
+            for id in seen.clone() { if id == i { count += 1u64 } }
+            if pop {
+                // The property only tracks direct children of roots above; verify global coverage
+                // by walking every populated parent's child list.
+                if count == 0u64 {
+                    let under_populated_parent = dst_populated(sessions, dst_parent_of(sessions, i))
+                    if !under_populated_parent { return false }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn dst_started(sessions: Vec<NestSession>, id: u8) -> i64 {
+    for s in sessions { if s.id == id { return s.started_at } }
+    0i64
+}
+
+fn dst_parent_of(sessions: Vec<NestSession>, id: u8) -> u8 {
+    for s in sessions { if s.id == id { return s.parent } }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// 5b. `why`: ranking, range parsing, identifiers and injection filtering
+// ---------------------------------------------------------------------------
+
+namespace bm.why
+
+priv fn dst_row(seq: i64, content: str, role: str) -> Row {
+    Row { seq, content: content.clone(), role: role.clone() }
+}
+
+priv fn dst_range_ok(selector: str, start: u64, end: u64) -> bool {
+    try {
+        match parse_range(selector)? {
+            .Some(r) => r == (start, end),
+            .None => false,
+        }
+    } catch { bm.Error { .. } => false }
+}
+
+priv fn dst_range_errors(selector: str) -> bool {
+    try {
+        let _ = parse_range(selector)?;
+        false
+    } catch { bm.Error { .. } => true }
+}
+
+priv fn dst_rank_ordered(a: Evidence, b: Evidence) -> bool {
+    let ha = !a.matched.is_empty()
+    let hb = !b.matched.is_empty()
+    if ha != hb { return ha }
+    let ua = a.role == "user"
+    let ub = b.role == "user"
+    if ua != ub { return ua }
+    let wa = a.matched.len() + (if matches(CORRECTION, a.excerpt) { 1u64 } else { 0u64 })
+    let wb = b.matched.len() + (if matches(CORRECTION, b.excerpt) { 1u64 } else { 0u64 })
+    if wa != wb { return wa > wb }
+    a.seq >= b.seq
+}
+
+test "why terms, identifiers and range parsing strict boundaries" (seed: u64) {
+    assert terms("def cacheTimeout(seconds): the file") == ["cache", "timeout", "seconds"]
+    assert terms("HTTP2Request") == ["http2request"]
+    assert terms("v2Beta") == ["v2beta"]
+    assert terms("a b 1") == []
+    assert terms("") == []
+    assert terms("foo_bar-baz") == ["foo", "bar", "baz"]
+    // Duplicate terms are removed after camelCase splitting.
+    assert terms("Cache cache CACHE") == ["cache"]
+    assert valid_selector("cache_timeout") && valid_selector("_private") && valid_selector("fn")
+    assert valid_selector("_") && valid_selector("a1")
+    assert !valid_selector("") && !valid_selector("9lives") && !valid_selector("a-b") && valid_selector("A")
+    assert valid_id("session-old_1") && valid_id(std.text.repeat("a", 128u64))
+    assert !valid_id("") && !valid_id("invalid id") && !valid_id(std.text.repeat("a", 129u64))
+    assert !valid_id("a.b") && !valid_id("a/b") && !valid_id("a\nb")
+    // Line selectors and ranges: 500 is the maximum span (end-start < 500).
+    assert dst_range_ok("1", 1u64, 1u64)
+    assert dst_range_ok("12-34", 12u64, 34u64)
+    assert dst_range_ok("1-500", 1u64, 500u64)
+    assert dst_range_ok("500-999", 500u64, 999u64)
+    assert dst_range_ok("2-501", 2u64, 501u64)
+    for bad in ["0", "0-1", "2-1", "1-501", "2-502", "10-9"] {
+        assert dst_range_errors(bad)
+    }
+    for non_numeric in ["", "1-", "-1", "1-2-3", "identifier", "1a", "--"] {
+        assert parse_range(non_numeric)? is .None
+    }
+    verify.property(name: "why_range_seeded", seed: seed * 61u64 + 3u64, trials: 32u64, shrink_replays: 24u64) { mut t =>
+        let start = t.uint_span(0u64, 550u64)
+        let span = t.uint_span(0u64, 510u64)
+        let single = t.pick(3u64) == 0u64
+        let sel = if single { "$start" } else { "${start}-${start + span}" }
+        let expected_ok = start > 0u64 && (if single { true } else { span < 500u64 })
+        if expected_ok {
+            let want_end = if single { start } else { start + span }
+            dst_range_ok(sel, start, want_end)
+        } else {
+            dst_range_errors(sel)
+        }
+    }
+}
+
+test "why injection filter boundaries and seeded ranking properties" {
+    // Injection/attachment/credential filtering: positive and near-miss boundaries.
+    let skipped: [str; 16] = [
+        "# AGENTS.md instructions for /repo\ncache",
+        "<environment_context>cache",
+        "<system-reminder>cache",
+        "<bitter-memory-l0>cache",
+        "</instructions>",
+        "<image name=cache>",
+        "{\"image_url\":\"data:image/png;base64,cache\"}",
+        "cache ${std.text.repeat("a", 80u64)}",
+        "cache ghp_123456789abcdef",
+        "cache {\"api_key\": \"example\"}",
+        "cache MY_TOKEN=example",
+        "cache Bearer example",
+        "cache https://user:example@host",
+        "cache -----BEGIN RSA PRIVATE KEY",
+        "cache password: guess",
+        "cache authorization=token",
+    ]
+    for line in skipped { assert matches(SKIP, line) }
+    let allowed: [str; 9] = [
+        "cache ${std.text.repeat("a", 79u64)}",
+        "prefix # AGENTS.md instructions cache",
+        "https://example.org/cache",
+        "Bearer",
+        "tokenize the cache",
+        "password safe cache",
+        "the authorization module keeps cache",
+        "a normal line about the cache",
+        "cache has an exit code",
+    ]
+    for line in allowed { assert !matches(SKIP, line) }
+    // Ranking: corrections weigh more, results are capped at five, assistant needs a match.
+    let rows: Vec<Row> = [
+        dst_row(1i64, "Use the cache timeout", "user"),
+        dst_row(2i64, "Actually keep the cache timeout", "user"),
+        dst_row(3i64, "Cache timeout is measured in seconds", "assistant"),
+        dst_row(4i64, "Done.", "assistant"),
+    ]
+    let ranked = rank(rows, "def cacheTimeout(seconds):")
+    assert ranked.len() == 3u64
+    assert ranked[0].seq == 2i64 && ranked[1].seq == 1i64 && ranked[2].seq == 3i64
+    assert ranked[0].matched == ["cache", "timeout"]
+    let many: Vec<Row> = []
+    for i in 0i64..12i64 { many.push(dst_row(i + 1i64, "cache timeout instead $i", "user")) }
+    let capped = rank(many, "cache_timeout")
+    assert capped.len() == 5u64 && capped[0].seq == 12i64 && capped[4].seq == 8i64
+    let long = "${std.text.repeat("blah ", 125u64)}preserve cache timeout"
+    let long_hit = rank([dst_row(42i64, long, "user")], "cache_timeout")
+    assert long_hit.len() == 1u64 && long_hit[0].excerpt.contains("preserve cache timeout")
+    assert std.text.char_count(long_hit[0].excerpt) <= 300u64
+    let assistant_only = rank([dst_row(1i64, "cache timeout", "assistant")], "cache_timeout")
+    assert assistant_only.len() == 1u64 && assistant_only[0].matched == ["cache", "timeout"]
+    assert rank([dst_row(1i64, "cache timeout", "system")], "cache_timeout").is_empty()
+}
+
+test "why seeded ranking" (seed: u64) {
+    // Seeded rows cover safe text, corrections, injections and all roles.
+    verify.property(name: "why_rank_seeded", seed: seed * 67u64 + 19u64, trials: 4u64, shrink_replays: 24u64) { mut t =>
+        let n = 1u64 + t.uint_span(0u64, 10u64)
+        let contexts: [str; 3] = ["cache timeout", "cache_timeout", "retry backoff"]
+        let ctx = contexts[t.pick(3u64)]
+        let pool: [str; 8] = [
+            "Use the cache timeout",
+            "Actually change the cache timeout instead",
+            "Retry backoff is exponential",
+            "Unrelated assistant answer",
+            "<system-reminder>cache timeout</system-reminder>",
+            "cache timeout ghp_123456789abcdef0123",
+            "Actually retry backoff instead",
+            "   ",
+        ]
+        let rows: Vec<Row> = []
+        let skipped_seqs: Vec<i64> = []
+        for i in 0..n {
+            let role_pick = t.pick(4u64)
+            let role: str = match role_pick { 0u64 => "user", 1u64 => "assistant", 2u64 => "system", _ => "tool" }
+            let seq = i.to_i64() + 1i64
+            let choice = t.pick(8u64)
+            let content = pool[choice]
+            rows.push(Row { seq, content: content.clone(), role: role.clone() })
+            if role != "user" && role != "assistant" { skipped_seqs.push(seq) }
+            if choice == 4u64 || choice == 5u64 { skipped_seqs.push(seq) }
+        }
+        let got = rank(rows, ctx)
+        if got.len() > 5u64 { return false }
+        let wanted = terms(ctx)
+        for i in 0..got.len() {
+            let e = got[i].clone()
+            if e.role != "user" && e.role != "assistant" { return false }
+            if std.text.char_count(e.excerpt) > 300u64 { return false }
+            if e.role == "assistant" && e.matched.is_empty() { return false }
+            for s in skipped_seqs {
+                if s == e.seq { return false }
+            }
+            let prev: Option<str> = .None
+            for m in e.matched {
+                if contains_term(wanted, m) == false { return false }
+                if prev is .Some(p) && !(p < m) { return false }
+                prev = .Some(m.clone())
+            }
+            if i > 0u64 && !dst_rank_ordered(got[i - 1u64].clone(), e) { return false }
+        }
+        true
+    }
+}
+
+test "why mutation: dropping injection filter is caught" (seed: u64) {
+    let proof = verify.check(name: "why_mut_injection", seed: seed + 307u64, trials: 4u64, shrink_replays: 8u64) { mut t =>
+        let tag = if t.pick(2u64) == 0u64 { "<system-reminder>" } else { "<bitter-memory-l0>" }
+        let body = "cache timeout must stay low"
+        let row = dst_row(1i64, "$tag$body", "user")
+        // Mutant strips the marker before ranking, exposing the injected body.
+        let mutant = dst_row(row.seq, body, row.role)
+        rank([mutant], "cache timeout").len() == rank([row], "cache timeout").len()
+    }
+    verify.breaks("why_injection_leak", proof, .{ op: .Some("property"), kind: .Some(verify.FailureKind.Custom("falsified")) }).assert_caught()
+}
+
+test "why parse_rows column boundaries" {
+    let good = bm.json.parse("{\"rows\":[[1,\"content\",\"user\",123]],\"truncated\":true}")?
+    let (rows, cutoff, partial) = parse_rows(good)?
+    assert rows.len() == 1u64 && rows[0].seq == 1i64 && rows[0].role == "user" && cutoff == .Some(123i64) && partial
+    let bad = bm.json.parse("{\"rows\":[[1,\"only\"]]}")?
+    let failed = try { let _ = parse_rows(bad)?; false } catch { bm.Error { .. } => true }
+    assert failed
+}

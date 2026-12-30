@@ -776,7 +776,7 @@ test "DST: partitioned HTTP flush retries converge despite skew and duplicate co
             let found = false
             for name in client.queued()? {
                 let path = bm.files.join(client.config.spool_dir, name)
-                let batch = bm.read_queued(path)?
+                let (batch, _) = bm.read_queued(path)?
                 if batch.events[0].dedupe_key != .Some("key-${k}") { continue }
                 found = true
                 let body = batch.encode()

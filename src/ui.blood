@@ -374,7 +374,7 @@ priv fn opencode_part(metadata: str) -> Option<Part> {
 }
 
 /// Builds a session's items from its events in order.
-struct Outline {
+pub struct Outline {
     rows: u64 = 0
     bytes: u64 = 0
     last_seq: i64 = 0
@@ -393,7 +393,7 @@ struct Outline {
     answers: Vec<Answer> = []
 }
 
-fn Outline.new() -> Outline { Outline {} }
+pub fn Outline.new() -> Outline { Outline {} }
 
 priv fn digest(a: str, b: str) -> u64 { std.crypto.siphash13(std.crypto.siphash13(0, 0, a), 0, b) }
 
@@ -537,7 +537,7 @@ priv fn Outline.result(mut o: Outline, r: Row) {
 }
 
 /// Accepts a single event in sequence order, with no database, clock or randomness.
-fn Outline.push(mut o: Outline, r: Row) fails { bm.Error } {
+pub fn Outline.push(mut o: Outline, r: Row) fails { bm.Error } {
     bm.ensure(r.seq > o.last_seq, "outline sequence must advance")?
     let size = r.kind.len() + r.tool.len() + r.content.len() + r.metadata.len()
     if o.rows >= MAX_OUTLINE_ROWS || size > MAX_ROW_BYTES || size > MAX_OUTLINE_BYTES - o.bytes {
