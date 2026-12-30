@@ -70,6 +70,7 @@ Package {
     // `summarizer.blood`, `wire.blood` and `http.blood`, which are outside this change's scope.
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
