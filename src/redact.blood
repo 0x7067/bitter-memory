@@ -1,21 +1,10 @@
 /// Removes secret-shaped values from everything `bm` stores.
 ///
 /// The database is the one place every host, agent and importer writes to, so nothing is stored
-/// or indexed before it has passed through here.
+/// or indexed before it has passed through here. Every rule is an explicit linear byte scanner
+/// with an ASCII word boundary: no backtracking, no regex engine, and every loop is bounded by
+/// the input length.
 namespace bm.redact
-
-priv const PLAIN: regex.CompileOptions = regex.CompileOptions {}
-priv const PRIVATE_KEY: Option<regex.Matcher> = try regex.Matcher.compile("(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", PLAIN)
-priv const ANTHROPIC: Option<regex.Matcher> = try regex.Matcher.compile("sk-ant-[A-Za-z0-9_-]{20,}", PLAIN)
-priv const OPENAI: Option<regex.Matcher> = try regex.Matcher.compile("\\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{24,}\\b", PLAIN)
-priv const GITHUB: Option<regex.Matcher> = try regex.Matcher.compile("\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\\b", PLAIN)
-priv const GITHUB_PAT: Option<regex.Matcher> = try regex.Matcher.compile("\\bgithub_pat_[A-Za-z0-9_]{20,}\\b", PLAIN)
-priv const AWS: Option<regex.Matcher> = try regex.Matcher.compile("\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b", PLAIN)
-priv const SLACK: Option<regex.Matcher> = try regex.Matcher.compile("\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b", PLAIN)
-priv const GOOGLE: Option<regex.Matcher> = try regex.Matcher.compile("\\bAIza[0-9A-Za-z_-]{30,}\\b", PLAIN)
-priv const STRIPE: Option<regex.Matcher> = try regex.Matcher.compile("\\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\\b", PLAIN)
-priv const JWT: Option<regex.Matcher> = try regex.Matcher.compile("\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b", PLAIN)
-priv const OURS: Option<regex.Matcher> = try regex.Matcher.compile("\\bbm_[0-9a-f]{32,}\\b", PLAIN)
 
 /// What replaces a match of each rule, in the order the rules apply.
 priv const LABELS: [str; 11] = [
@@ -23,27 +12,216 @@ priv const LABELS: [str; 11] = [
     "slack-token", "google-api-key", "stripe-key", "jwt", "bitter-memory-token",
 ]
 
-priv fn found(rule: u64, text: str) -> Vec<regex.Span> {
-    match rule {
-        0 => spans(PRIVATE_KEY, text),
-        1 => spans(ANTHROPIC, text),
-        2 => spans(OPENAI, text),
-        3 => spans(GITHUB, text),
-        4 => spans(GITHUB_PAT, text),
-        5 => spans(AWS, text),
-        6 => spans(SLACK, text),
-        7 => spans(GOOGLE, text),
-        8 => spans(STRIPE, text),
-        9 => spans(JWT, text),
-        _ => spans(OURS, text),
+priv const GITHUB_PREFIXES: [str; 5] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+priv const AWS_PREFIXES: [str; 2] = ["AKIA", "ASIA"]
+priv const SLACK_PREFIXES: [str; 5] = ["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"]
+priv const STRIPE_PREFIXES: [str; 4] = ["sk_live_", "sk_test_", "rk_live_", "rk_test_"]
+
+@derive(Copy)
+priv struct Span {
+    lo: u64,
+    hi: u64,
+}
+
+@derive(Copy)
+priv enum Kind {
+    /// `[A-Za-z0-9_-]`
+    Token
+    /// `[A-Za-z0-9]`
+    Alnum
+    /// `[A-Za-z0-9_]`
+    Word
+    /// `[0-9A-Z]`
+    UpperAlnum
+    /// `[A-Za-z0-9-]`
+    DashAlnum
+    /// `[0-9a-f]`
+    HexLower
+}
+
+priv fn is_word(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_alnum(b: u8) -> bool { (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') }
+
+priv fn in_class(b: u8, kind: Kind) -> bool {
+    match kind {
+        .Token => is_word(b) || b == '-',
+        .Alnum => is_alnum(b),
+        .Word => is_word(b),
+        .UpperAlnum => (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9'),
+        .DashAlnum => is_alnum(b) || b == '-',
+        .HexLower => (b >= 'a' && b <= 'f') || (b >= '0' && b <= '9'),
     }
 }
 
-/// The compiler builds the patterns and cannot say here that all of them compiled. The tests try
-/// each one; a broken one would remove all text, not let a secret through.
-priv fn spans(rule: Option<regex.Matcher>, text: str) -> Vec<regex.Span> {
-    let .Some(m) = rule else { return [regex.Span { lo: 0, hi: text.len() }] }
-    Vec { items: regex.find_all(m, text) }
+priv fn is_key_body(b: u8) -> bool { (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == ' ' }
+
+/// Whether a `\b` word boundary sits at byte offset `at`.
+priv fn boundary(bytes: [u8], at: u64) -> bool {
+    assert at <= bytes.len
+    let before = at > 0 && is_word(bytes[at - 1])
+    let after = at < bytes.len && is_word(bytes[at])
+    before != after
+}
+
+/// The end of the run of `kind` bytes starting at `from`.
+priv fn run_end(bytes: [u8], from: u64, kind: Kind) -> u64 {
+    let at = from
+    while at < bytes.len && in_class(bytes[at], kind) { at += 1 }
+    at
+}
+
+/// The largest end in `from..=to` where `\b` holds, or `.None`. `from` is the smallest end the
+/// preceding run may have.
+priv fn boundary_end(bytes: [u8], from: u64, to: u64) -> Option<u64> {
+    assert from <= to && to <= bytes.len
+    let e = to
+    while e > from {
+        if boundary(bytes, e) { return .Some(e) }
+        e -= 1
+    }
+    if boundary(bytes, from) { .Some(from) } else { .None }
+}
+
+priv fn bytes_eq(bytes: [u8], at: u64, word: str) -> bool {
+    let wb: [u8] = word
+    if at > bytes.len || wb.len > bytes.len - at { return false }
+    for i in 0..wb.len {
+        if bytes[at + i] != wb[i] { return false }
+    }
+    true
+}
+
+/// End after `PRIVATE KEY-----` when `[A-Z0-9 ]*PRIVATE KEY-----` starts at `prefix_end`.
+priv fn private_tail_end(bytes: [u8], prefix_end: u64) -> Option<u64> {
+    if prefix_end > bytes.len { return .None }
+    let d = prefix_end
+    while d < bytes.len && is_key_body(bytes[d]) { d += 1 }
+    if d < prefix_end + 11 || d + 5 > bytes.len { return .None }
+    if !bytes_eq(bytes, d - 11, "PRIVATE KEY") || !bytes_eq(bytes, d, "-----") { return .None }
+    .Some(d + 5)
+}
+
+priv fn private_end_from(text: str, bytes: [u8], from: u64) -> Option<u64> {
+    let seek = from
+    while seek < text.len() {
+        let .Some(at) = bm.text.find(text, "-----END ", seek) else { return .None }
+        if private_tail_end(bytes, at + 9) is .Some(end) { return .Some(end) }
+        seek = at + 1
+    }
+    .None
+}
+
+/// `(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`
+priv fn scan_private_key(text: str) -> Vec<Span> {
+    let bytes: [u8] = text
+    let out: Vec<Span> = []
+    let seek: u64 = 0
+    while seek < text.len() {
+        let .Some(start) = bm.text.find(text, "-----BEGIN ", seek) else { break }
+        if private_tail_end(bytes, start + 11) is .Some(key_end) {
+            if private_end_from(text, bytes, key_end) is .Some(end) {
+                assert end > start && end <= bytes.len
+                out.push(Span { lo: start, hi: end })
+                seek = end
+                continue
+            }
+            break // No later opener can have a closer either.
+        }
+        seek = start + 1
+    }
+    out
+}
+
+@derive(Copy)
+priv enum TokenMatch { Word, ExactWord, Anywhere }
+
+/// Prefixes within each family have the same width. A later prefix in the same
+/// run would have a shorter body and the same possible end boundaries.
+priv fn scan_tokens(text: str, prefixes: [str], kind: Kind, minimum: u64, mode: TokenMatch = .Word) -> Vec<Span> {
+    let bytes: [u8] = text
+    let out: Vec<Span> = []
+    assert prefixes.len > 0
+    let width = prefixes[0].len()
+    for prefix in prefixes { assert prefix.len() == width }
+    assert width > 0 && minimum > 0
+    let start: u64 = 0
+    while start + width + minimum <= bytes.len {
+        let matches = for prefix in prefixes {
+            if bytes[start] == prefix.byte(0) && bytes_eq(bytes, start, prefix) { break true }
+        } else { false }
+        if !matches || (!(mode is .Anywhere) && !boundary(bytes, start)) {
+            start += 1
+            continue
+        }
+        let body = start + width
+        let end = run_end(bytes, body, kind)
+        let min_end = body + minimum
+        if end >= min_end && (!(mode is .ExactWord) || end == min_end) {
+            let stop: Option<u64> = if mode is .Anywhere { .Some(end) } else { boundary_end(bytes, min_end, end) }
+            if stop is .Some(hi) {
+                assert start < hi && hi <= bytes.len
+                out.push(Span { lo: start, hi })
+                start = hi
+                continue
+            }
+        }
+        // Prefixes may overlap the body (e.g. sk-sk-), but a shorter
+        // body cannot fix a failed minimum or trailing boundary.
+        start = end
+    }
+    out
+}
+
+/// `\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`
+priv fn scan_jwt(text: str) -> Vec<Span> {
+    let bytes: [u8] = text
+    let out: Vec<Span> = []
+    let seek: u64 = 0
+    while seek < text.len() {
+        let .Some(start) = bm.text.find(text, "eyJ", seek) else { break }
+        seek = start + 1
+        if boundary(bytes, start) {
+            let q1 = start + 3
+            let r1 = run_end(bytes, q1, .Token)
+            seek = r1
+            if r1 - q1 >= 10 && r1 < bytes.len && bytes[r1] == '.' {
+                let q2 = r1 + 1
+                let r2 = run_end(bytes, q2, .Token)
+                if r2 - q2 >= 10 && r2 < bytes.len && bytes[r2] == '.' {
+                    let q3 = r2 + 1
+                    let r3 = run_end(bytes, q3, .Token)
+                    let min_end = q3 + 10
+                    if r3 >= min_end {
+                        if boundary_end(bytes, min_end, r3) is .Some(stop) {
+                            out.push(Span { lo: start, hi: stop })
+                            seek = stop
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn found(rule: u64, text: str) -> Vec<Span> {
+    match rule {
+        0 => scan_private_key(text),
+        1 => scan_tokens(text, ["sk-ant-"], .Token, 20, .Anywhere),
+        2 => scan_tokens(text, ["sk-"], .Token, 24),
+        3 => scan_tokens(text, GITHUB_PREFIXES, .Alnum, 20),
+        4 => scan_tokens(text, ["github_pat_"], .Word, 20),
+        5 => scan_tokens(text, AWS_PREFIXES, .UpperAlnum, 16, .ExactWord),
+        6 => scan_tokens(text, SLACK_PREFIXES, .DashAlnum, 10),
+        7 => scan_tokens(text, ["AIza"], .Token, 30),
+        8 => scan_tokens(text, STRIPE_PREFIXES, .Alnum, 16),
+        9 => scan_jwt(text),
+        _ => scan_tokens(text, ["bm_"], .HexLower, 32),
+    }
 }
 
 /// `text` with each secret replaced by `[REDACTED:<rule>]`, or `.None` when it holds none.
