@@ -361,7 +361,7 @@ priv fn opencode_part(metadata: str) -> Option<Part> {
 }
 
 /// Builds a session's items from its events in order.
-priv struct Outline {
+pub struct Outline {
     items: Vec<Item> = []
     hidden: u64 = 0
     /// When each text was last seen, by its hash.
@@ -377,7 +377,7 @@ priv struct Outline {
     answers: Vec<Answer> = []
 }
 
-priv fn Outline.new() -> Outline needs { std.sys.Random } fails { bm.Error } {
+pub fn Outline.new() -> Outline needs { std.sys.Random } fails { bm.Error } {
     try { Outline { seen: std.SecureMap.new()?, calls: std.SecureMap.new()?, unnamed: std.SecureMap.new()? } } catch { e => fail bm.Error.io(e) }
 }
 
@@ -516,7 +516,7 @@ priv fn Outline.result(mut o: Outline, r: Row) {
     o.items[at].out = one_line(text[from..text.len()], PREVIEW_CHARS)
 }
 
-priv fn Outline.push(mut o: Outline, r: Row) {
+pub fn Outline.push(mut o: Outline, r: Row) {
     if r.kind == "user_message" && !r.metadata.is_empty() { o.announce(r.metadata) }
     if r.kind != "tool_result" { o.answered = .None }
     match r.kind {
