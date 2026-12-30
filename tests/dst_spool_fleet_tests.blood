@@ -644,16 +644,16 @@ test "DST: backfill time and archived codex origin properties" {
         let month = if mm < 10u64 { "0${mm}" } else { "${mm}" }
         let stamp = "2026-${month}-${dd}T12-34-56"
         let name = "rollout-${stamp}-${t.pick(10000)}.jsonl"
-        let archived = bm.files.join("/home/u/.codex/archived_sessions", name)
-        let want_dir = bm.files.join("/home/u/.codex/sessions", "2026")
-        let want_dir2 = bm.files.join(want_dir, month)
-        let want_dir3 = bm.files.join(want_dir2, dd)
-        let want = bm.files.join(want_dir3, name)
+        let archived = "/home/u/.codex/archived_sessions/${name}"
+        let sep = if std.os.windows() { "\\" } else { "/" }
+        let root = "${sep}home${sep}u${sep}.codex${sep}"
+        let sessions = "${root}sessions${sep}"
+        let want = "${sessions}2026${sep}${month}${sep}${dd}${sep}${name}"
         if bm.backfill.origin_path("codex", archived) != want { return false }
-        // Only archived codex rollout names are rewritten; other sources/paths stay as spelled.
-        if bm.backfill.origin_path("claude", archived) != archived { return false }
-        let other = bm.files.join("/home/u/.codex/sessions", name)
-        if bm.backfill.origin_path("codex", other) != other { return false }
+        // All origins use native separators. Only archived Codex rollouts move.
+        if bm.backfill.origin_path("claude", archived) != "${root}archived_sessions${sep}${name}" { return false }
+        let other = "/home/u/.codex/sessions/${name}"
+        if bm.backfill.origin_path("codex", other) != "${sessions}${name}" { return false }
         if bm.backfill.project("/work/demo/") != "demo" || bm.backfill.project("demo") != "demo" { return false }
         true
     }
