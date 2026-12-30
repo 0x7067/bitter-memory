@@ -72,10 +72,6 @@ test "why locates definitions callers and unique occurrences" {
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let path = bm.files.join(dir.path(), "sample.py")
         try { std.sys.write_text(path, "def cache_timeout():\n    return cache_timeout()\nclass Cache:\n    pass\n")? } catch { e => fail bm.Error.io(e) }
-        let .Some(mm) = regex_compile("\\bcache_timeout\\b")? else { fail bm.refused("no mm") }
-        std.sys.Stdio.eprintln("RE1 ${regex.is_match(mm, "def cache_timeout():")} ${regex.is_match(mm, "    return cache_timeout()")}")
-        let .Some(dd) = regex_compile("\\b(?:def|class)\\s+\\bcache_timeout\\b")? else { fail bm.refused("no dd") }
-        std.sys.Stdio.eprintln("RE2 ${regex.is_match(dd, "def cache_timeout():")}")
         assert location(path, "cache_timeout")? == (1, 1)
         assert location(path, "Cache")? == (3, 3)
         assert location(path, "2")? == (2, 2)
@@ -155,4 +151,15 @@ test "why traces commits and ranks private evidence from a real repository" {
         assert earlier.sessions.len() == 1 && earlier.sessions[0].status == "matched"
         assert earlier.sessions[0].evidence[0].excerpt.contains("ten seconds")
     }
+}
+
+test "why distinguishes word boundaries and stops at URL delimiters" {
+    assert skip_text("data:one;data:two;base64,abc")
+    assert skip_text("https://é:pass@host")
+    assert !skip_text("https://a:b/path@host")
+    assert correction_text("KEEP-going")
+    assert !correction_text("keep_going")
+    assert line_definition("export const cache_timeout = 1", "cache_timeout")
+    assert !line_has_word("my_cache_timeout", "cache_timeout")
+    assert line_declaration("  cache_timeout ( ) {", "cache_timeout")
 }

@@ -36,10 +36,10 @@ pub shareable extern service C {
     fn limit(db: u64, id: i32, value: i32) -> i32 = "sqlite3_limit";
     fn progress(db: u64, every: i32, call: std.ffi.CFn<fn(u64) -> i32>, ctx: u64) = "sqlite3_progress_handler";
     fn authorizer(db: u64, call: std.ffi.CFn<fn(u64, i32, u64, u64, u64, u64) -> i32>, ctx: u64) -> i32 = "sqlite3_set_authorizer";
-    fn text_len(at: u64) -> u64 = "strlen";
-    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
-    fn copy_text(to: u64, @ptr text: [u8], n: u64) -> u64 = "memcpy";
-    fn copy_in(to: u64, mut from: u64, n: u64) -> u64 = "memcpy";
+    fn text_len(at: u64) -> u64 = "bm_sqlite_strlen";
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "bm_sqlite_copy";
+    fn copy_text(to: u64, @ptr text: [u8], n: u64) -> u64 = "bm_sqlite_copy";
+    fn copy_in(to: u64, mut from: u64, n: u64) -> u64 = "bm_sqlite_copy";
     @c_symbol("bm_sqlite_progress")
     fn progress_call() -> std.ffi.CFn<fn(u64) -> i32>
     @c_symbol("bm_sqlite_authorize")
@@ -500,11 +500,14 @@ pub fn authorize(ctx: u64, action: i32, a: u64, b: u64, _db: u64, _via: u64) -> 
     }
 }
 
+/// Only prefixes and short function names matter to the authorizer.
+priv const RAW_TEXT_MAX: u64 = 1024
+
 priv fn raw_text(p: u64) -> str needs { std.Unsafe } {
     let out: Vec<u8> = []
     if p != 0 {
         let at = std.ffi.Ptr.from_raw<u8>(p)
-        while at.read_at(out.len()) != 0 { out.push(at.read_at(out.len())) }
+        while out.len() < RAW_TEXT_MAX && at.read_at(out.len()) != 0 { out.push(at.read_at(out.len())) }
     }
     std.text.ascii_lower_str(std.text.from_utf8_lossy(out))
 }

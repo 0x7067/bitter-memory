@@ -1,5 +1,14 @@
 /// Settings, from `config.toml` with `BM_*` variables on top.
+///
+/// The config file is a flat TOML subset: one `key = "text"` or `key = 123` per line, `#`
+/// comments, single-quoted literal strings and basic strings with TOML escapes. It is parsed in
+/// one bounded pass; tables, arrays and nested values are refused.
 namespace bm
+
+/// Maximum accepted file size. Read one extra byte to detect overflow.
+priv const CONFIG_MAX_BYTES: u64 = 262_144
+/// Most settings one file may hold.
+priv const CONFIG_MAX_SETTINGS: u64 = 512
 
 pub struct Config {
     pub server_url: str
@@ -44,15 +53,29 @@ pub fn Config.default() -> Config needs { std.sys.Env } fails { Error } {
     }
 }
 
+priv fn read_config(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        e => if e.kind is .NotFound { return .None } else { fail Error.io(e) },
+    }
+    defer { std.sys.Fs.close_quiet(fd) }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= CONFIG_MAX_BYTES {
+        let at = bytes.len()
+        let n = try { std.sys.Fs.read_at(fd, at, CONFIG_MAX_BYTES + 1 - at, mut bytes)? } catch { e => fail Error.io(e) }
+        if n == 0 { break }
+        assert bytes.len() == at + n && bytes.len() <= CONFIG_MAX_BYTES + 1
+    }
+    .Some(move bytes)
+}
+
 pub fn Config.load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Error } {
     let c = Config.default()?
-    if files.read(Config.path()?)? is .Some(bytes) {
-        let doc = try { toml.parse_bytes(bytes.view_of())? } catch {
+    if read_config(Config.path()?)? is .Some(bytes) {
+        if bytes.len() > CONFIG_MAX_BYTES { fail refused("invalid bitter-memory config: file exceeds $CONFIG_MAX_BYTES bytes") }
+        let entries = try { parse_config(bytes.view_of())? } catch {
             bad => fail refused("invalid bitter-memory config: line ${bad.line}: ${bad.msg}"),
         }
-        if doc is .Table { entries } {
-            for e in entries { c.set(e.key, scalar(e.value), "invalid bitter-memory config")? }
-        }
+        for e in entries { c.set(e.key, e.value, "invalid bitter-memory config")? }
     }
     let names: [str; 13] = [
         "server_url", "token", "db_path", "host", "llm_url", "llm_api_key", "llm_model",
@@ -75,12 +98,369 @@ pub fn Config.load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Error }
 
 priv enum Setting { Text { v: str }, Count { n: u64 }, Bad }
 
-priv fn scalar(v: toml.Value) -> Setting {
-    match v {
-        .Str { v: t } => .Text { v: t.clone() },
-        .Int { v: n } if n >= 0 => .Count { n: n.to_u64() },
-        _ => .Bad,
+priv struct ConfigError {
+    pub line: u64,
+    pub msg: str,
+}
+
+priv struct SettingEntry {
+    key: str,
+    value: Setting,
+}
+
+/// The byte position and line of a config scan. Every scan loop is bounded by `src.len`.
+@derive(Copy)
+priv struct ConfigScan {
+    src: [u8],
+    at: u64,
+    line: u64,
+}
+
+priv fn is_bare_key(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn scan_bad(s: ConfigScan, msg: str) -> ConfigError {
+    ConfigError { line: s.line, msg: msg.clone() }
+}
+
+priv fn skip_inline(mut s: ConfigScan) {
+    while s.at < s.src.len {
+        let b = s.src[s.at]
+        if b != ' ' && b != '\t' { break }
+        s.at += 1
     }
+}
+
+/// Consumes one newline at `s.at`: LF or CRLF. Leaves a bare CR for the caller to refuse.
+priv fn eat_newline(mut s: ConfigScan) -> bool {
+    if s.at >= s.src.len { return false }
+    let b = s.src[s.at]
+    if b == '\n' {
+        s.at += 1
+        s.line += 1
+        return true
+    }
+    if b == '\r' && s.at + 1 < s.src.len && s.src[s.at + 1] == '\n' {
+        s.at += 2
+        s.line += 1
+        return true
+    }
+    false
+}
+
+/// Consumes `#` up to but not including the line ending. Comments refuse bare CR and controls.
+priv fn skip_comment(mut s: ConfigScan) fails { ConfigError } {
+    assert s.at < s.src.len && s.src[s.at] == '#'
+    s.at += 1
+    while s.at < s.src.len {
+        let b = s.src[s.at]
+        if b == '\n' { break }
+        if b == '\r' {
+            if s.at + 1 < s.src.len && s.src[s.at + 1] == '\n' { break }
+            fail scan_bad(s, "bare carriage return in comment")
+        }
+        if b != '\t' && (b < 0x20 || b == 0x7f) { fail scan_bad(s, "control character in comment") }
+        s.at += 1
+    }
+}
+
+priv fn hex_scalar(mut s: ConfigScan, digits: u64) -> u32 fails { ConfigError } {
+    assert digits == 2 || digits == 4 || digits == 8
+    let v: u64 = 0
+    for _ in 0..digits {
+        if s.at >= s.src.len { fail scan_bad(s, "expected a hexadecimal digit in an escape") }
+        let .Some(d) = std.enc.hex_nibble(s.src[s.at]) else {
+            fail scan_bad(s, "expected a hexadecimal digit in an escape")
+        }
+        v = (v << 4) | d.to_u64()
+        s.at += 1
+    }
+    if v > 0x10_FFFF || (v >= 0xD800 && v <= 0xDFFF) { fail scan_bad(s, "escape is not a Unicode scalar value") }
+    v.to_u32()
+}
+
+/// Decodes the escape after a backslash. `s.at` is just past the backslash on entry.
+priv fn parse_escape(mut s: ConfigScan) -> u32 fails { ConfigError } {
+    if s.at >= s.src.len { fail scan_bad(s, "unterminated escape") }
+    let c = s.src[s.at]
+    s.at += 1
+    match c {
+        'b' => 8,
+        't' => 9,
+        'n' => 10,
+        'f' => 12,
+        'r' => 13,
+        'e' => 27,
+        '"' => c.to_u32(),
+        '\\' => c.to_u32(),
+        'x' => hex_scalar(mut s, 2)?,
+        'u' => hex_scalar(mut s, 4)?,
+        'U' => hex_scalar(mut s, 8)?,
+        _ => fail scan_bad(s, "invalid escape in a string"),
+    }
+}
+
+/// Parses a single-line basic string starting at `"`. Control bytes other than tab are refused.
+priv fn parse_basic_string(mut s: ConfigScan) -> str fails { ConfigError } {
+    assert s.at < s.src.len && s.src[s.at] == '"'
+    if s.at + 2 < s.src.len && s.src[s.at + 1] == '"' && s.src[s.at + 2] == '"' {
+        fail scan_bad(s, "multiline strings are not supported")
+    }
+    s.at += 1
+    let out = std.bytes.Bytes.new()
+    let run = s.at
+    while s.at < s.src.len {
+        let c = s.src[s.at]
+        if c == '"' {
+            if s.at > run { out.push_bytes(s.src[run..s.at]) }
+            s.at += 1
+            return out.into_str_lossy()
+        }
+        if c == '\\' {
+            if s.at > run { out.push_bytes(s.src[run..s.at]) }
+            s.at += 1
+            let _ = out.push_scalar(parse_escape(mut s)?)
+            run = s.at
+            continue
+        }
+        if c != '\t' && (c < 0x20 || c == 0x7f) { fail scan_bad(s, "control character in a string") }
+        s.at += 1
+    }
+    fail scan_bad(s, "unterminated string")
+}
+
+/// Parses a single-line literal string starting at `'`. Backslashes have no special meaning.
+priv fn parse_literal_string(mut s: ConfigScan) -> str fails { ConfigError } {
+    assert s.at < s.src.len && s.src[s.at] == '\''
+    if s.at + 2 < s.src.len && s.src[s.at + 1] == '\'' && s.src[s.at + 2] == '\'' {
+        fail scan_bad(s, "multiline strings are not supported")
+    }
+    s.at += 1
+    let start = s.at
+    while s.at < s.src.len {
+        let c = s.src[s.at]
+        if c == '\'' {
+            let out = std.bytes.Bytes.with_capacity(s.at - start)
+            out.push_bytes(s.src[start..s.at])
+            s.at += 1
+            return out.into_str_lossy()
+        }
+        if c != '\t' && (c < 0x20 || c == 0x7f) { fail scan_bad(s, "control character in a string") }
+        s.at += 1
+    }
+    fail scan_bad(s, "unterminated string")
+}
+
+priv fn parse_key(mut s: ConfigScan) -> str fails { ConfigError } {
+    assert s.at < s.src.len
+    let b = s.src[s.at]
+    if b == '"' { return parse_basic_string(mut s)? }
+    if b == '\'' { return parse_literal_string(mut s)? }
+    let start = s.at
+    while s.at < s.src.len && is_bare_key(s.src[s.at]) { s.at += 1 }
+    if s.at == start { fail scan_bad(s, "expected a setting name") }
+    if s.at < s.src.len && s.src[s.at] == '.' { fail scan_bad(s, "dotted setting names are not supported") }
+    try { std.text.from_utf8_slice(s.src[start..s.at])? } catch { _ => fail scan_bad(s, "invalid UTF-8") }
+}
+
+priv fn digit_in_base(c: u8, base: u64) -> Option<u64> {
+    if c >= '0' && c <= '9' {
+        let d = (c - '0').to_u64()
+        if d < base { return .Some(d) }
+        return .None
+    }
+    if base == 16 {
+        let lo = c | 0x20
+        if lo >= 'a' && lo <= 'f' { return .Some((lo - 'a').to_u64() + 10) }
+    }
+    .None
+}
+
+/// A TOML integer after a `0x`, `0o` or `0b` prefix. Underscores must sit between digits.
+priv fn parse_prefixed_int(tok: [u8], start: u64, base: u64) -> Option<i64> {
+    let i = start
+    if i >= tok.len { return .None }
+    let limit: u64 = 9_223_372_036_854_775_807
+    let mag: u64 = 0
+    let prev_digit = false
+    while i < tok.len {
+        let c = tok[i]
+        if digit_in_base(c, base) is .Some(d) {
+            if mag > (limit - d) / base { return .None }
+            mag = mag * base + d
+            prev_digit = true
+            i += 1
+        } else if c == '_' {
+            if !prev_digit || i + 1 >= tok.len || digit_in_base(tok[i + 1], base).is_none() { return .None }
+            prev_digit = false
+            i += 1
+        } else {
+            return .None
+        }
+    }
+    .Some(mag.to_i64())
+}
+
+/// A decimal integer with an optional sign, or `.None` when `tok` is not one.
+priv fn parse_decimal_int(tok: [u8]) -> Option<i64> {
+    let n = tok.len
+    if n == 0 { return .None }
+    let neg = tok[0] == '-'
+    let signed = neg || tok[0] == '+'
+    let i = if signed { 1 } else { 0 }
+    if i >= n { return .None }
+    if !signed && tok[0] == '0' && n > 1 {
+        if tok[1] == 'x' { return parse_prefixed_int(tok, 2, 16) }
+        if tok[1] == 'o' { return parse_prefixed_int(tok, 2, 8) }
+        if tok[1] == 'b' { return parse_prefixed_int(tok, 2, 2) }
+    }
+    if tok[i] == '0' {
+        if i + 1 != n { return .None }
+        return .Some(0)
+    }
+    if !is_digit(tok[i]) { return .None }
+    let limit: u64 = if neg { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
+    let mag: u64 = 0
+    let prev_digit = false
+    let at = i
+    while at < n {
+        let c = tok[at]
+        if is_digit(c) {
+            let d = (c - '0').to_u64()
+            if mag > (limit - d) / 10 { return .None }
+            mag = mag * 10 + d
+            prev_digit = true
+            at += 1
+        } else if c == '_' {
+            if !prev_digit || at + 1 >= n || !is_digit(tok[at + 1]) { return .None }
+            prev_digit = false
+            at += 1
+        } else {
+            return .None
+        }
+    }
+    if neg {
+        if mag == 9_223_372_036_854_775_808 { return .Some(std.i64.MIN) }
+        return .Some(0 - mag.to_i64())
+    }
+    .Some(mag.to_i64())
+}
+
+priv fn tok_eq(tok: [u8], word: str) -> bool {
+    let wb: [u8] = word
+    if tok.len != wb.len { return false }
+    for i in 0..tok.len { if tok[i] != wb[i] { return false } }
+    true
+}
+
+priv fn parse_value(mut s: ConfigScan) -> Setting fails { ConfigError } {
+    assert s.at < s.src.len
+    let b = s.src[s.at]
+    if b == '"' { return .Text { v: parse_basic_string(mut s)? } }
+    if b == '\'' { return .Text { v: parse_literal_string(mut s)? } }
+    if b == '[' || b == '{' { fail scan_bad(s, "arrays and inline tables are not supported") }
+    let start = s.at
+    while s.at < s.src.len {
+        let c = s.src[s.at]
+        if c == ' ' || c == '\t' || c == '#' || c == '\n' || c == '\r' { break }
+        if c < 0x20 || c == 0x7f { fail scan_bad(s, "control character in value") }
+        s.at += 1
+    }
+    let bytes: [u8] = s.src
+    let tok = bytes[start..s.at]
+    if parse_decimal_int(tok) is .Some(n) {
+        if n >= 0 { return .Count { n: n.to_u64() } }
+        return .Bad
+    }
+    if tok_eq(tok, "true") || tok_eq(tok, "false") || tok_eq(tok, "nan") || tok_eq(tok, "inf") || tok_eq(tok, "+inf") || tok_eq(tok, "-inf") {
+        return .Bad
+    }
+    fail scan_bad(s, "invalid value")
+}
+
+/// Parses every setting of a config file in one bounded pass, refusing duplicate keys.
+priv fn parse_config(src: [u8]) -> Vec<SettingEntry> fails { ConfigError } {
+    try { std.bytes.validate_utf8(src)? } catch { _ => fail ConfigError { line: 1, msg: "invalid UTF-8" } }
+    let s = ConfigScan { src, at: 0, line: 1 }
+    let entries: Vec<SettingEntry> = []
+    while s.at < src.len {
+        skip_inline(mut s)
+        if s.at >= src.len { break }
+        let b = src[s.at]
+        if b == '\n' || b == '\r' {
+            if !eat_newline(mut s) { fail scan_bad(s, "bare carriage return") }
+            continue
+        }
+        if b == '#' {
+            skip_comment(mut s)?
+            continue
+        }
+        if b == '[' { fail scan_bad(s, "tables are not supported") }
+        if entries.len() >= CONFIG_MAX_SETTINGS { fail scan_bad(s, "too many settings") }
+        let key = parse_key(mut s)?
+        skip_inline(mut s)
+        if s.at >= src.len || src[s.at] != '=' { fail scan_bad(s, "expected '=' after setting name") }
+        s.at += 1
+        skip_inline(mut s)
+        if s.at >= src.len || src[s.at] == '\n' || src[s.at] == '\r' || src[s.at] == '#' {
+            fail scan_bad(s, "expected a value")
+        }
+        let value = parse_value(mut s)?
+        skip_inline(mut s)
+        if s.at < src.len {
+            let c = src[s.at]
+            if c == '#' {
+                skip_comment(mut s)?
+            } else if c != '\n' && c != '\r' {
+                fail scan_bad(s, "unexpected characters after value")
+            }
+        }
+        for i in 0..entries.len() {
+            if entries[i].key == key { fail scan_bad(s, "duplicate setting `${key}`") }
+        }
+        entries.push(SettingEntry { key, value })
+    }
+    assert entries.len() <= CONFIG_MAX_SETTINGS
+    entries
+}
+
+/// `text` as a TOML basic string literal, byte for byte like `toml.format_toml_string`.
+priv fn format_toml_string(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len + 2)
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < bytes.len {
+        let stop = i
+        while stop < bytes.len {
+            let b = bytes[stop]
+            if b < 0x20 || b == 0x7f || b == '"' || b == '\\' { break }
+            stop += 1
+        }
+        if stop > i { out.push_bytes(bytes[i..stop]) }
+        if stop >= bytes.len { break }
+        let b = bytes[stop]
+        match b {
+            8u8 => out.push_str("\\b"),
+            9u8 => out.push_str("\\t"),
+            10u8 => out.push_str("\\n"),
+            12u8 => out.push_str("\\f"),
+            13u8 => out.push_str("\\r"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            _ => {
+                out.push_str("\\u00")
+                out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+                out.push_byte(std.enc.hex_digit_upper(b.to_u64()))
+            },
+        }
+        i = stop + 1
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
 }
 
 priv fn count(text: str) -> Setting {
@@ -126,7 +506,7 @@ pub fn Config.encode(c: Config) -> str {
         ("server_url", c.server_url.clone()), ("token", c.token.clone()), ("host", c.host.clone()), ("db_path", c.db_path.clone()),
         ("spool_dir", c.spool_dir.clone()), ("cache_dir", c.cache_dir.clone()), ("llm_url", c.llm_url.clone()),
         ("llm_api_key", c.llm_api_key.clone()), ("llm_model", c.llm_model.clone()),
-    ] { out.push("${f.0} = ${toml.format_toml_string(f.1)}\n") }
+    ] { out.push("${f.0} = ${format_toml_string(f.1)}\n") }
     for f in [
         ("consolidate_interval_secs", c.consolidate_interval_secs), ("consolidate_batch", c.consolidate_batch),
         ("l0_max_chars", c.l0_max_chars), ("l0_cache_ttl_secs", c.l0_cache_ttl_secs),

@@ -1,0 +1,19 @@
+namespace bm
+
+test "flat config preserves escapes comments and integer bases" {
+    let input = "\"host\" = \"caf\\u00E9\\t#\" # comment\r\ntoken = 'a\\b'\nhook_timeout_ms = 0x1_0"
+    let .Ok(entries) = try parse_config(input) else { assert false; return }
+    assert entries.len() == 3
+    assert entries[0].key == "host"
+    assert entries[0].value is .Text { v } && v == "café\t#"
+    assert entries[1].value is .Text { v } && v == "a\\b"
+    assert entries[2].value is .Count { n } && n == 16
+    assert format_toml_string("café\t#\n\"\\") == "\"café\\t#\\n\\\"\\\\\""
+}
+
+test "flat config refuses duplicate keys malformed escapes and overflow" {
+    for input in ["host='a'\n'host'='b'", "host=\"\\uD800\"", "host='a'\r", "host=[]",
+        "hook_timeout_ms=01", "hook_timeout_ms=1__2", "hook_timeout_ms=9223372036854775808"] {
+        assert (try parse_config(input)) is .Err(_)
+    }
+}
