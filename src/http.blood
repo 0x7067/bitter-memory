@@ -80,8 +80,10 @@ priv fn with_curl(call: Call) -> Reply needs { std.sys.Process, std.sys.Fs, std.
     let out = try {
         let child = std.sys.spawn_stdin(cmd)?
         // If curl stopped early, its own message says more than the broken pipe.
-        let _ = try child.write_all(settings)
-        (move child).close()?
+        let written = try child.write_all(settings)
+        let result = (move child).close()?
+        if result.status is .Code { code } && code == 0 && written is .Err(e) { fail e }
+        result
     } catch { e => fail bm.Error.io(e).context("running curl") }
     if !(out.status is .Code { code } && code == 0) {
         fail bm.Error { fault: .Offline, msg: "request to ${call.url} failed: ${std.text.trim(out.stderr)}" }

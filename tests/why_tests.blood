@@ -88,9 +88,9 @@ priv fn git_in(cwd: str, config: str, args: [str]) -> str needs { std.sys.Proces
         let (name, value) = pair
         if !name.is_empty() && !name.starts_with("=") && !name.starts_with("GIT_") { env.push("${name}=$value") }
     }
-    let config = bm.files.slashed(config)
-    env.push("GIT_CONFIG_GLOBAL=$config")
-    env.push("GIT_CONFIG_SYSTEM=$config")
+    let config_path = bm.files.slashed(config)
+    env.push("GIT_CONFIG_GLOBAL=$config_path")
+    env.push("GIT_CONFIG_SYSTEM=$config_path")
     env.push("GIT_CONFIG_NOSYSTEM=1")
     let cmd = std.sys.Command {
         program: "git", args: list, cwd: cwd.clone(), env: .Some(env), stdout: .Capture, stderr: .Capture, timeout_ns: 8_000_000_000,
@@ -140,7 +140,7 @@ test "why traces commits and ranks private evidence from a real repository" {
         assert changes.keys.len() == 1 && changes.keys[0] == new_sha
         let deep = history(at, "src/cache settings.py", 2, 2, true)?
         assert deep.keys.len() == 2 && deep.keys[0] == new_sha && deep.keys[1] == old_sha
-        let commit = describe(c, at, new_sha.clone(), deep.lines[0].clone(), "src/cache settings.py", 16)?
+        let commit = describe(c, at, new_sha, deep.lines[0].clone(), "src/cache settings.py", 16)?
         assert commit.subject == "Raise cache timeout" && commit.sessions.len() == 1
         let session = commit.sessions[0]
         assert session.id == "session-new" && session.status == "matched" && session.cutoff.is_some()

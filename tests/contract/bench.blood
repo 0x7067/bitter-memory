@@ -3,7 +3,6 @@
 /// compare two of them on the same host.
 namespace bm.contract.bench
 
-@derive(Copy)
 @repr(C)
 priv struct Rusage { words: [i64; 18] }
 

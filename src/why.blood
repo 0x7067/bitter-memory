@@ -446,9 +446,11 @@ priv fn run_capture(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Proc
 
 priv fn run_input(cmd: std.sys.Command, input: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let child = std.sys.spawn_stdin(cmd)?
-    let _ = try child.write_all(input)
+    let written = try child.write_all(input)
     child.close_stdin()
-    (move child).close()?
+    let out = (move child).close()?
+    if written is .Err(e) { fail e }
+    out
 }
 
 priv fn command(program: str, args: [str], cwd: str) -> std.sys.Command {
@@ -866,18 +868,18 @@ priv fn bounded(mut report: Report, as_json: bool, budget: u64) -> str {
         }
         if best_len > 1 {
             if best_commit is .Some(ci) && best_session is .Some(si) {
-                let _ = try report.commits[ci].sessions[si].evidence.pop()
+                let removed = try report.commits[ci].sessions[si].evidence.pop(); assert removed is .Ok(_)
             }
         } else if report.commits.len() > 1 {
-            let _ = try report.commits.pop()
+            let removed = try report.commits.pop(); assert removed is .Ok(_)
         } else if best_len > 0 {
             if best_commit is .Some(ci) && best_session is .Some(si) {
-                let _ = try report.commits[ci].sessions[si].evidence.pop()
+                let removed = try report.commits[ci].sessions[si].evidence.pop(); assert removed is .Ok(_)
             }
         } else if !report.commits.is_empty() && !report.commits[0].sessions.is_empty() {
-            let _ = try report.commits[0].sessions.pop()
+            let removed = try report.commits[0].sessions.pop(); assert removed is .Ok(_)
         } else if !report.commits.is_empty() {
-            let _ = try report.commits.pop()
+            let removed = try report.commits.pop(); assert removed is .Ok(_)
         } else {
             break
         }
