@@ -1,6 +1,6 @@
 /// Reusable deterministic simulation helpers for bitter-memory's DST suite.
 ///
-/// Blood 0.0.26 `std.sim` + `pkg/verify` helpers shared by `tests/dst_spool_fleet_tests.blood`:
+/// Blood 0.0.27 `std.sim` + `pkg/verify` helpers shared by `tests/dst_spool_fleet_tests.blood`:
 /// seeded `std.sim.SimHost` fixtures, `CutSweepTarget` layers for the real spool/file/backfill
 /// writers, sealed-spool framing helpers, deterministic replay-token reporting, and the pure
 /// `verify.Model` state machines (fleet sync, cursor ordering, dedupe keys) used for exhaustive
