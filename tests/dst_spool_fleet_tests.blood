@@ -68,11 +68,13 @@ test "DST: Client.spool cut sweep never exposes torn or partial spool files" (se
 
 // Seed zero runs every crash seed before and after each spool and mark mutation.
 @timeout(ms: 180000)
-test "DST: backfill.tail crash cuts never advance cursor past sealed spool" (seed: u64, mut t: std.Tape) {
+@tag("native-cut")
+test "DST: backfill.tail crash cuts never advance cursor past sealed spool" (seed: u64) {
+    let step = 1u64 + ((seed * 2654435761u64) % 1000u64)
     if seed == 0u64 {
         provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, bm.dst.TailSweepTarget } {
             std.sim.Env.seed(seed)
-            std.sim.ClockCtrl.set_step(1 + t.pick(1000))
+            std.sim.ClockCtrl.set_step(step)
             let sweep = std.sim.sim_fs_cut_sweep()?
             assert sweep.baseline()
             assert sweep.passed()
@@ -84,7 +86,7 @@ test "DST: backfill.tail crash cuts never advance cursor past sealed spool" (see
     } else {
         provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, bm.dst.TailSweepTarget } {
             std.sim.Env.seed(seed)
-            std.sim.ClockCtrl.set_step(1 + t.pick(1000))
+            std.sim.ClockCtrl.set_step(step)
             let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
             std.sim.CutSweepTarget.setup()?
             std.sim.CutSweepTarget.run()?
@@ -557,7 +559,7 @@ test "DST: backfill record parsing properties for Claude, Codex and shared time/
             ])),
         ])
         let s1 = bm.Session { id: "", agent: "claude" }
-        let ev1 = bm.backfill.parse_record(mut s1, claude.clone(), "origin-a")
+        let ev1 = (try { bm.backfill.parse_record(mut s1, claude.clone(), "origin-a")? } catch { bm.Error { .. } => [] })
         if s1.id != "sess-claude" || s1.project != "proj" || s1.started_at != .Some(ms) { return false }
         if ev1.len() != 2u64 { return false }
         if ev1[0].kind != "assistant_message" || ev1[0].content != text || ev1[0].session_id != "sess-claude" { return false }
@@ -567,10 +569,10 @@ test "DST: backfill record parsing properties for Claude, Codex and shared time/
         if k0.is_empty() || k1.is_empty() || k0 == k1 { return false }
         // Deterministic dedupe keys; differing origin breaks the key.
         let s2 = bm.Session { id: "", agent: "claude" }
-        let ev2 = bm.backfill.parse_record(mut s2, claude.clone(), "origin-a")
+        let ev2 = (try { bm.backfill.parse_record(mut s2, claude.clone(), "origin-a")? } catch { bm.Error { .. } => [] })
         if ev2.len() != 2u64 || ev2[0].dedupe_key != .Some(k0.clone()) || ev2[1].dedupe_key != .Some(k1.clone()) { return false }
         let s3 = bm.Session { id: "", agent: "claude" }
-        let ev3 = bm.backfill.parse_record(mut s3, claude, "origin-b")
+        let ev3 = (try { bm.backfill.parse_record(mut s3, claude, "origin-b")? } catch { bm.Error { .. } => [] })
         if ev3.len() != 2u64 || ev3[0].dedupe_key == .Some(k0.clone()) { return false }
 
         // Claude subagent sidechain record.
@@ -580,7 +582,7 @@ test "DST: backfill record parsing properties for Claude, Codex and shared time/
             ("message", bm.json.obj([("role", bm.json.s("user")), ("content", bm.json.s(text))])),
         ])
         let s4 = bm.Session { id: "", agent: "claude" }
-        let ev4 = bm.backfill.parse_record(mut s4, side, "origin")
+        let ev4 = (try { bm.backfill.parse_record(mut s4, side, "origin")? } catch { bm.Error { .. } => [] })
         if s4.id != "parent:agent-a1" || ev4.len() != 1u64 || ev4[0].session_id != "parent:agent-a1" { return false }
         if ev4[0].kind != "user_message" || ev4[0].content != text { return false }
 
@@ -593,7 +595,7 @@ test "DST: backfill record parsing properties for Claude, Codex and shared time/
             ])),
         ])
         let cs = bm.Session { id: "", agent: "codex" }
-        let mevs = bm.backfill.parse_record(mut cs, meta, "origin")
+        let mevs = (try { bm.backfill.parse_record(mut cs, meta, "origin")? } catch { bm.Error { .. } => [] })
         if cs.id != "cx-${tool}" || cs.project != "codex" || cs.branch != "dev" || cs.started_at != .Some(ms) || mevs.len() != 1u64 { return false }
 
         // Codex response_item tool call and tool output.
@@ -604,14 +606,14 @@ test "DST: backfill record parsing properties for Claude, Codex and shared time/
             ])),
         ])
         let cs2 = bm.Session { id: "cx", agent: "codex" }
-        let cevs = bm.backfill.parse_record(mut cs2, call, "origin")
+        let cevs = (try { bm.backfill.parse_record(mut cs2, call, "origin")? } catch { bm.Error { .. } => [] })
         if cevs.len() != 1u64 || cevs[0].kind != "tool_call" || cevs[0].tool_name != tool || cevs[0].role != "assistant" { return false }
         let out = bm.json.obj([
             ("type", bm.json.s("response_item")), ("timestamp", bm.json.int(ms)),
             ("payload", bm.json.obj([("type", bm.json.s("function_call_output")), ("output", bm.json.s(text))])),
         ])
         let cs3 = bm.Session { id: "cx", agent: "codex" }
-        let oevs = bm.backfill.parse_record(mut cs3, out, "origin")
+        let oevs = (try { bm.backfill.parse_record(mut cs3, out, "origin")? } catch { bm.Error { .. } => [] })
         if oevs.len() != 1u64 || oevs[0].kind != "tool_result" || oevs[0].role != "tool" || oevs[0].content != text { return false }
 
         // Codex guardian_review replays user turns as system notes.
@@ -620,7 +622,7 @@ test "DST: backfill record parsing properties for Claude, Codex and shared time/
             ("type", bm.json.s("response_item")), ("timestamp", bm.json.int(ms)),
             ("payload", bm.json.obj([("type", bm.json.s("user_message")), ("message", bm.json.s(text))])),
         ])
-        let gevs = bm.backfill.parse_record(mut gs, urec, "origin")
+        let gevs = (try { bm.backfill.parse_record(mut gs, urec, "origin")? } catch { bm.Error { .. } => [] })
         if gevs.len() != 1u64 || gevs[0].kind != "system_note" || gevs[0].content != text { return false }
 
         // Shared role kind mapping.
