@@ -1922,8 +1922,11 @@ priv fn dst_dirty(text: str) -> bool {
 }
 
 priv fn dst_residual(text: str) -> bool {
+    // Probe every offset independently of the production prefix filter.
+    let offsets: Vec<u64> = []
+    for i in 0..text.len() { offsets.push(i) }
     for rule in 0..LABELS.len {
-        if !found(rule, text).is_empty() { return true }
+        if !found(rule, text, offsets).is_empty() { return true }
     }
     false
 }
@@ -2005,6 +2008,34 @@ test "redaction seeded wrappers" (seed: u64) {
             if dst_residual(canonical) { return false }
         }
         true
+    }
+}
+
+test "redaction preserves adjacent and overlapping rule priorities" (seed: u64) {
+    verify.property(name: "redaction_priority", seed: seed, trials: 12u64, shrink_replays: 24u64) { mut t =>
+        let a = t.pick(11u64)
+        let b = t.pick(11u64)
+        let left = dst_secret(a.to_u8())
+        let right = dst_secret(b.to_u8())
+        let body = std.text.repeat("a", 20u64)
+        // A private key consumes nested candidates. The embedded Anthropic
+        // prefix wins over the earlier OpenAI start and shortens its run.
+        let pem = "-----BEGIN PRIVATE KEY-----sk-ant-$body -----END PRIVATE KEY-----"
+        let input = "λ $left $pem sk-sk-ant-$body $right xoxb-1234567890"
+        let expected = "λ [REDACTED:${LABELS[a]}] [REDACTED:private-key] sk-[REDACTED:anthropic-key] [REDACTED:${LABELS[b]}] [REDACTED:slack-token]"
+        clean(input) == expected
+    }
+}
+
+test "hook metadata and structured results agree across escaped boundaries" (seed: u64) {
+    verify.property(name: "hook_decoded_redaction", seed: seed, trials: 4u64, shrink_replays: 12u64) { mut t =>
+        let key = ["tool_response", "tool_output", "tool_result", "result"][t.pick(4u64)]
+        let shape = t.pick(11u64)
+        let value = if t.pick(2u64) == 0 { dst_secret(shape.to_u8()) } else { "plain" }
+        let result = bm.json.obj([("stdout", bm.json.s("λ\n$value"))])
+        let call = bm.json.obj([("session_id", bm.json.s("s")), (key.clone(), result.clone())])
+        let payload = try { bm.hooks.prepare(call, "post-tool")? } catch { bm.Error { .. } => return false }
+        payload.metadata.encoded == json(call) && payload.result == json(result)
     }
 }
 

@@ -210,7 +210,8 @@ test "every way to queue an event writes the same line" {
             let full = e.clone()
             full.metadata = whole.clone()
             c.spool(Batch { events: [move full] })?
-            c.spool(Batch { events: [move e] }, .Some(json.text(whole)))?
+            let shared = hooks.prepare(whole, "user-prompt")?
+            c.spool(Batch { events: [move e] }, .Some(shared.metadata))?
             let names = c.queued()?
             let first = std.sys.Fs.read_text(files.join(c.config.spool_dir, names[0]))?
             assert first == std.sys.Fs.read_text(files.join(c.config.spool_dir, names[1]))?

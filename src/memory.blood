@@ -1,0 +1,18 @@
+/// Linux server heap policy.
+namespace bm.memory
+
+pub shareable extern service Malloc {
+    @target(os: "linux")
+    fn set(option: i32, value: i32) -> i32 = "mallopt";
+}
+
+const M_MMAP_THRESHOLD: i32 = -3
+
+/// Pin glibc's initial 128 KiB mmap threshold. Otherwise it can rise after a
+/// large free, leaving later FTS buffers in worker heaps across searches.
+/// Idle heap trimming alone cannot reduce the peak during a burst.
+pub fn configure_heap() needs { Malloc, std.sys.Stdio } {
+    if std.os.linux() {
+        if Malloc.set(M_MMAP_THRESHOLD, 131_072) == 0 { bm.warn("glibc rejected M_MMAP_THRESHOLD") }
+    }
+}

@@ -26,7 +26,7 @@ struct Turn {}
 const LARGE: u64 = 262_144
 
 /// Serves until SIGTERM or SIGINT.
-pub fn serve(c: bm.Config, bind: str) needs { bm.summarizer.Work, bm.wire.Sockets, std.sys.Signals, std.tasks.Tasks } fails { bm.Error } {
+pub fn serve(c: bm.Config, bind: str) needs { bm.memory.Malloc, bm.summarizer.Work, bm.wire.Sockets, std.sys.Signals, std.tasks.Tasks } fails { bm.Error } {
     let addr = try { std.sys.SocketAddr.parse(bind)? } catch { _ => fail bm.refused("invalid address '$bind'") }
     bm.ensure(is_loopback(addr) || !c.token.is_empty(), "a token is required for a non-loopback listener")?
     bm.db.open(c.db_path)?
@@ -47,6 +47,7 @@ pub fn serve(c: bm.Config, bind: str) needs { bm.summarizer.Work, bm.wire.Socket
                 try { bm.ui.recent(c.db_path)? } catch { e => bm.warn("preparing the session list failed: ${e.msg}") }
                 settle()
             }
+            bm.memory.configure_heap()
             let failed: Option<bm.Error> = provide { Site(c.clone()) } {
                 try { bm.wire.run(move listener, signals)?; .None } catch { e => .Some(e) }
             }

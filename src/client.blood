@@ -217,24 +217,29 @@ priv struct SpoolPart {
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-priv fn SpoolPart.publish(mut p: SpoolPart, c: Client) needs { files.Disk } fails { Error } {
+priv fn SpoolPart.publish(mut p: SpoolPart, c: Client, end: u64) needs { files.Disk } fails { Error } {
     assert p.lines > 0 && p.lines <= SPOOL_CHUNK_LINES
-    assert p.buf.len() <= MAX_SPOOL_FILE_BYTES && MAX_SPOOL_FILE_BYTES < wire.MAX_BODY
+    assert end > 0 && end <= p.buf.len()
+    assert end <= MAX_SPOOL_FILE_BYTES && MAX_SPOOL_FILE_BYTES < wire.MAX_BODY
     let digits = "${p.index}"
     let pad = std.text.repeat("0", 6 - digits.len())
     let name = "${p.stamp}-$pad$digits-${files.unique()?}.jsonl"
-    files.create(files.join(c.config.spool_dir, name), p.buf)?
-    p.buf.clear()
+    files.create(files.join(c.config.spool_dir, name), p.buf.view_of()[0..end])?
+    p.buf.consume(end)
     p.index += 1
     p.lines = 0
 }
 
-priv fn SpoolPart.add(mut p: SpoolPart, c: Client, line: [u8]) needs { files.Disk } fails { Error } {
-    if line.len > MAX_SPOOL_FILE_BYTES { fail oversized("spool line exceeds $MAX_SPOOL_FILE_BYTES bytes") }
-    if p.lines > 0 && (p.buf.len() + line.len > SPOOL_CHUNK_BYTES || p.lines >= SPOOL_CHUNK_LINES) {
-        p.publish(c)?
+/// Encode directly into the part. If the new line crosses a chunk
+/// boundary, publish only the complete lines before it and keep the tail.
+priv fn SpoolPart.finish_line(mut p: SpoolPart, c: Client, start: u64) needs { files.Disk } fails { Error } {
+    assert start < p.buf.len()
+    let len = p.buf.len() - start
+    if len > MAX_SPOOL_FILE_BYTES { fail oversized("spool line exceeds $MAX_SPOOL_FILE_BYTES bytes") }
+    if p.lines > 0 && (p.buf.len() > SPOOL_CHUNK_BYTES || p.lines >= SPOOL_CHUNK_LINES) {
+        p.publish(c, start)?
+        assert p.buf.len() == len
     }
-    p.buf.push_bytes(line)
     p.lines += 1
     assert p.lines == 1 || p.buf.len() <= SPOOL_CHUNK_BYTES
 }
@@ -245,11 +250,11 @@ priv fn check_spool_id(id: str) fails { Error } {
 
 /// Queue ordered files and return only after every part is durable. The caller can then publish
 /// its cursor. Preserve identifiers, and redact individual fields before framing them as JSON.
-pub fn Client.spool(c: Client, move b: Batch, metadata: Option<str> = .None) needs { files.Disk, std.sys.Clock } fails { Error } {
+pub fn Client.spool(c: Client, move b: Batch, metadata: Option<view hooks.Metadata> = .None) needs { files.Disk, std.sys.Clock } fails { Error } {
     c.spool_at(move b, metadata, std.sys.Clock.wall().ns)?
 }
 
-pub fn Client.spool_at(c: Client, move b: Batch, metadata: Option<str>, now_ns: i64) needs { files.Disk } fails { Error } {
+pub fn Client.spool_at(c: Client, move b: Batch, metadata: Option<view hooks.Metadata>, now_ns: i64) needs { files.Disk } fails { Error } {
     if b.is_empty() { return }
     ensure(b.events.len() <= ingest.MAX_BATCH_EVENTS && b.sessions.len() <= ingest.MAX_BATCH_SESSIONS, "spool batch too large")?
     for s in b.sessions { check_spool_id(s.id)? }
@@ -258,8 +263,14 @@ pub fn Client.spool_at(c: Client, move b: Batch, metadata: Option<str>, now_ns: 
         if e.dedupe_key is .Some(k) { ensure(ingest.valid_dedupe_key(k), "empty or invalid dedupe_key")? }
     }
     let stamp = "$now_ns"
-    let part = SpoolPart { stamp: "${std.text.repeat("0", 32 - stamp.len())}$stamp" }
-    let shared: Option<str> = if metadata is .Some(m) { .Some(redact.json(json.parse(m)?)) } else { .None }
+    let extra = if metadata is .Some(m) { m.encoded.len() } else { 0 }
+    let size: u64 = 0
+    for s in b.sessions { size += s.size() }
+    for e in b.events { size += e.size() + extra }
+    let part = SpoolPart {
+        stamp: "${std.text.repeat("0", 32 - stamp.len())}$stamp",
+        buf: std.bytes.Bytes.with_capacity(std.num.min(size, SPOOL_CHUNK_BYTES)),
+    }
     for s in mut b.sessions {
         s.host = redact.clean(s.host)
         s.agent = redact.clean(s.agent)
@@ -273,25 +284,25 @@ pub fn Client.spool_at(c: Client, move b: Batch, metadata: Option<str>, now_ns: 
             for t in tags { clean.push(redact.clean(t)) }
             s.tags = .Some(move clean)
         }
-        let raw = std.bytes.Bytes.new()
-        raw.push_str("{\"session\":")
-        s.encode(mut raw)
-        raw.push_str("}\n")
-        part.add(c, raw)?
+        let start = part.buf.len()
+        part.buf.push_str("{\"session\":")
+        s.encode(mut part.buf)
+        part.buf.push_str("}\n")
+        part.finish_line(c, start)?
     }
     for e in mut b.events {
         if e.dedupe_key is .None { e.dedupe_key = .Some(files.unique()?) }
         if e.ts_ms is .None { e.ts_ms = .Some(now_ns / 1_000_000) }
-        e.content = redact.clean(e.content)
+        if redact.scrub(e.content) is .Some(cleaned) { e.content = cleaned }
         e.role = redact.clean(e.role)
         e.tool_name = redact.clean(e.tool_name)
-        let raw = std.bytes.Bytes.new()
-        raw.push_str("{\"event\":")
-        if shared is .Some(m) { e.encode_with(mut raw, m) } else { e.encode_with(mut raw, redact.json(e.metadata)) }
-        raw.push_str("}\n")
-        part.add(c, raw)?
+        let start = part.buf.len()
+        part.buf.push_str("{\"event\":")
+        if metadata is .Some(m) { e.encode_with(mut part.buf, m.encoded) } else { e.encode_with(mut part.buf, redact.json(e.metadata)) }
+        part.buf.push_str("}\n")
+        part.finish_line(c, start)?
     }
-    if part.lines > 0 { part.publish(c)? }
+    if part.lines > 0 { let end = part.buf.len(); part.publish(c, end)? }
     assert part.lines == 0 && part.buf.is_empty()
 }
 

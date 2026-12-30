@@ -114,13 +114,54 @@ priv fn private_end_from(text: str, bytes: [u8], from: u64) -> Option<u64> {
     .None
 }
 
-/// `(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`
-priv fn scan_private_key(text: str) -> Vec<Span> {
+priv fn has_prefix(bytes: [u8], at: u64, prefixes: [str]) -> bool {
+    for prefix in prefixes {
+        if bytes[at] == prefix.byte(0) && bytes_eq(bytes, at, prefix) { return true }
+    }
+    false
+}
+
+/// Index possible token starts. Include non-boundary starts since
+/// replacing an earlier match with a closing bracket can create a boundary.
+/// No label contains a prefix, and no prefix can cross a bracket.
+priv fn candidates(bytes: [u8], limit: u64 = std.u64.MAX) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    // The shortest match is a five-byte Slack prefix plus ten body bytes.
+    // Anchor eyJ on its uncommon J. Neither e nor y is a trigger,
+    // so backing up two bytes preserves strictly increasing offsets.
+    let triggers = std.bytes.ByteSet.of("srgAxb-J")
+    let from: u64 = 0
+    while from < bytes.len && starts.len() < limit {
+        let .Some(i) = triggers.find_first(bytes, from) else { break }
+        from = i + 1
+        if bytes[i] == 'J' {
+            if i >= 2 && bytes[i - 2] == 'e' && bytes[i - 1] == 'y' { starts.push(i - 2) }
+            continue
+        }
+        if i + 15 > bytes.len { continue }
+        let hit = match bytes[i] {
+            's' => bytes[i + 1] == 'k' && (bytes[i + 2] == '-' || has_prefix(bytes, i, STRIPE_PREFIXES)),
+            'r' => bytes[i + 1] == 'k' && has_prefix(bytes, i, STRIPE_PREFIXES),
+            'g' => (bytes[i + 1] == 'h' && has_prefix(bytes, i, GITHUB_PREFIXES)) || bytes_eq(bytes, i, "github_pat_"),
+            'A' => has_prefix(bytes, i, AWS_PREFIXES) || bytes_eq(bytes, i, "AIza"),
+            'x' => bytes[i + 1] == 'o' && has_prefix(bytes, i, SLACK_PREFIXES),
+            'b' => bytes_eq(bytes, i, "bm_"),
+            '-' => bytes_eq(bytes, i, "-----BEGIN "),
+            _ => false,
+        }
+        if hit { starts.push(i) }
+    }
+    starts
+}
+
+pub fn has_candidate(text: str) -> bool { !candidates(text, 1).is_empty() }
+
+priv fn scan_private_key(text: str, starts: [u64]) -> Vec<Span> {
     let bytes: [u8] = text
     let out: Vec<Span> = []
     let seek: u64 = 0
-    while seek < text.len() {
-        let .Some(start) = bm.text.find(text, "-----BEGIN ", seek) else { break }
+    for start in starts {
+        if start < seek || !bytes_eq(bytes, start, "-----BEGIN ") { continue }
         if private_tail_end(bytes, start + 11) is .Some(key_end) {
             if private_end_from(text, bytes, key_end) is .Some(end) {
                 assert end > start && end <= bytes.len
@@ -130,7 +171,6 @@ priv fn scan_private_key(text: str) -> Vec<Span> {
             }
             break // No later opener can have a closer either.
         }
-        seek = start + 1
     }
     out
 }
@@ -140,20 +180,18 @@ priv enum TokenMatch { Word, ExactWord, Anywhere }
 
 /// Prefixes within each family have the same width. A later prefix in the same
 /// run would have a shorter body and the same possible end boundaries.
-priv fn scan_tokens(text: str, prefixes: [str], kind: Kind, minimum: u64, mode: TokenMatch = .Word) -> Vec<Span> {
+priv fn scan_tokens(text: str, starts: [u64], prefixes: [str], kind: Kind, minimum: u64, mode: TokenMatch = .Word) -> Vec<Span> {
     let bytes: [u8] = text
     let out: Vec<Span> = []
     assert prefixes.len > 0
     let width = prefixes[0].len()
     for prefix in prefixes { assert prefix.len() == width }
     assert width > 0 && minimum > 0
-    let start: u64 = 0
-    while start + width + minimum <= bytes.len {
-        let matches = for prefix in prefixes {
-            if bytes[start] == prefix.byte(0) && bytes_eq(bytes, start, prefix) { break true }
-        } else { false }
-        if !matches || (!(mode is .Anywhere) && !boundary(bytes, start)) {
-            start += 1
+    let seek: u64 = 0
+    for start in starts {
+        if start < seek { continue }
+        if start + width + minimum > bytes.len { break }
+        if !has_prefix(bytes, start, prefixes) || (!(mode is .Anywhere) && !boundary(bytes, start)) {
             continue
         }
         let body = start + width
@@ -164,25 +202,24 @@ priv fn scan_tokens(text: str, prefixes: [str], kind: Kind, minimum: u64, mode: 
             if stop is .Some(hi) {
                 assert start < hi && hi <= bytes.len
                 out.push(Span { lo: start, hi })
-                start = hi
+                seek = hi
                 continue
             }
         }
         // Prefixes may overlap the body (e.g. sk-sk-), but a shorter
         // body cannot fix a failed minimum or trailing boundary.
-        start = end
+        seek = end
     }
     out
 }
 
 /// `\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`
-priv fn scan_jwt(text: str) -> Vec<Span> {
+priv fn scan_jwt(text: str, starts: [u64]) -> Vec<Span> {
     let bytes: [u8] = text
     let out: Vec<Span> = []
     let seek: u64 = 0
-    while seek < text.len() {
-        let .Some(start) = bm.text.find(text, "eyJ", seek) else { break }
-        seek = start + 1
+    for start in starts {
+        if start < seek || !bytes_eq(bytes, start, "eyJ") { continue }
         if boundary(bytes, start) {
             let q1 = start + 3
             let r1 = run_end(bytes, q1, .Token)
@@ -208,38 +245,55 @@ priv fn scan_jwt(text: str) -> Vec<Span> {
     out
 }
 
-priv fn found(rule: u64, text: str) -> Vec<Span> {
+priv fn found(rule: u64, text: str, starts: [u64]) -> Vec<Span> {
     match rule {
-        0 => scan_private_key(text),
-        1 => scan_tokens(text, ["sk-ant-"], .Token, 20, .Anywhere),
-        2 => scan_tokens(text, ["sk-"], .Token, 24),
-        3 => scan_tokens(text, GITHUB_PREFIXES, .Alnum, 20),
-        4 => scan_tokens(text, ["github_pat_"], .Word, 20),
-        5 => scan_tokens(text, AWS_PREFIXES, .UpperAlnum, 16, .ExactWord),
-        6 => scan_tokens(text, SLACK_PREFIXES, .DashAlnum, 10),
-        7 => scan_tokens(text, ["AIza"], .Token, 30),
-        8 => scan_tokens(text, STRIPE_PREFIXES, .Alnum, 16),
-        9 => scan_jwt(text),
-        _ => scan_tokens(text, ["bm_"], .HexLower, 32),
+        0 => scan_private_key(text, starts),
+        1 => scan_tokens(text, starts, ["sk-ant-"], .Token, 20, .Anywhere),
+        2 => scan_tokens(text, starts, ["sk-"], .Token, 24),
+        3 => scan_tokens(text, starts, GITHUB_PREFIXES, .Alnum, 20),
+        4 => scan_tokens(text, starts, ["github_pat_"], .Word, 20),
+        5 => scan_tokens(text, starts, AWS_PREFIXES, .UpperAlnum, 16, .ExactWord),
+        6 => scan_tokens(text, starts, SLACK_PREFIXES, .DashAlnum, 10),
+        7 => scan_tokens(text, starts, ["AIza"], .Token, 30),
+        8 => scan_tokens(text, starts, STRIPE_PREFIXES, .Alnum, 16),
+        9 => scan_jwt(text, starts),
+        _ => scan_tokens(text, starts, ["bm_"], .HexLower, 32),
     }
 }
 
 /// `text` with each secret replaced by `[REDACTED:<rule>]`, or `.None` when it holds none.
 pub fn scrub(text: str) -> Option<str> {
+    let starts = candidates(text)
+    if starts.is_empty() { return .None }
     let out: Option<str> = .None
     for rule in 0..LABELS.len {
         let now: view str = if out is .Some(t) { t } else { text }
-        let spans = found(rule, now)
+        let spans = found(rule, now, starts)
         if spans.is_empty() { continue }
         let next: str = ""
         let at: u64 = 0
+        // Merge sorted offsets with disjoint spans. Carry surviving starts
+        // forward to the next priority without scanning the new text.
+        let remaining: Vec<u64> = []
+        let i: u64 = 0
         for s in spans {
+            assert at <= s.lo && s.lo < s.hi && s.hi <= now.len()
+            while i < starts.len() && starts[i] < s.hi {
+                if starts[i] < s.lo { remaining.push(next.len() + (starts[i] - at)) }
+                i += 1
+            }
             next.push(now[at..s.lo])
             next.push("[REDACTED:${LABELS[rule]}]")
             at = s.hi
         }
+        while i < starts.len() {
+            remaining.push(next.len() + (starts[i] - at))
+            i += 1
+        }
+        starts = move remaining
         next.push(now[at..now.len()])
         out = .Some(move next)
+        if starts.is_empty() { break }
     }
     out
 }
@@ -278,8 +332,10 @@ priv fn scrub_json(text: str) -> Option<str> {
 }
 
 priv fn tally(text: str, mut hits: std.OrderedMap<str, i64>) {
+    let starts = candidates(text)
+    if starts.is_empty() { return }
     for rule in 0..LABELS.len {
-        let n = found(rule, text).len().to_i64()
+        let n = found(rule, text, starts).len().to_i64()
         if n > 0 { hits.insert(LABELS[rule].clone(), (hits.get_cloned(LABELS[rule]) ?? 0) + n) }
     }
 }

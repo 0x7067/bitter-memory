@@ -42,6 +42,8 @@ Package {
             "bm_sqlite_authorize",
             "bm_sqlite_strlen",
             "bm_sqlite_copy",
+            // Linux server heap threshold in `src/memory.blood`.
+            "mallopt",
         ]
         common: Link {
             c_sources: ["vendor/sqlite/build.c"]
