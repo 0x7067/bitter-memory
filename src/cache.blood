@@ -1,0 +1,168 @@
+/// Pure cache model: citation refs, TTL arithmetic, cursor decoding and page budgeting.
+namespace bm.cache
+
+/// The largest `cache_get` page a caller accepts, and what its entries may take of it. The rest
+/// holds the reply's other fields, with the longest possible cursor.
+pub const PAGE_BYTES: u64 = 8192
+pub const PAYLOAD_BYTES: u64 = PAGE_BYTES - 256
+
+pub const DEFAULT_LIMIT: u64 = 10
+pub const MIN_LIMIT: u64 = 1
+pub const MAX_LIMIT: u64 = 50
+
+pub const MAX_SCOPE_BYTES: u64 = 256
+pub const MAX_SESSION_ID_BYTES: u64 = 256
+pub const MAX_I64: i64 = 9_223_372_036_854_775_807
+
+/// Which events back a fact.
+pub struct Ref { pub session_id: str, pub from_seq: i64, pub to_seq: i64 }
+
+pub fn decode_refs(v: std.json.Value) -> Vec<Ref> fails { bm.Error } {
+    bm.ensure(v.is_array(), "refs must be a list")?
+    let out: Vec<Ref> = []
+    let n = v.len()
+    bm.ensure(n <= 256, "too many refs")?
+    for i in 0..n {
+        if v.at_view(i) is .Some(r) {
+            let .Some(from) = bm.json.want_int(r, "from_seq")? else { fail bm.refused("missing field `from_seq`") }
+            let .Some(to) = bm.json.want_int(r, "to_seq")? else { fail bm.refused("missing field `to_seq`") }
+            out.push(Ref { session_id: bm.json.need_str(r, "session_id")?, from_seq: from, to_seq: to })
+        }
+    }
+    out
+}
+
+/// Whether one citation range names a non-empty, bounded event span.
+pub fn valid_ref(r: Ref) -> bool {
+    !r.session_id.is_empty() && r.session_id.len() <= MAX_SESSION_ID_BYTES
+        && r.from_seq > 0 && r.to_seq >= r.from_seq
+        && r.to_seq - r.from_seq < MAX_I64
+}
+
+pub fn valid_scope(scope: str) -> bool {
+    scope == "global" || (scope.starts_with("project:") && scope.len() > 8 && scope.len() <= MAX_SCOPE_BYTES)
+}
+
+/// The scope a page query reads from `project`/`scope` arguments.
+pub fn page_scope(project: Option<str>, scope: Option<str>) -> str {
+    match scope {
+        .Some(given) => given.clone(),
+        .None => match project {
+            .Some(p) => "project:$p",
+            .None => "global",
+        },
+    }
+}
+
+/// Expiry timestamp from a TTL in seconds, or `.None` for no expiry.
+pub fn ttl_expires_at(now: i64, ttl_seconds: Option<i64>) -> Option<i64> fails { bm.Error } {
+    let .Some(s) = ttl_seconds else { return .None }
+    bm.ensure(s >= 0, "negative TTL")?
+    bm.ensure(now >= 0, "invalid clock")?
+    bm.ensure(s <= (MAX_I64 - now) / 1000, "TTL overflow")?
+    .Some(now + s * 1000)
+}
+
+pub struct NewFact {
+    pub scope: str
+    pub key: str
+    pub value: str
+    pub refs: Vec<Ref>
+    pub ttl_seconds: Option<i64> = .None
+}
+
+pub fn NewFact.decode(a: std.json.Value) -> NewFact fails { bm.Error } {
+    let .Some(refs) = bm.json.at(a, "refs") else { fail bm.refused("missing field `refs`") }
+    NewFact {
+        scope: bm.json.need_str(a, "scope")?,
+        key: bm.json.need_str(a, "key")?,
+        value: bm.json.need_str(a, "value")?,
+        refs: decode_refs(refs)?,
+        ttl_seconds: bm.json.want_int(a, "ttl_seconds")?,
+    }
+}
+
+/// Validates a fact and answers its expiry timestamp.
+pub fn validate_fact(p: NewFact, now: i64) -> Option<i64> fails { bm.Error } {
+    bm.ensure(valid_scope(p.scope), "invalid scope")?
+    bm.ensure(!p.refs.is_empty() && !bm.text.is_blank(p.key) && !bm.text.is_blank(p.value), "key, value and refs required")?
+    bm.ensure(p.key.len() <= 256, "cache key too long")?
+    bm.ensure(p.value.len() <= 65_536, "cache value too long")?
+    let n = p.refs.len()
+    bm.ensure(n >= 1 && n <= 64, "invalid citation count")?
+    for r in p.refs { bm.ensure(valid_ref(r), "invalid citation range")? }
+    ttl_expires_at(now, p.ttl_seconds)?
+}
+
+// ---- pagination
+
+/// Where a page of facts starts: just after this one in (pinned, evidence, id) order.
+@derive(Copy)
+pub struct Cursor { pub pinned: i64, pub evidence_at: i64, pub id: i64 }
+
+pub fn Cursor.initial() -> Cursor {
+    Cursor { pinned: 2, evidence_at: MAX_I64, id: MAX_I64 }
+}
+
+pub fn Cursor.decode(text: str) -> Cursor fails { bm.Error } {
+    bm.ensure(text.len() <= 44, "invalid cache cursor")?
+    let parts = std.text.split(text, ":")
+    if parts.len() == 3 && (parts[0] == "0" || parts[0] == "1") {
+        let evidence: Option<i64> = try std.num.parse_i64(parts[1])
+        let id: Option<i64> = try std.num.parse_i64(parts[2])
+        if evidence is .Some(at) && id is .Some(n) && n > 0 && n <= MAX_I64 {
+            return Cursor { pinned: if parts[0] == "1" { 1 } else { 0 }, evidence_at: at, id: n }
+        }
+    }
+    fail bm.refused("invalid cache cursor")
+}
+
+pub fn Cursor.encode(c: Cursor) -> str { "${c.pinned}:${c.evidence_at}:${c.id}" }
+
+pub fn clamp_limit(n: Option<u64>) -> u64 {
+    std.num.clamp(n ?? DEFAULT_LIMIT, MIN_LIMIT, MAX_LIMIT)
+}
+
+/// What a page does with one candidate entry of `size` bytes.
+@derive(Copy)
+pub enum Slot {
+    Take
+    Skip
+    Stop
+}
+
+@derive(Copy)
+pub struct PagePlan {
+    pub limit: u64
+    pub payload_bytes: u64
+    pub examined: u64 = 0
+    pub bytes: u64 = 0
+    pub taken: u64 = 0
+    pub skipped: i64 = 0
+    pub more: bool = false
+}
+
+pub fn page_plan(limit: u64, payload_bytes: u64) -> PagePlan {
+    PagePlan { limit: limit, payload_bytes: payload_bytes }
+}
+
+pub fn PagePlan.exhausted(p: PagePlan) -> bool { p.examined >= p.limit }
+
+pub fn PagePlan.stop(mut p: PagePlan) { p.more = true }
+
+pub fn PagePlan.consider(mut p: PagePlan, size: u64) -> Slot {
+    if p.examined >= p.limit { p.more = true; return .Stop }
+    if size > p.payload_bytes {
+        p.skipped += 1
+        p.examined += 1
+        return .Skip
+    }
+    if size > p.payload_bytes - p.bytes {
+        p.more = true
+        return .Stop
+    }
+    p.bytes += size
+    p.taken += 1
+    p.examined += 1
+    .Take
+}

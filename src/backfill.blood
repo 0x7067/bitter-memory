@@ -3,7 +3,18 @@ namespace bm.backfill
 
 /// What importing needs on top of a client: its own files and spool, and SQLite for agents that
 /// keep a database.
-pub bundle Import = { bm.files.Disk, std.sys.Clock, bm.sqlite.Lib }
+pub bundle Import = { bm.files.Disk, std.sys.Clock, bm.sqlite.Lib, std.sys.Stdio }
+
+/// Largest transcript line read whole; longer lines fail that source instead of exhausting memory.
+pub const MAX_LINE_BYTES: u64 = 4_194_304
+/// Largest backfill checkpoint file read whole.
+pub const MAX_STATE_BYTES: u64 = 16_777_216
+/// Most records summarized in one transcript batch, and bytes of source they may cover.
+pub const BATCH_LINES: u64 = 64
+pub const BATCH_BYTES: u64 = 1_048_576
+/// A short array of empty parts can repeat a huge role, session ID, tool name or origin.
+const MAX_RECORD_EVENTS: u64 = 4_096
+const MAX_REPEATED_BYTES: u64 = 1_048_576
 
 pub fn project(cwd: str) -> str { bm.files.name(cwd) }
 
@@ -38,13 +49,13 @@ pub fn role_kind(role: str) -> str {
 
 /// The events in one transcript record. Updates `s` with what the record says about its session.
 /// `origin` names the record, and with the text decides each event's dedupe key.
-pub fn parse_record(mut s: bm.Session, move record: std.json.Value, origin: str) -> Vec<bm.Event> {
-    parse_line(mut s, move record, origin, false)
+pub fn parse_record(mut s: bm.Session, move record: std.json.Value, origin: str) -> Vec<bm.Event> fails { bm.Error } {
+    parse_line(mut s, move record, origin, false)?
 }
 
 /// `inherited` marks a session header copied from an ancestor: a forked Codex rollout repeats its
 /// parent's header after its own, which must not move the rest of the file to the parent.
-priv fn parse_line(mut s: bm.Session, move record: std.json.Value, origin: str, inherited: bool) -> Vec<bm.Event> {
+priv fn parse_line(mut s: bm.Session, move record: std.json.Value, origin: str, inherited: bool) -> Vec<bm.Event> fails { bm.Error } {
     let kind = bm.json.field(record, ["type"])
     read_session(mut s, record, kind, inherited)
     let at = time_at(record, "timestamp")
@@ -54,7 +65,7 @@ priv fn parse_line(mut s: bm.Session, move record: std.json.Value, origin: str, 
     if s.started_at is .None { s.started_at = at }
 
     let out = Found { agent: s.agent.clone(), session: s.id.clone(), origin: origin.clone(), at, events: [] }
-    read_events(mut out, record, kind)
+    read_events(mut out, record, kind)?
     let Found { events, .. } = move out
     if events.is_empty() {
         let role = speaker(message(record), kind)
@@ -73,6 +84,7 @@ priv fn parse_line(mut s: bm.Session, move record: std.json.Value, origin: str, 
         for e in mut events { if e.kind == "user_message" { e.kind = "system_note" } }
     }
     // Only the first event carries the whole record.
+    bm.ensure(!events.is_empty() && events.len() <= MAX_RECORD_EVENTS, "invalid transcript event count")?
     events[0].metadata = move record
     events
 }
@@ -129,7 +141,14 @@ priv fn speaker(msg: std.json.Value, kind: str) -> str {
 
 priv struct Found { agent: str, session: str, origin: str, at: Option<i64>, events: Vec<bm.Event> }
 
-priv fn Found.add(mut f: Found, kind: str, role: str, tool: str, text: str) {
+priv enum Speaker { ToolCall, ToolResult, Message { role: str } }
+
+priv fn Found.add(mut f: Found, who: Speaker, tool: str, text: str) {
+    let (kind, role) = match who {
+        .ToolCall => ("tool_call", "assistant"),
+        .ToolResult => ("tool_result", "tool"),
+        .Message { role } => (role_kind(role), role.clone()),
+    }
     let n = f.events.len()
     let key = bm.files.sha256("${f.agent}\u{0}${f.session}\u{0}${f.origin}\u{0}$n\u{0}${bm.files.sha256(text)}")
     f.events.push(bm.Event {
@@ -145,36 +164,43 @@ priv fn part_text(v: std.json.Value, keys: [str]) -> str {
     bm.json.content(v)
 }
 
-priv fn read_events(mut out: Found, record: std.json.Value, kind: str) {
+priv fn read_events(mut out: Found, record: std.json.Value, kind: str) fails { bm.Error } {
     let msg = message(record)
     let role = speaker(msg, kind)
     let tool = bm.json.field(msg, ["name", "tool_name", "toolName"])
     match bm.json.field(msg, ["type"]) {
-        "function_call" | "custom_tool_call" | "tool_use" | "toolCall" => { out.add("tool_call", "assistant", tool, bm.json.content(msg)); return }
-        "function_call_output" | "custom_tool_call_output" | "tool_result" => { out.add("tool_result", "tool", tool, part_text(msg, ["output", "content"])); return }
+        "function_call" | "custom_tool_call" | "tool_use" | "toolCall" => { out.add(.ToolCall, tool, bm.json.content(msg)); return }
+        "function_call_output" | "custom_tool_call_output" | "tool_result" => { out.add(.ToolResult, tool, part_text(msg, ["output", "content"])); return }
         "agent_message" => {
-            if bm.json.at(msg, "message") is .Some(m) && m.as_str() is .Some(text) { out.add("assistant_message", "assistant", tool, text); return }
+            if bm.json.at(msg, "message") is .Some(m) && m.as_str() is .Some(text) { out.add(.Message { role: "assistant" }, tool, text); return }
         }
         "user_message" => {
-            if bm.json.at(msg, "message") is .Some(m) && m.as_str() is .Some(text) { out.add("user_message", "user", tool, text); return }
+            if bm.json.at(msg, "message") is .Some(m) && m.as_str() is .Some(text) { out.add(.Message { role: "user" }, tool, text); return }
         }
         _ => {}
     }
     let body = bm.json.at(msg, "content")
+    let parts_count = if body is .Some(a) && a.is_array() { a.len() } else { 1 }
+    let calls_count = if bm.json.at(msg, "tool_calls") is .Some(a) && a.is_array() { a.len() } else { 0 }
+    let count = parts_count + calls_count
+    let repeated = out.session.len() + out.origin.len() + role.len() + tool.len()
+    if count > MAX_RECORD_EVENTS || (count > 1 && repeated > MAX_REPEATED_BYTES / count) {
+        fail bm.oversized("transcript record expands to too many events or repeated bytes")
+    }
     if body is .Some(parts) && parts.is_array() {
         for i in 0..parts.len() {
             let .Some(part) = parts.at_view(i) else { continue }
             match bm.json.field(part, ["type"]) {
-                "tool_use" | "toolCall" | "function_call" => { out.add("tool_call", "assistant", bm.json.field(part, ["name"]), bm.json.content(part)) }
-                "tool_result" | "function_call_output" => { out.add("tool_result", "tool", tool, part_text(part, ["content", "output"])) }
-                _ => { out.add(role_kind(role), role, tool, part_text(part, ["text"])) }
+                "tool_use" | "toolCall" | "function_call" => { out.add(.ToolCall, bm.json.field(part, ["name"]), bm.json.content(part)) }
+                "tool_result" | "function_call_output" => { out.add(.ToolResult, tool, part_text(part, ["content", "output"])) }
+                _ => { out.add(.Message { role: role.clone() }, tool, part_text(part, ["text"])) }
             }
         }
-    } else if body is .Some(text) { out.add(role_kind(role), role, tool, bm.json.content(text)) }
-    else if bm.json.at(msg, "text") is .Some(text) { out.add(role_kind(role), role, tool, bm.json.content(text)) }
+    } else if body is .Some(text) { out.add(.Message { role: role.clone() }, tool, bm.json.content(text)) }
+    else if bm.json.at(msg, "text") is .Some(text) { out.add(.Message { role: role.clone() }, tool, bm.json.content(text)) }
     if bm.json.at(msg, "tool_calls") is .Some(calls) && calls.is_array() {
         for i in 0..calls.len() {
-            if calls.at_view(i) is .Some(one) { out.add("tool_call", "assistant", bm.json.field(one, ["name"]), bm.json.content(one)) }
+            if calls.at_view(i) is .Some(one) { out.add(.ToolCall, bm.json.field(one, ["name"]), bm.json.content(one)) }
         }
     }
 }
@@ -187,16 +213,35 @@ pub struct Mark { pub offset: u64 = 0, pub first: str = "", pub session: bm.Sess
 /// The marks of every source, in one file that only one importer changes at a time.
 pub linear struct Marks { path: str, all: std.json.Value, held: Option<bm.files.Lock> }
 
+/// A lost checkpoint only causes replay. I/O failures must propagate so they cannot
+/// cause a valid state file to be overwritten by a partial reconstruction.
+pub fn checkpoint(path: str, max: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { bm.Error } {
+    let bytes = try { bm.files.read_limited(path, max)? } catch {
+        e => {
+            if !(e.fault is .TooLarge) { fail e }
+            bm.warn("ignoring oversized checkpoint $path")
+            return bm.json.obj([])
+        },
+    }
+    let .Some(raw) = bytes else { return bm.json.obj([]) }
+    let content = try { bm.json.parse_bytes(raw)? } catch {
+        e => { bm.warn("ignoring corrupt checkpoint $path: ${e.msg}"); return bm.json.obj([]) },
+    }
+    if content.is_object() { return content }
+    bm.warn("ignoring non-object checkpoint $path")
+    bm.json.obj([])
+}
+
 /// A dry run takes no lock and writes nothing. The file is replaced whole, so it can still be read.
-pub fn marks(path: str, dry: bool) -> Marks needs { bm.files.Disk } fails { bm.Error } {
+pub fn marks(path: str, dry: bool) -> Marks needs { bm.files.Disk, std.sys.Stdio } fails { bm.Error } {
     let held: Option<bm.files.Lock> = if dry { .None } else { bm.files.lock(bm.files.with_extension(path, "lock"), true)? }
-    let all = try { if bm.files.read(path)? is .Some(bytes) { bm.json.parse_bytes(bytes)? } else { bm.json.obj([]) } } catch {
+    let all = try { checkpoint(path, MAX_STATE_BYTES)? } catch {
         e => {
             if move held is .Some(l) { l.unlock() }
             fail e
         },
     }
-    Marks { path: path.clone(), all, held: move held }
+    Marks { path: path.clone(), all: all, held: move held }
 }
 
 pub fn Marks.close(move m: Marks) needs { std.sys.Fs } {
@@ -204,15 +249,28 @@ pub fn Marks.close(move m: Marks) needs { std.sys.Fs } {
     if move held is .Some(l) { l.unlock() }
 }
 
-pub fn Marks.get(m: Marks, key: str) -> Option<Mark> fails { bm.Error } {
-    let .Some(v) = bm.json.at(m.all, key) else { return .None }
+priv fn decode_mark(v: std.json.Value) -> Mark fails { bm.Error } {
+    bm.ensure(v.is_object(), "expected a checkpoint object")?
     let out = Mark { offset: bm.json.want_uint(v, "offset")? ?? 0, first: bm.json.want_str(v, "first", "")?, last_ts: bm.json.want_int(v, "last_ts")? }
     if bm.json.at(v, "session") is .Some(s) { out.session = bm.Session.decode(s)? }
-    if bm.json.at(v, "db_pos") is .Some(p) && p.at_view(0) is .Some(ts) && p.at_view(1) is .Some(id) {
-        out.row_ts = ts.as_i64() ?? 0
-        out.row_key = id.as_str() ?? ""
+    if bm.json.at(v, "db_pos") is .Some(p) {
+        let .Some(ts) = p.at_view(0) else { fail bm.refused("missing checkpoint timestamp") }
+        let .Some(id) = p.at_view(1) else { fail bm.refused("missing checkpoint id") }
+        let .Some(t) = ts.as_i64() else { fail bm.refused("invalid checkpoint timestamp") }
+        let .Some(k) = id.as_str() else { fail bm.refused("invalid checkpoint id") }
+        out.row_ts = t
+        out.row_key = k
     }
-    .Some(out)
+    out
+}
+
+pub fn Marks.get(m: Marks, key: str) -> Option<Mark> needs { std.sys.Stdio } {
+    let .Some(v) = bm.json.at(m.all, key) else { return .None }
+    let got: Result<Mark, bm.Error> = try decode_mark(v)
+    match move got {
+        .Ok(mark) => .Some(mark),
+        .Err(e) => { bm.warn("ignoring corrupt backfill mark for $key: ${e.msg}"); .None },
+    }
 }
 
 /// Records `mark`. What it covers must be on disk already. Losing the newest marks only means
@@ -221,11 +279,13 @@ pub fn Marks.put(mut m: Marks, key: str, mark: Mark) needs { bm.files.Disk } fai
     let session = std.bytes.Bytes.new()
     mark.session.encode(mut session)
     let v = bm.json.obj([
-        ("offset", bm.json.uint(mark.offset)), ("first", bm.json.s(mark.first)), ("session", bm.json.parse_bytes(session)?),
+        ("offset", bm.json.uint(mark.offset)), ("first", bm.json.s(mark.first)), ("session", bm.redact.clean_value(bm.json.parse_bytes(session)?)),
         ("last_ts", bm.json.opt_int(mark.last_ts)), ("db_pos", bm.json.list([bm.json.int(mark.row_ts), bm.json.s(mark.row_key)])),
     ])
     m.all = bm.json.with(std.mem.replace(mut m.all, .Null), key, move v)
-    bm.files.swap(m.path, "${bm.json.text(m.all)}\n")?
+    let text = "${bm.json.text(m.all)}\n"
+    bm.ensure(text.len() <= MAX_STATE_BYTES, "backfill state exceeds $MAX_STATE_BYTES bytes")?
+    bm.files.replace(m.path, text)?
 }
 
 // ---- transcripts that grow by whole lines
@@ -286,12 +346,14 @@ priv fn Lines.next(mut r: Lines) -> Option<str> needs { std.sys.Fs } fails { bm.
         let end = seen
         while end < have.len && have[end] != '\n' { end += 1 }
         if end < have.len {
+            if end + 1 > MAX_LINE_BYTES { fail bm.oversized("transcript line exceeds $MAX_LINE_BYTES bytes") }
             let line = try { std.text.from_utf8_slice(have[0..end + 1])? } catch { _ => fail bm.refused("stream did not contain valid UTF-8") }
             let owned = line.clone()
             r.buf.consume(end + 1)
             return .Some(owned)
         }
         seen = end
+        if seen >= MAX_LINE_BYTES { fail bm.oversized("transcript line exceeds $MAX_LINE_BYTES bytes") }
         let n = try { std.sys.Fs.read_at(r.fd, r.ahead, 262_144, mut r.buf)? } catch { e => fail bm.Error.io(e) }
         if n == 0 { return .None }
         r.ahead += n
@@ -306,7 +368,7 @@ priv fn without_newline(line: str) -> str {
 
 /// Spools what was added to the transcript at `path` since the last call, at most `limit` records.
 /// `initial` describes the session until the transcript does. Answers how many records it read.
-pub fn tail(c: bm.Client, source: str, path: str, initial: Option<bm.Session>, state_path: str, limit: Option<u64>, dry: bool) -> u64 needs { bm.files.Disk, std.sys.Clock } fails { bm.Error } {
+pub fn tail(c: bm.Client, source: str, path: str, initial: Option<bm.Session>, state_path: str, limit: Option<u64>, dry: bool) -> u64 needs { bm.files.Disk, std.sys.Clock, std.sys.Stdio } fails { bm.Error } {
     let marks = marks(state_path, dry)?
     defer marks.close()
     let lines = Lines.open(path)?
@@ -316,8 +378,8 @@ pub fn tail(c: bm.Client, source: str, path: str, initial: Option<bm.Session>, s
     let key = "$source:$path"
     let length = try { std.sys.Fs.stat(path)?.len } catch { e => fail bm.Error.io(e) }
     let modified = modified_ms(path)
-    let mark = marks.get(key)? ?? Mark {}
-    if mark.first != first_hash || mark.offset > length {
+    let mark = marks.get(key) ?? Mark {}
+    if mark.first != first_hash || mark.offset > length || mark.session.id.is_empty() {
         let start = if initial is .Some(s) { s.clone() } else {
             bm.Session { agent: source.clone(), host: c.config.host.clone(), id: fallback_id(source, path) }
         }
@@ -331,12 +393,13 @@ pub fn tail(c: bm.Client, source: str, path: str, initial: Option<bm.Session>, s
         let batch = bm.Batch {}
         let read: u64 = 0
         let bytes: u64 = 0
-        while count + read < most && read < 64 && bytes < 1_048_576 {
+        let before = mark.offset
+        while count + read < most && read < BATCH_LINES && batch.events.len() < BATCH_LINES && bytes < BATCH_BYTES {
             let .Some(line) = lines.next()? else { break }
             let raw = without_newline(line)
             let v = try { bm.json.parse(raw)? } catch { bm.Error { .. } => bm.json.obj([("type", bm.json.s("unparsed")), ("content", bm.json.s(raw))]) }
             let inherited = source == "codex" && mark.offset > 0 && bm.json.field(v, ["type"]) == "session_meta"
-            let events = parse_line(mut mark.session, move v, "$origin:${mark.offset}", inherited)
+            let events = parse_line(mut mark.session, move v, "$origin:${mark.offset}", inherited)?
             // A record without a time happened no earlier than the one before it.
             for e in mut events {
                 if e.ts_ms is .Some(t) { mark.last_ts = .Some(t) }
@@ -353,6 +416,7 @@ pub fn tail(c: bm.Client, source: str, path: str, initial: Option<bm.Session>, s
             read += 1
         }
         if read == 0 { break }
+        bm.ensure(mark.offset > before && mark.offset - before == bytes && read <= BATCH_LINES, "invalid transcript checkpoint")?
         if !dry {
             c.spool(move batch)?
             marks.put(key, mark)?
@@ -386,12 +450,12 @@ pub fn run(c: bm.Client, source: str, limit: Option<u64>, dry: bool, replay: Opt
 pub struct Tally { pub count: u64 = 0, pub limit: u64, pub failures: Vec<str> = [] }
 
 pub fn Tally.new(limit: Option<u64>) -> Tally { Tally { limit: limit ?? 18_446_744_073_709_551_615 } }
-pub fn Tally.left(t: Tally) -> u64 { t.limit - t.count }
+pub fn Tally.left(t: Tally) -> u64 { if t.count >= t.limit { 0 } else { t.limit - t.count } }
 
 pub fn Tally.add(mut t: Tally, what: str, move result: Result<u64, bm.Error>) {
     match move result {
         .Ok(n) => { t.count += n }
-        .Err(e) => { t.failures.push("$what: ${e.msg}") }
+        .Err(e) => { if t.failures.len() < bm.files.MAX_FAILURES { t.failures.push("$what: ${e.msg}") } }
     }
 }
 
@@ -417,7 +481,7 @@ pub fn collect(c: bm.Client, home: str, codex: str, source: str, limit: Option<u
         if !there { continue }
         if name == "cursor" { t.add(name, try bm.cursor.collect(c, home, marks, t.left(), dry)); continue }
         if name == "opencode" { t.add(name, try bm.opencode.collect(c, root, marks, t.left(), dry)); continue }
-        let depth: u64 = if name == "jcode" { 1 } else { 1000 }
+        let depth: u64 = if name == "jcode" { 1 } else { bm.files.MAX_WALK_DEPTH }
         for path in bm.files.walk(root, depth, ["node_modules", ".git"], mut t.failures) {
             if t.left() == 0 { break }
             if bm.files.extension(path) != (if name == "jcode" { "json" } else { "jsonl" }) { continue }

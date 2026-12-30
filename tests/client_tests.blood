@@ -21,9 +21,9 @@ const DURABLE: str = "durable [s:2-2]\n"
 
 priv fn entries(expiry: i64) -> Vec<Fact> { [Fact { text: TEMPORARY, expires_at: .Some(expiry) }, Fact { text: DURABLE, expires_at: .None }] }
 
-priv fn shown(c: Client, now: i64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } { if c.read_snapshot_at("fixture", now) is .Some(s) { .Some(s.text.clone()) } else { .None } }
+priv fn shown(c: Client, now: i64) -> Option<str> needs { std.sys.Fs } { if c.read_snapshot_at("fixture", now) is .Some(s) { .Some(s.text.clone()) } else { .None } }
 
-priv fn is_fresh(c: Client, now: i64) -> bool needs { std.sys.Fs, std.sys.Clock } { if c.read_snapshot_at("fixture", now) is .Some(s) { s.fresh } else { false } }
+priv fn is_fresh(c: Client, now: i64) -> bool needs { std.sys.Fs } { if c.read_snapshot_at("fixture", now) is .Some(s) { s.fresh } else { false } }
 
 test "remote deadlines use the client's clock and never last longer" {
     provide { std.sys.Host, sqlite.Plain } {

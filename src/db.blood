@@ -1,13 +1,12 @@
 /// The database: opening and upgrading it, storing what agents send, and the memory tools.
 namespace bm.db
 
-pub bundle Store = { bm.sqlite.Lib, std.sys.Fs, std.sys.Clock, std.sys.Random }
+pub bundle Store = { bm.sqlite.Lib, std.sys.Fs, std.sys.Clock }
 
-/// The largest `cache_get` page a caller accepts, and what its entries may take of it. The rest
-/// holds the reply's other fields, with the longest possible cursor.
-pub const PAGE_BYTES: u64 = 8192
-const PAYLOAD_BYTES: u64 = PAGE_BYTES - 256
-const VERSION: i64 = 3
+/// The largest `cache_get` page a caller accepts, and what its entries may take of it.
+pub const PAGE_BYTES: u64 = bm.cache.PAGE_BYTES
+const PAYLOAD_BYTES: u64 = bm.cache.PAYLOAD_BYTES
+const VERSION: i64 = 4
 
 // ---- opening
 
@@ -19,12 +18,11 @@ pub fn open(path: str) needs { Store } fails { bm.Error } {
     } catch { e => fail bm.Error.io(e) }
     with(path) { d =>
         if version(d)? < VERSION {
-            let .Some(held) = bm.files.lock("$path.migrate.lock", true)? else { fail bm.refused("migration lock unavailable") }
+            let .Some(held) = bm.files.lock("$path.migrate.lock", true)? else { fail bm.internal("migration lock unavailable") }
             defer held.unlock()
-            d.script("PRAGMA journal_mode=WAL")?
             d.write() { migrate(d)? }?
         }
-        bm.ensure(version(d)? == VERSION, "unsupported database schema")?
+        bm.invariant(version(d)? == VERSION, "unsupported database schema")?
         bm.usage.init(d)?
         bm.analytics.init(d)?
     }?
@@ -56,21 +54,31 @@ priv fn migrate(d: bm.sqlite.Conn) needs { bm.sqlite.Lib } fails { bm.Error } {
     }
     // Older importers mixed Unix seconds into millisecond session bounds. Events are never
     // rewritten, so theirs stay as they were.
-    d.script("UPDATE sessions SET started_at = started_at * 1000
-         WHERE started_at BETWEEN 1000000000 AND 9999999999
-           AND started_at * 1000 <= last_event_at;
-         DROP VIEW IF EXISTS active_hot_cache;
+    if from < 3 {
+        d.script("UPDATE sessions SET started_at = started_at * 1000
+             WHERE started_at BETWEEN 1000000000 AND 9999999999
+               AND started_at * 1000 <= last_event_at;
+             CREATE INDEX IF NOT EXISTS cache_history_key ON hot_cache(scope,key);
+             CREATE TABLE IF NOT EXISTS host_aliases (
+                             alias TEXT PRIMARY KEY NOT NULL, canonical TEXT NOT NULL
+                         );")?
+    }
+    // Version 4 keeps only non-invalidated rows in `active_hot_cache`; expiry is compared against
+    // an explicit clock at every query site, never SQLite's hidden `now`. Session metadata merge
+    // records its authority in `meta_at`.
+    if d.value("SELECT count(*) FROM pragma_table_info('sessions') WHERE name='meta_at'", [])?.as_int() == 0 {
+        d.script("ALTER TABLE sessions ADD COLUMN meta_at TEXT NOT NULL DEFAULT '{}';
+            UPDATE sessions SET meta_at=json_object('host',last_event_at,'agent',last_event_at,
+                'project',last_event_at,'cwd',last_event_at,'branch',last_event_at,'title',last_event_at,
+                'tags_json',last_event_at,'metadata_json',last_event_at)")?
+    }
+    d.script("DROP VIEW IF EXISTS active_hot_cache;
          CREATE VIEW active_hot_cache AS
-                     SELECT id, scope, key, value, refs_json, access_count, last_accessed_at,
-                            created_at, updated_at, evidence_at, expires_at, source
-                     FROM hot_cache
-                     WHERE invalidated_at IS NULL
-                       AND (expires_at IS NULL OR expires_at > CAST(round(unixepoch('now','subsec') * 1000) AS INTEGER));
-         CREATE INDEX IF NOT EXISTS cache_history_key ON hot_cache(scope,key);
-         CREATE TABLE IF NOT EXISTS host_aliases (
-                         alias TEXT PRIMARY KEY NOT NULL, canonical TEXT NOT NULL
-                     );
-         PRAGMA user_version=3;")?
+             SELECT id, scope, key, value, refs_json, access_count, last_accessed_at,
+                    created_at, updated_at, evidence_at, expires_at, source
+             FROM hot_cache
+             WHERE invalidated_at IS NULL;
+         PRAGMA user_version=4;")?
 }
 
 /// Runs `body` with a connection to the database at `path`, which `open` has prepared.
@@ -88,7 +96,7 @@ priv fn connect(path: str) -> bm.sqlite.Conn needs { bm.sqlite.Lib } fails { bm.
     if bm.sqlite.Conn.idle(path) is .Some(d) { return move d }
     let d = bm.sqlite.Conn.open(path, .Create, bm.sqlite.BUSY_MS)?
     errdefer d.close()
-    d.script("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY")?
+    d.script("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY")?
     move d
 }
 
@@ -97,6 +105,7 @@ priv fn connect(path: str) -> bm.sqlite.Conn needs { bm.sqlite.Lib } fails { bm.
 /// Renames `from` to `to` in stored sessions and in everything sent later. Answers how many
 /// sessions changed. Aliases never chain, so ingest needs one lookup.
 pub fn rename_host(path: str, from: str, to: str) -> i64 needs { Store } fails { bm.Error } {
+    bm.ensure(bm.redact.scrub(from).is_none() && bm.redact.scrub(to).is_none(), "secret in hostname")?
     bm.ensure(!std.text.trim(from).is_empty() && !std.text.trim(to).is_empty() && from != to, "expected two distinct non-empty hostnames")?
     with(path) { d =>
         d.write() {
@@ -110,52 +119,33 @@ pub fn rename_host(path: str, from: str, to: str) -> i64 needs { Store } fails {
     }?
 }
 
-/// Some old producers sent ten-digit Unix seconds. Smaller, synthetic times stay as they are.
-priv fn event_ms(ts: i64) -> i64 { if ts >= 1_000_000_000 && ts < 10_000_000_000 { ts * 1000 } else { ts } }
-
-/// BB asks every provider for its state each minute or two from this directory. Those sessions
-/// hold no work and are not stored.
-priv fn is_probe(cwd: str) -> bool {
-    let end = cwd.len()
-    while end > 0 && (cwd.byte(end - 1) == '/' || cwd.byte(end - 1) == '\\') { end -= 1 }
-    let from = end
-    while from > 0 && cwd.byte(from - 1) != '/' && cwd.byte(from - 1) != '\\' { from -= 1 }
-    cwd[from..end] == "provider-maintenance-workspace"
+/// Stores `b` in one transaction. Events already stored under their dedupe key are skipped, so
+/// sending a batch again changes nothing. `now` is supplied explicitly so replay planning is
+/// deterministic under a simulated clock.
+pub fn ingest(path: str, b: bm.Batch) -> std.json.Value needs { Store } fails { bm.Error } {
+    ingest_at(path, b, bm.now_ms())?
 }
 
-/// What a batch adds to one session.
-priv struct Delta { last_seq: i64, events: i64 = 0, turns: i64 = 0, first: i64, last: i64 }
-
-/// Stores `b` in one transaction. Events already stored under their dedupe key are skipped, so
-/// sending a batch again changes nothing.
-pub fn ingest(path: str, b: bm.Batch) -> std.json.Value needs { Store } fails { bm.Error } {
-    let probes = map<bool>()?
-    for s in b.sessions { if is_probe(s.cwd) { probes.insert(s.id.clone(), true) } }
+pub fn ingest_at(path: str, b: bm.Batch, now: i64) -> std.json.Value needs { Store } fails { bm.Error } {
+    bm.ensure(b.events.len() <= bm.ingest.MAX_BATCH_EVENTS, "batch has too many events")?
+    bm.ensure(b.sessions.len() <= bm.ingest.MAX_BATCH_SESSIONS, "batch has too many sessions")?
+    let probes: std.OrderedMap<str, bool> = std.OrderedMap.new()
+    for s in b.sessions { if bm.ingest.is_probe(s.cwd) { let _ = probes.insert(s.id.clone(), true) } }
     let inserted: i64 = 0
     with(path) { d =>
         // The sender may delete its only copy as soon as this commits.
-        d.script("PRAGMA synchronous=FULL")?
         d.write() {
-            let now = bm.now_ms()
-            let deltas = map<Delta>()?
-            let replayed = map<bool>()?
+            let deltas: std.OrderedMap<str, bm.ingest.Delta> = std.OrderedMap.new()
+            let replayed: std.OrderedMap<str, bool> = std.OrderedMap.new()
             inserted = store_events(d, b, probes, now, mut deltas, mut replayed)?
+            bm.invariant(inserted >= 0 && inserted.to_u64() <= b.events.len(), "inserted count out of range")?
             // Only now is it known which events are new, and an old batch sent again must not undo a
             // newer host or project.
             store_sessions(d, b, probes, now, deltas, replayed)?
         }?
-        d.script("PRAGMA synchronous=NORMAL")?
     }?
     bm.json.obj([("inserted", bm.json.int(inserted))])
 }
-
-priv fn map<V>() -> std.SecureMap<str, V> needs { std.sys.Random } fails { bm.Error } {
-    try { std.SecureMap.new()? } catch { e => fail bm.Error.io(e) }
-}
-
-/// How many events one statement may add, and how much text.
-const ROWS: u64 = 256
-const ROW_BYTES: u64 = 1_048_576
 
 /// Events that wait to be added together. SQLite writes its whole search index out before every
 /// statement that adds events, so one statement for each would leave a piece per event to merge.
@@ -163,9 +153,9 @@ priv struct Rows {
     /// The statement's parameters, nine for each event.
     args: Vec<bm.sqlite.Val> = []
     /// Which event of the batch each row is, and its time.
-    at: Vec<(u64, i64)> = []
+    at: Vec<(u64, i64, std.json.Value)> = []
     /// The session of each dedupe key among them.
-    keys: std.SecureMap<str, str>
+    keys: std.OrderedMap<str, str>
     bytes: u64 = 0
 }
 
@@ -179,14 +169,14 @@ priv fn Rows.owner(r: Rows, mut stored: bm.sqlite.Stmt, key: str) -> Option<str>
 priv fn Rows.store(mut r: Rows, d: bm.sqlite.Conn, b: bm.Batch, mut charge: bm.sqlite.Stmt) needs { bm.sqlite.Lib } fails { bm.Error } {
     let n = r.at.len()
     if n == 0 { return }
+    bm.invariant(n <= bm.ingest.ROWS && r.args.len() == n * 9, "row buffer out of bounds")?
     let one = "(?,?,?,?,?,?,?,?,?)"
     let ids = d.rows("INSERT INTO events(session_id,seq,dedupe_key,ts_ms,event_type,role,tool_name,content,metadata_json) VALUES$one${std.text.repeat(",$one", n - 1)} RETURNING id", r.args)?
     r.args.clear()
-    bm.ensure(ids.len() == n, "unexpected inserted event count")?
+    bm.invariant(ids.len() == n, "unexpected inserted event count")?
     for k in 0..n {
-        let (i, ts) = r.at[k]
-        // Redaction never changes numbers or keys, so usage can come from the original.
-        bm.usage.record(mut charge, ids[k][0].as_int(), b.events[i].session_id, ts, b.events[i].metadata)?
+        let (i, ts, metadata) = r.at[k]
+        bm.usage.record(mut charge, ids[k][0].as_int(), b.events[i].session_id, ts, metadata)?
     }
     r.at.clear()
     r.keys.clear()
@@ -194,110 +184,131 @@ priv fn Rows.store(mut r: Rows, d: bm.sqlite.Conn, b: bm.Batch, mut charge: bm.s
 }
 
 priv fn store_events(
-    d: bm.sqlite.Conn, b: bm.Batch, probes: std.SecureMap<str, bool>, now: i64, mut deltas: std.SecureMap<str, Delta>, mut replayed: std.SecureMap<str, bool>,
-) -> i64 needs { bm.sqlite.Lib, std.sys.Random } fails { bm.Error } {
+    d: bm.sqlite.Conn, b: bm.Batch, probes: std.OrderedMap<str, bool>, now: i64,
+    mut deltas: std.OrderedMap<str, bm.ingest.Delta>, mut replayed: std.OrderedMap<str, bool>,
+) -> i64 needs { bm.sqlite.Lib } fails { bm.Error } {
     let owner = d.prepare("SELECT session_id FROM events WHERE dedupe_key=?")?
     defer owner.close()
     let charge = d.prepare(bm.usage.INSERT)?
     defer charge.close()
     let inserted: i64 = 0
-    let rows = Rows { keys: map<str>()? }
+    let rows = Rows { keys: std.OrderedMap.new() }
     for i in 0..b.events.len() {
         let e: view bm.Event = b.events[i]
         if probes.contains(e.session_id) { continue }
-        bm.ensure(!e.session_id.is_empty() && is_event_type(e.kind), "invalid session or event type")?
+        bm.ensure(bm.ingest.valid_session_id(e.session_id) && bm.ingest.is_event_type(e.kind), "invalid session or event type")?
         if e.dedupe_key is .Some(given) {
             let key = given.clone()
-            bm.ensure(!key.is_empty(), "empty dedupe_key")?
-            if rows.owner(mut owner, key)? is .Some(session) {
-                bm.ensure(session == e.session_id, "dedupe key belongs to another session")?
-                replayed.insert(e.session_id.clone(), true)
-                continue
+            bm.ensure(bm.ingest.valid_dedupe_key(key), "empty or invalid dedupe_key")?
+            match bm.ingest.dedupe_verdict(rows.owner(mut owner, key)?, e.session_id) {
+                .New => { let _ = rows.keys.insert(move key, e.session_id.clone()) },
+                .Replayed => { let _ = replayed.insert(e.session_id.clone(), true); continue },
+                .Conflict => fail bm.refused("dedupe key belongs to another session"),
             }
-            rows.keys.insert(move key, e.session_id.clone())
         }
-        let ts = event_ms(e.ts_ms ?? now)
+        let ts = bm.ingest.event_ms(e.ts_ms ?? now)
         let id = bm.sqlite.text(e.session_id)
         if !deltas.contains(e.session_id) {
             let _ = d.run("INSERT INTO sessions(session_id,agent,host,started_at,last_event_at,updated_at) VALUES(?1,'','',?2,?2,?2) ON CONFLICT DO NOTHING", [id.clone(), bm.sqlite.int(ts)])?
             let last = d.value("SELECT coalesce(max(seq),0) FROM events WHERE session_id=?", [id.clone()])?.as_int()
-            deltas.insert(e.session_id.clone(), Delta { last_seq: last, first: ts, last: ts })
+            let _ = deltas.insert(e.session_id.clone(), bm.ingest.Delta.start(last, ts))
         }
-        let now_at = deltas.get_cloned(e.session_id) ?? Delta { last_seq: 0, first: ts, last: ts }
-        let seq = if e.seq is .Some(n) { n } else {
-            bm.ensure(now_at.last_seq < 9_223_372_036_854_775_807, "sequence exhausted")?
-            now_at.last_seq + 1
-        }
-        bm.ensure(seq > now_at.last_seq, "sequence must advance")?
+        let now_at = deltas.get_cloned(e.session_id) ?? bm.ingest.Delta.start(0, ts)
+        let seq = bm.ingest.next_seq(now_at.last_seq, e.seq)?
         let content = bm.redact.clean(e.content)
-        let metadata = bm.redact.clean(bm.json.text(e.metadata))
-        rows.bytes += content.len() + metadata.len()
+        let clean = bm.redact.clean_value(e.metadata)
+        let metadata = bm.json.text(clean)
+        let role = bm.redact.clean(e.role)
+        let tool_name = bm.redact.clean(e.tool_name)
+        rows.bytes += content.len() + metadata.len() + role.len() + tool_name.len()
         rows.args.push(move id)
         rows.args.push(bm.sqlite.int(seq))
         rows.args.push(bm.sqlite.opt_text(e.dedupe_key))
         rows.args.push(bm.sqlite.int(ts))
         rows.args.push(bm.sqlite.text(e.kind))
-        rows.args.push(bm.sqlite.text(e.role))
-        rows.args.push(bm.sqlite.text(e.tool_name))
+        rows.args.push(bm.sqlite.text(role))
+        rows.args.push(bm.sqlite.text(tool_name))
         rows.args.push(.Text { v: move content })
         rows.args.push(.Text { v: move metadata })
-        rows.at.push((i, ts))
-        deltas.insert(e.session_id.clone(), Delta {
-            last_seq: seq,
-            events: now_at.events + 1,
-            turns: now_at.turns + (if e.kind == "user_message" { 1 } else { 0 }),
-            first: std.num.min(now_at.first, ts),
-            last: std.num.max(now_at.last, ts),
-        })
+        rows.at.push((i, ts, move clean))
+        let _ = deltas.insert(e.session_id.clone(), bm.ingest.advance(now_at, seq, e.kind, ts))
         inserted += 1
-        if rows.at.len() == ROWS || rows.bytes >= ROW_BYTES { rows.store(d, b, mut charge)? }
+        if bm.ingest.rows_should_store(rows.at.len(), rows.bytes) { rows.store(d, b, mut charge)? }
     }
     rows.store(d, b, mut charge)?
     inserted
 }
 
-priv fn is_event_type(kind: str) -> bool {
-    for t in bm.EVENT_TYPES { if t == kind { return true } }
-    false
+/// Reads the session columns that metadata merge decides.
+priv fn read_state(d: bm.sqlite.Conn, id: str) -> Option<bm.ingest.SessionState> needs { bm.sqlite.Lib } fails { bm.Error } {
+    let .Some(row) = d.first("SELECT session_id,host,agent,project,cwd,branch,title,started_at,last_event_at,event_count,turn_count,tags_json,summary,summary_through_seq,metadata_json,updated_at,meta_at FROM sessions WHERE session_id=?", [bm.sqlite.text(id)])? else { return .None }
+    .Some(bm.ingest.SessionState {
+        session_id: row[0].as_text(), host: row[1].as_text(), agent: row[2].as_text(), project: row[3].as_text(),
+        cwd: row[4].as_text(), branch: row[5].as_text(), title: row[6].as_text(),
+        started_at: row[7].as_int(), last_event_at: row[8].as_int(), event_count: row[9].as_int(), turn_count: row[10].as_int(),
+        tags_json: row[11].as_text(), summary: row[12].as_text(), summary_through_seq: row[13].as_int(),
+        metadata_json: row[14].as_text(), updated_at: row[15].as_int(), meta_at: bm.json.parse(row[16].as_text())?,
+    })
 }
 
+priv fn resolve_host(d: bm.sqlite.Conn, host: str) -> str needs { bm.sqlite.Lib } fails { bm.Error } {
+    if host.is_empty() { return "" }
+    let name = d.value("SELECT coalesce((SELECT canonical FROM host_aliases WHERE alias=?1), ?1)", [bm.sqlite.text(host)])?.as_text()
+    bm.redact.clean(name)
+}
+
+/// Merges incoming session metadata deterministically and applies the merged state once per session.
 priv fn store_sessions(
-    d: bm.sqlite.Conn, b: bm.Batch, probes: std.SecureMap<str, bool>, now: i64, deltas: std.SecureMap<str, Delta>, replayed: std.SecureMap<str, bool>,
+    d: bm.sqlite.Conn, b: bm.Batch, probes: std.OrderedMap<str, bool>, now: i64,
+    deltas: std.OrderedMap<str, bm.ingest.Delta>, replayed: std.OrderedMap<str, bool>,
 ) needs { bm.sqlite.Lib } fails { bm.Error } {
-    let upsert = d.prepare("INSERT INTO sessions(session_id,host,agent,project,cwd,branch,title,started_at,
-                              last_event_at,updated_at,tags_json,metadata_json)
-         VALUES(?1,coalesce((SELECT canonical FROM host_aliases WHERE alias=?2),?2),
-                ?3,?4,?5,?6,?7,?8,?8,?9,coalesce(?10,'[]'),coalesce(?11,'{}'))
-         ON CONFLICT(session_id) DO UPDATE SET
-             host=coalesce(nullif(excluded.host,''),host),
-             agent=coalesce(nullif(excluded.agent,''),agent),
-             project=coalesce(nullif(excluded.project,''),project),
-             cwd=coalesce(nullif(excluded.cwd,''),cwd),
-             branch=coalesce(nullif(excluded.branch,''),branch),
-             title=coalesce(nullif(excluded.title,''),title),
-             started_at=min(started_at,excluded.started_at),
-             updated_at=excluded.updated_at,tags_json=coalesce(?10,tags_json),
-             metadata_json=coalesce(?11,metadata_json)
-         WHERE ?12 IS NULL OR event_count=0 OR last_event_at<=?12")?
-    defer upsert.close()
+    let pending: std.OrderedMap<str, bm.ingest.SessionState> = std.OrderedMap.new()
     for s in b.sessions {
         if probes.contains(s.id) { continue }
-        bm.ensure(!s.id.is_empty(), "missing session_id")?
-        let last: Option<i64> = if deltas.get_view(s.id) is .Some(x) { .Some(x.last) } else { .None }
-        if last is .None && replayed.contains(s.id) { continue }
-        let _ = upsert.run([
-            bm.sqlite.text(s.id), bm.sqlite.text(s.host), bm.sqlite.text(s.agent), bm.sqlite.text(s.project), bm.sqlite.text(s.cwd),
-            bm.sqlite.text(s.branch), bm.sqlite.text(bm.redact.clean(s.title)), bm.sqlite.int(event_ms(s.started_at ?? now)), bm.sqlite.int(now),
-            if s.tags is .Some(tags) { bm.sqlite.text(bm.json.text(bm.json.strs(tags))) } else { .Null },
-            if s.metadata is .Some(m) { bm.sqlite.text(bm.redact.clean(bm.json.text(m))) } else { .Null },
-            bm.sqlite.opt_int(last),
-        ])?
+        bm.ensure(bm.ingest.valid_session_id(s.id), "invalid session_id")?
+        let authority: Option<i64> = if deltas.get_view(s.id) is .Some(x) { .Some(x.last) }
+            else if s.started_at is .Some(t) { .Some(bm.ingest.event_ms(t)) } else { .None }
+        if !deltas.contains(s.id) && replayed.contains(s.id) { continue }
+        let base: Option<bm.ingest.SessionState> = if pending.get_view(s.id) is .Some(state) { Option.Some(state.to_owned()) }
+            else { read_state(d, s.id)? }
+        let input = bm.ingest.SessionInput {
+            id: s.id.clone(),
+            host: resolve_host(d, bm.redact.clean(s.host))?,
+            agent: bm.redact.clean(s.agent), project: bm.redact.clean(s.project),
+            cwd: bm.redact.clean(s.cwd), branch: bm.redact.clean(s.branch), title: bm.redact.clean(s.title),
+            started_at: s.started_at,
+            tags_json: if s.tags is .Some(tags) { .Some(bm.redact.json(bm.json.strs(tags))) } else { .None },
+            metadata_json: if s.metadata is .Some(m) { .Some(bm.redact.json(m)) } else { .None },
+        }
+        let merged = bm.ingest.merge_session(base, input, authority, now)
+        let _ = pending.insert(s.id.clone(), merged)
     }
-    let count = d.prepare("UPDATE sessions SET event_count=event_count+?1,turn_count=turn_count+?2,started_at=min(started_at,?3),last_event_at=CASE WHEN event_count=0 THEN ?4 ELSE max(last_event_at,?4) END,updated_at=?5 WHERE session_id=?6")?
+    let keys: Vec<str> = pending.keys()
+    keys.sort_by { (a: str, b: str) -> Ordering => a.cmp(b) }
+    let upsert = d.prepare("INSERT INTO sessions(session_id,host,agent,project,cwd,branch,title,started_at,last_event_at,tags_json,metadata_json,updated_at,meta_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET
+        host=excluded.host,agent=excluded.agent,project=excluded.project,cwd=excluded.cwd,
+        branch=excluded.branch,title=excluded.title,started_at=excluded.started_at,last_event_at=excluded.last_event_at,
+        tags_json=excluded.tags_json,metadata_json=excluded.metadata_json,updated_at=excluded.updated_at,meta_at=excluded.meta_at")?
+    defer upsert.close()
+    for id in keys {
+        let .Some(m) = pending.get_view(id) else { fail bm.internal("missing planned session") }
+        let changed = upsert.run([
+            bm.sqlite.text(id), bm.sqlite.text(m.host), bm.sqlite.text(m.agent), bm.sqlite.text(m.project),
+            bm.sqlite.text(m.cwd), bm.sqlite.text(m.branch), bm.sqlite.text(m.title), bm.sqlite.int(m.started_at),
+            bm.sqlite.int(m.last_event_at), bm.sqlite.text(m.tags_json), bm.sqlite.text(m.metadata_json),
+            bm.sqlite.int(m.updated_at), bm.sqlite.text(bm.json.text(m.meta_at)),
+        ])?
+        assert changed == 1
+    }
+    let count = d.prepare("UPDATE sessions SET event_count=event_count+?1,turn_count=turn_count+?2,started_at=min(started_at,?3),last_event_at=CASE WHEN event_count=0 THEN ?4 ELSE max(last_event_at,?4) END,updated_at=max(updated_at,?4) WHERE session_id=?5")?
     defer count.close()
-    for id in deltas.keys() {
+    let ids: Vec<str> = deltas.keys()
+    ids.sort_by { (a: str, b: str) -> Ordering => a.cmp(b) }
+    for id in ids {
         if deltas.get_view(id) is .Some(x) {
-            let _ = count.run([bm.sqlite.int(x.events), bm.sqlite.int(x.turns), bm.sqlite.int(x.first), bm.sqlite.int(x.last), bm.sqlite.int(now), bm.sqlite.text(id)])?
+            bm.invariant(x.events >= 0 && x.turns >= 0 && x.first <= x.last, "invalid ingest delta")?
+            let _ = count.run([bm.sqlite.int(x.events), bm.sqlite.int(x.turns), bm.sqlite.int(x.first), bm.sqlite.int(x.last), bm.sqlite.text(id)])?
         }
     }
 }
@@ -316,12 +327,16 @@ priv fn only(args: std.json.Value, allowed: [str]) fails { bm.Error } {
 }
 
 pub fn tool(path: str, name: str, a: std.json.Value) -> std.json.Value needs { Store } fails { bm.Error } {
+    tool_at(path, name, a, bm.now_ms())?
+}
+
+pub fn tool_at(path: str, name: str, a: std.json.Value, now: i64) -> std.json.Value needs { Store } fails { bm.Error } {
     match name {
         "sessions_query" => {
             only(a, ["sql", "limit"])?
-            query(path, bm.json.need_str(a, "sql")?, bm.json.want_uint(a, "limit")? ?? 200)?
+            query(path, now, bm.json.need_str(a, "sql")?, bm.json.want_uint(a, "limit")? ?? 200)?
         }
-        "memory_describe" | "describe" => with(path) { d => describe(d)? }?,
+        "memory_describe" | "describe" => with(path) { d => describe(d, now)? }?,
         "sessions_resume" => {
             only(a, ["project", "exclude_session", "limit"])?
             let project = bm.json.need_str(a, "project")?
@@ -337,7 +352,7 @@ pub fn tool(path: str, name: str, a: std.json.Value) -> std.json.Value needs { S
                 word(a, "agent")?, word(a, "host")?, word(a, "project")?, number(a, "from_ts")?, number(a, "to_ts")?,
                 bm.sqlite.uint(std.num.min(bm.json.want_uint(a, "limit")? ?? 50, 1000)), bm.sqlite.uint(offset),
             ]
-            with(path) { d => bm.json.list(d.objects("SELECT * FROM sessions WHERE (?1 IS NULL OR agent=?1) AND (?2 IS NULL OR host=?2) AND (?3 IS NULL OR project=?3) AND (?4 IS NULL OR last_event_at>=?4) AND (?5 IS NULL OR started_at<=?5) ORDER BY last_event_at DESC, session_id LIMIT ?6 OFFSET ?7", args)?) }?
+            with(path) { d => bm.json.list(d.objects("SELECT * FROM sessions WHERE (?1 IS NULL OR agent=?1) AND (?2 IS NULL OR host=?2) AND (?3 IS NULL OR project=?3) AND (?4 IS NULL OR last_event_at>=?4) AND (?5 IS NULL OR started_at<=?5) ORDER BY last_event_at DESC, session_id ASC LIMIT ?6 OFFSET ?7", args)?) }?
         }
         "sessions_search" => {
             only(a, ["query", "layer", "project", "agent", "host", "from_ts", "to_ts", "limit"])?
@@ -349,12 +364,15 @@ pub fn tool(path: str, name: str, a: std.json.Value) -> std.json.Value needs { S
         }
         "cache_get" => {
             only(a, ["scope", "project", "key", "prefix", "limit", "cursor"])?
-            with(path) { d => cache_page(d, a)? }?
+            with(path) { d => cache_page(d, a, now)? }?
         }
         "cache_set" => {
             only(a, ["scope", "key", "value", "refs", "ttl_seconds"])?
-            let fact = NewFact.decode(a)?
-            let id = with(path) { d => d.write() { set_cache(d, fact, "agent")? }? }?
+            let fact = bm.cache.NewFact.decode(a)?
+            let id = with(path) { d =>
+                let out = d.write() { set_cache_at(d, fact, "agent", now)? }?
+                out
+            }?
             bm.json.obj([("id", bm.json.int(id))])
         }
         "cache_invalidate" => {
@@ -363,7 +381,10 @@ pub fn tool(path: str, name: str, a: std.json.Value) -> std.json.Value needs { S
             let key = bm.json.need_str(a, "key")?
             let event = bm.json.want_int(a, "event_id")?
             let reason = bm.json.want_opt_str(a, "reason")? ?? ""
-            let n = with(path) { d => invalidate(d, scope, key, event, reason)? }?
+            let n = with(path) { d =>
+                let out = d.write() { invalidate_at(d, scope, key, event, reason, now)? }?
+                out
+            }?
             bm.json.obj([("invalidated", bm.json.int(n))])
         }
         _ => fail bm.refused("unknown tool $name"),
@@ -373,23 +394,27 @@ pub fn tool(path: str, name: str, a: std.json.Value) -> std.json.Value needs { S
 priv fn word(a: std.json.Value, key: str) -> bm.sqlite.Val fails { bm.Error } { bm.sqlite.opt_text(bm.json.want_opt_str(a, key)?) }
 priv fn number(a: std.json.Value, key: str) -> bm.sqlite.Val fails { bm.Error } { bm.sqlite.opt_int(bm.json.want_int(a, key)?) }
 
-priv fn describe(d: bm.sqlite.Conn) -> std.json.Value needs { bm.sqlite.Lib, std.sys.Clock } fails { bm.Error } {
+priv fn describe(d: bm.sqlite.Conn, now: i64) -> std.json.Value needs { bm.sqlite.Lib } fails { bm.Error } {
     bm.json.obj([
-        ("schema", bm.json.list(d.objects("SELECT name,sql FROM sqlite_schema WHERE (type='table' AND (name IN ('sessions','events','episodes','hot_cache','event_usage','usage_progress','host_aliases') OR name LIKE '%_fts')) OR (type='view' AND name='active_hot_cache')", [])?)),
+        ("schema", bm.json.list(d.objects("SELECT name,sql FROM sqlite_schema WHERE (type='table' AND (name IN ('sessions','events','episodes','hot_cache','event_usage','usage_progress','host_aliases') OR name LIKE '%_fts')) OR (type='view' AND name='active_hot_cache') ORDER BY name", [])?)),
         ("event_types", bm.json.strs(bm.EVENT_TYPES.to_vec())),
-        ("counts", stats(d)?),
-        ("fleet", bm.json.list(d.objects("SELECT agent,host,project,count(*) AS sessions,sum(event_count>0) AS populated,sum(turn_count>0) AS with_user_turns,max(last_event_at) FILTER (WHERE event_count>0) AS latest_ms FROM sessions GROUP BY agent,host,project ORDER BY sessions DESC LIMIT 200", [])?)),
+        ("counts", stats_at(d, now)?),
+        ("fleet", bm.json.list(d.objects("SELECT agent,host,project,count(*) AS sessions,sum(event_count>0) AS populated,sum(turn_count>0) AS with_user_turns,max(last_event_at) FILTER (WHERE event_count>0) AS latest_ms FROM sessions GROUP BY agent,host,project ORDER BY sessions DESC, agent ASC, host ASC, project ASC LIMIT 200", [])?)),
         ("samples", bm.json.list(d.objects("SELECT session_id,seq,event_type,substr(content,1,200) AS content FROM events ORDER BY id DESC LIMIT 3", [])?)),
     ])
 }
 
 pub fn stats(d: bm.sqlite.Conn) -> std.json.Value needs { bm.sqlite.Lib, std.sys.Clock } fails { bm.Error } {
+    stats_at(d, bm.now_ms())?
+}
+
+pub fn stats_at(d: bm.sqlite.Conn, now: i64) -> std.json.Value needs { bm.sqlite.Lib } fails { bm.Error } {
     let rows = d.objects("SELECT (SELECT coalesce(sum(event_count),0) FROM sessions) events,
             EXISTS(SELECT 1 FROM sqlite_schema WHERE name='events_dimensions') AS dimensions_index,
             (SELECT through_id FROM usage_progress) AS usage_through_id,
             (SELECT target_id FROM usage_progress) AS usage_target_id,
             (SELECT count(*) FROM sessions s WHERE EXISTS(SELECT 1 FROM events e WHERE e.session_id=s.session_id AND e.seq>s.summary_through_seq)) AS sessions_with_unsummarized_events,
-            (SELECT max(last_event_at) FROM sessions WHERE event_count>0) AS latest_event_ms,(SELECT count(*) FROM sessions) sessions,(SELECT count(*) FROM episodes) episodes,(SELECT count(*) FROM sessions WHERE summary_through_seq>0) summarized_sessions,(SELECT count(*) FROM hot_cache WHERE invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?)) active_cache", [bm.sqlite.int(bm.now_ms())])?
+            (SELECT max(last_event_at) FROM sessions WHERE event_count>0) AS latest_event_ms,(SELECT count(*) FROM sessions) sessions,(SELECT count(*) FROM episodes) episodes,(SELECT count(*) FROM sessions WHERE summary_through_seq>0) summarized_sessions,(SELECT count(*) FROM hot_cache WHERE invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?)) active_cache", [bm.sqlite.int(now)])?
     rows[0].clone()
 }
 
@@ -446,38 +471,12 @@ priv fn read(d: bm.sqlite.Conn, a: std.json.Value) -> std.json.Value needs { bm.
 
 // ---- durable facts
 
-/// Which events back a fact.
-pub struct Ref { pub session_id: str, pub from_seq: i64, pub to_seq: i64 }
-
-priv fn decode_refs(v: std.json.Value) -> Vec<Ref> fails { bm.Error } {
-    bm.ensure(v.is_array(), "refs must be a list")?
-    let out: Vec<Ref> = []
-    for i in 0..v.len() {
-        if v.at_view(i) is .Some(r) {
-            let .Some(from) = bm.json.want_int(r, "from_seq")? else { fail bm.refused("missing field `from_seq`") }
-            let .Some(to) = bm.json.want_int(r, "to_seq")? else { fail bm.refused("missing field `to_seq`") }
-            out.push(Ref { session_id: bm.json.need_str(r, "session_id")?, from_seq: from, to_seq: to })
-        }
-    }
-    out
-}
-
-pub struct NewFact { pub scope: str, pub key: str, pub value: str, pub refs: Vec<Ref>, pub ttl_seconds: Option<i64> = .None }
-
-pub fn NewFact.decode(a: std.json.Value) -> NewFact fails { bm.Error } {
-    let .Some(refs) = bm.json.at(a, "refs") else { fail bm.refused("missing field `refs`") }
-    NewFact {
-        scope: bm.json.need_str(a, "scope")?, key: bm.json.need_str(a, "key")?, value: bm.json.need_str(a, "value")?,
-        refs: decode_refs(refs)?, ttl_seconds: bm.json.want_int(a, "ttl_seconds")?,
-    }
-}
-
 priv const FACT: str = "SELECT id,scope,key,value,refs_json,evidence_at,expires_at,access_count FROM hot_cache"
 
 /// A `FACT` row as `cache_get` returns it.
 priv fn fact_json(row: Vec<bm.sqlite.Val>) -> std.json.Value fails { bm.Error } {
     let refs: Vec<std.json.Value> = []
-    for r in decode_refs(bm.json.parse(row[4].as_text())?)? {
+    for r in bm.cache.decode_refs(bm.json.parse(row[4].as_text())?)? {
         refs.push(bm.json.obj([("session_id", bm.json.s(r.session_id)), ("from_seq", bm.json.int(r.from_seq)), ("to_seq", bm.json.int(r.to_seq))]))
     }
     let seen = row[7].as_int()
@@ -488,30 +487,13 @@ priv fn fact_json(row: Vec<bm.sqlite.Val>) -> std.json.Value fails { bm.Error } 
     ])
 }
 
-/// Where a page of facts starts: just after this one in (pinned, evidence, id) order.
-@derive(Copy)
-priv struct Cursor { pinned: i64, evidence_at: i64, id: i64 }
-
-priv fn Cursor.decode(text: str) -> Cursor fails { bm.Error } {
-    let parts = std.text.split(text, ":")
-    if parts.len() == 3 && (parts[0] == "0" || parts[0] == "1") {
-        let evidence: Option<i64> = try std.num.parse_i64(parts[1])
-        let id: Option<i64> = try std.num.parse_i64(parts[2])
-        if evidence is .Some(at) && id is .Some(n) && n > 0 {
-            return Cursor { pinned: if parts[0] == "1" { 1 } else { 0 }, evidence_at: at, id: n }
-        }
-    }
-    fail bm.refused("invalid cache cursor")
-}
-
 /// One page of live facts, pinned ones first. A fact too large for any page is counted and left out.
-priv fn cache_page(d: bm.sqlite.Conn, a: std.json.Value) -> std.json.Value needs { bm.sqlite.Lib, std.sys.Clock } fails { bm.Error } {
+priv fn cache_page(d: bm.sqlite.Conn, a: std.json.Value, now: i64) -> std.json.Value needs { bm.sqlite.Lib } fails { bm.Error } {
     let project = bm.json.want_opt_str(a, "project")?
-    let scope = bm.json.want_opt_str(a, "scope")? ?? (if project is .Some(p) { "project:$p" } else { "global" })
-    let max: i64 = 9_223_372_036_854_775_807
-    let start = if bm.json.want_opt_str(a, "cursor")? is .Some(c) { Cursor.decode(c)? } else { Cursor { pinned: 2, evidence_at: max, id: max } }
-    let limit = std.num.clamp(bm.json.want_uint(a, "limit")? ?? 10, 1, 50)
-    let now = bm.now_ms()
+    let given_scope = bm.json.want_opt_str(a, "scope")?
+    let scope = bm.cache.page_scope(project, given_scope)
+    let start = if bm.json.want_opt_str(a, "cursor")? is .Some(c) { bm.cache.Cursor.decode(c)? } else { bm.cache.Cursor.initial() }
+    let limit = bm.cache.clamp_limit(bm.json.want_uint(a, "limit")?)
     let found = d.rows("SELECT source='agent' AS pinned, evidence_at, id,
                         length(CAST(scope||key||value||refs_json AS BLOB))
                  FROM hot_cache WHERE scope IN ('global',?1) AND invalidated_at IS NULL
@@ -524,13 +506,10 @@ priv fn cache_page(d: bm.sqlite.Conn, a: std.json.Value) -> std.json.Value needs
     ])?
     let entries: Vec<std.json.Value> = []
     let ids: Vec<i64> = []
-    let skipped: i64 = 0
-    let bytes: u64 = 0
-    let examined: u64 = 0
+    let plan = bm.cache.page_plan(limit, PAYLOAD_BYTES)
     let last: Option<str> = .None
-    let more = false
     for row in found {
-        if examined == limit { more = true; break }
+        if bm.cache.PagePlan.exhausted(plan) { bm.cache.PagePlan.stop(mut plan); break }
         let size: u64 = PAYLOAD_BYTES + 1
         let entry = bm.json.null()
         if row[3].as_int() <= PAYLOAD_BYTES.to_i64() {
@@ -539,16 +518,19 @@ priv fn cache_page(d: bm.sqlite.Conn, a: std.json.Value) -> std.json.Value needs
                 size = bm.json.text(entry).len() + 1
             }
         }
-        if size > PAYLOAD_BYTES { skipped += 1 }
-        else if bytes + size > PAYLOAD_BYTES { more = true; break }
-        else {
-            bytes += size
-            ids.push(row[2].as_int())
-            entries.push(move entry)
+        let cursor = bm.cache.Cursor { pinned: row[0].as_int(), evidence_at: row[1].as_int(), id: row[2].as_int() }
+        match bm.cache.PagePlan.consider(mut plan, size) {
+            .Take => {
+                ids.push(row[2].as_int())
+                entries.push(move entry)
+                last = .Some(bm.cache.Cursor.encode(cursor))
+            },
+            .Skip => { last = .Some(bm.cache.Cursor.encode(cursor)) },
+            .Stop => { break },
         }
-        examined += 1
-        last = .Some("${row[0].as_int()}:${row[1].as_int()}:${row[2].as_int()}")
     }
+    bm.invariant(plan.taken == ids.len() && entries.len() == ids.len(), "page take count mismatch")?
+    bm.invariant(plan.bytes <= PAYLOAD_BYTES && plan.taken <= limit, "page budget invariant violated")?
     if !ids.is_empty() {
         d.write() {
             for id in ids {
@@ -558,9 +540,9 @@ priv fn cache_page(d: bm.sqlite.Conn, a: std.json.Value) -> std.json.Value needs
     }
     bm.json.obj([
         ("entries", bm.json.list(move entries)),
-        ("truncated", bm.json.bool(more || skipped > 0)),
-        ("next_cursor", if more { bm.json.opt_str(last) } else { bm.json.null() }),
-        ("skipped_oversized", bm.json.int(skipped)),
+        ("truncated", bm.json.bool(plan.more || plan.skipped > 0)),
+        ("next_cursor", if plan.more { bm.json.opt_str(last) } else { bm.json.null() }),
+        ("skipped_oversized", bm.json.int(plan.skipped)),
     ])
 }
 
@@ -569,9 +551,12 @@ pub struct Sample { pub at: i64, pub facts: Vec<bm.Fact> }
 
 /// The facts an agent starts with, best first, in at most `max_chars` characters.
 pub fn sample_l0(path: str, project: str, max_chars: u64) -> Sample needs { Store } fails { bm.Error } {
+    sample_l0_at(path, project, max_chars, bm.now_ms())?
+}
+
+pub fn sample_l0_at(path: str, project: str, max_chars: u64, now: i64) -> Sample needs { Store } fails { bm.Error } {
     let scope: str = if project.is_empty() { "global" } else { "project:$project" }
     with(path) { d =>
-        let now = bm.now_ms()
         let out: Vec<bm.Fact> = []
         let left = max_chars
         let st = d.prepare("$FACT
@@ -584,7 +569,7 @@ pub fn sample_l0(path: str, project: str, max_chars: u64) -> Sample needs { Stor
         while left > 0 && st.next()? {
             let row = st.row()
             let refs: Vec<str> = []
-            for r in decode_refs(bm.json.parse(row[4].as_text())?)? { refs.push("${r.session_id}:${r.from_seq}-${r.to_seq}") }
+            for r in bm.cache.decode_refs(bm.json.parse(row[4].as_text())?)? { refs.push("${r.session_id}:${r.from_seq}-${r.to_seq}") }
             let line = "${row[1].as_text()} / ${row[2].as_text()}${on_day(row[5].as_int())}: ${row[3].as_text()} [${std.text.join(refs, ", ")}]\n"
             let size = bm.count_chars(line)
             if size <= left {
@@ -592,6 +577,7 @@ pub fn sample_l0(path: str, project: str, max_chars: u64) -> Sample needs { Stor
                 out.push(bm.Fact { text: move line, expires_at: row[6].as_opt_int() })
             }
         }
+        bm.ensure(out.len() <= 256, "too many startup facts")?
         Sample { at: now, facts: out }
     }?
 }
@@ -603,15 +589,19 @@ priv fn on_day(ms: i64) -> str {
 }
 
 /// Replaces the live fact under `scope` and `key`. Runs inside the caller's transaction.
-pub fn set_cache(d: bm.sqlite.Conn, p: NewFact, source: str) -> i64 needs { bm.sqlite.Lib, std.sys.Clock } fails { bm.Error } {
-    bm.ensure(p.scope == "global" || (p.scope.starts_with("project:") && p.scope.len() > 8), "invalid scope")?
-    bm.ensure(!p.refs.is_empty() && !std.text.trim(p.key).is_empty() && !std.text.trim(p.value).is_empty(), "key, value and refs required")?
-    let now = bm.now_ms()
+pub fn set_cache(d: bm.sqlite.Conn, p: bm.cache.NewFact, source: str) -> i64 needs { bm.sqlite.Lib, std.sys.Clock } fails { bm.Error } {
+    set_cache_at(d, p, source, bm.now_ms())?
+}
+
+pub fn set_cache_at(d: bm.sqlite.Conn, p: bm.cache.NewFact, source: str, now: i64) -> i64 needs { bm.sqlite.Lib } fails { bm.Error } {
+    let expires = bm.cache.validate_fact(p, now)?
+    bm.ensure(bm.redact.scrub(p.scope).is_none() && bm.redact.scrub(p.key).is_none(), "secret in cache identifier")?
+    let value = bm.redact.clean(p.value)
+    bm.ensure(!bm.text.is_blank(value), "value required")?
     let evidence: Option<i64> = .None
     let refs: Vec<str> = []
     for r in p.refs {
-        bm.ensure(r.from_seq > 0 && r.to_seq >= r.from_seq, "invalid citation range")?
-        let .Some(row) = d.first("SELECT count(*), max(ts_ms) FROM events WHERE session_id=? AND seq BETWEEN ? AND ?", [bm.sqlite.text(r.session_id), bm.sqlite.int(r.from_seq), bm.sqlite.int(r.to_seq)])? else { fail bm.refused("query returned no rows") }
+        let .Some(row) = d.first("SELECT count(*), max(ts_ms) FROM events WHERE session_id=? AND seq BETWEEN ? AND ?", [bm.sqlite.text(r.session_id), bm.sqlite.int(r.from_seq), bm.sqlite.int(r.to_seq)])? else { fail bm.internal("query returned no rows") }
         bm.ensure(row[0].as_int() == r.to_seq - r.from_seq + 1, "citation must refer to existing events")?
         if row[1].as_opt_int() is .Some(t) {
             let at = std.num.min(t, now)
@@ -619,15 +609,9 @@ pub fn set_cache(d: bm.sqlite.Conn, p: NewFact, source: str) -> i64 needs { bm.s
         }
         refs.push("{\"session_id\":${bm.json.text(bm.json.s(r.session_id))},\"from_seq\":${r.from_seq},\"to_seq\":${r.to_seq}}")
     }
-    let expires: Option<i64> = .None
-    if p.ttl_seconds is .Some(s) {
-        bm.ensure(s >= 0, "negative TTL")?
-        bm.ensure(s <= (9_223_372_036_854_775_807 - now) / 1000, "TTL overflow")?
-        expires = .Some(now + s * 1000)
-    }
     let _ = d.run("UPDATE hot_cache SET invalidated_at=?1,invalidation_reason='superseded' WHERE scope=?2 AND key=?3 AND invalidated_at IS NULL", [bm.sqlite.int(now), bm.sqlite.text(p.scope), bm.sqlite.text(p.key)])?
     let _ = d.run("INSERT INTO hot_cache(scope,key,value,refs_json,last_accessed_at,created_at,updated_at,evidence_at,expires_at,source) VALUES(?1,?2,?3,?4,?5,?5,?5,?6,?7,?8)", [
-        bm.sqlite.text(p.scope), bm.sqlite.text(p.key), bm.sqlite.text(p.value), bm.sqlite.text("[${std.text.join(refs, ",")}]"), bm.sqlite.int(now),
+        bm.sqlite.text(p.scope), bm.sqlite.text(p.key), bm.sqlite.text(value), bm.sqlite.text("[${std.text.join(refs, ",")}]"), bm.sqlite.int(now),
         bm.sqlite.int(evidence ?? now), bm.sqlite.opt_int(expires), bm.sqlite.text(source),
     ])?
     d.last_rowid()
@@ -635,18 +619,24 @@ pub fn set_cache(d: bm.sqlite.Conn, p: NewFact, source: str) -> i64 needs { bm.s
 
 /// Retires the live fact under `scope` and `key`. Answers how many there were.
 pub fn invalidate(d: bm.sqlite.Conn, scope: str, key: str, event: Option<i64>, reason: str) -> i64 needs { bm.sqlite.Lib, std.sys.Clock } fails { bm.Error } {
-    d.run("UPDATE hot_cache SET invalidated_at=?1,invalidated_by_event_id=?2,invalidation_reason=?3 WHERE scope=?4 AND key=?5 AND invalidated_at IS NULL", [bm.sqlite.int(bm.now_ms()), bm.sqlite.opt_int(event), bm.sqlite.text(reason), bm.sqlite.text(scope), bm.sqlite.text(key)])?
+    invalidate_at(d, scope, key, event, reason, bm.now_ms())?
+}
+
+pub fn invalidate_at(d: bm.sqlite.Conn, scope: str, key: str, event: Option<i64>, reason: str, now: i64) -> i64 needs { bm.sqlite.Lib } fails { bm.Error } {
+    bm.ensure(bm.cache.valid_scope(scope) && !bm.text.is_blank(key), "invalid scope or key")?
+    let clean_reason = bm.redact.clean(reason)
+    d.run("UPDATE hot_cache SET invalidated_at=?1,invalidated_by_event_id=?2,invalidation_reason=?3 WHERE scope=?4 AND key=?5 AND invalidated_at IS NULL", [bm.sqlite.int(now), bm.sqlite.opt_int(event), bm.sqlite.text(clean_reason), bm.sqlite.text(scope), bm.sqlite.text(key)])?
 }
 
 // ---- search
 
-priv const EVENTS: str = "SELECT e.session_id,e.seq,e.event_type,e.role,e.ts_ms,s.agent,s.project,s.host,snippet(events_fts,0,'[',']','…',24) snippet,events_fts.rank rank FROM events_fts JOIN events e ON e.id=events_fts.rowid JOIN sessions s USING(session_id) WHERE events_fts MATCH ?1 AND (?2 IS NULL OR s.project=?2) AND (?3 IS NULL OR s.agent=?3) AND (?4 IS NULL OR s.host=?4) AND (?5 IS NULL OR e.ts_ms>=?5) AND (?6 IS NULL OR e.ts_ms<=?6) ORDER BY events_fts.rank LIMIT ?7"
+priv const EVENTS: str = "SELECT e.session_id,e.seq,e.event_type,e.role,e.ts_ms,s.agent,s.project,s.host,snippet(events_fts,0,'[',']','…',24) snippet,events_fts.rank rank FROM events_fts JOIN events e ON e.id=events_fts.rowid JOIN sessions s USING(session_id) WHERE events_fts MATCH ?1 AND (?2 IS NULL OR s.project=?2) AND (?3 IS NULL OR s.agent=?3) AND (?4 IS NULL OR s.host=?4) AND (?5 IS NULL OR e.ts_ms>=?5) AND (?6 IS NULL OR e.ts_ms<=?6) ORDER BY events_fts.rank,e.id LIMIT ?7"
 /// `EVENTS` without filters: finds the best rows and then reads only those. The first `+` stops
 /// SQLite from sorting all matches in memory. The second goes through the matches once more: to look
 /// each row up would expand a prefix again every time.
-priv const BEST: str = "WITH best AS MATERIALIZED (SELECT rowid AS id,rank AS score FROM events_fts WHERE events_fts MATCH ?1 ORDER BY +rank LIMIT ?2) SELECT e.session_id,e.seq,e.event_type,e.role,e.ts_ms,s.agent,s.project,s.host,snippet(events_fts,0,'[',']','…',24) snippet,best.score rank FROM events_fts CROSS JOIN best ON best.id=+events_fts.rowid CROSS JOIN events e ON e.id=best.id CROSS JOIN sessions s USING(session_id) WHERE events_fts MATCH ?1 ORDER BY best.score"
-priv const EPISODES: str = "SELECT e.*,s.agent,s.project,s.host,snippet(episodes_fts,-1,'[',']','…',24) snippet,episodes_fts.rank rank FROM episodes_fts JOIN episodes e ON e.id=episodes_fts.rowid JOIN sessions s USING(session_id) WHERE episodes_fts MATCH ?1 AND (?2 IS NULL OR s.project=?2) AND (?3 IS NULL OR s.agent=?3) AND (?4 IS NULL OR s.host=?4) AND (?5 IS NULL OR s.last_event_at>=?5) AND (?6 IS NULL OR s.started_at<=?6) ORDER BY episodes_fts.rank LIMIT ?7"
-priv const SESSIONS: str = "SELECT s.*,snippet(sessions_fts,-1,'[',']','…',24) snippet,sessions_fts.rank rank FROM sessions_fts JOIN sessions s ON s.rowid=sessions_fts.rowid WHERE sessions_fts MATCH ?1 AND (?2 IS NULL OR s.project=?2) AND (?3 IS NULL OR s.agent=?3) AND (?4 IS NULL OR s.host=?4) AND (?5 IS NULL OR s.last_event_at>=?5) AND (?6 IS NULL OR s.started_at<=?6) ORDER BY sessions_fts.rank LIMIT ?7"
+priv const BEST: str = "WITH best AS MATERIALIZED (SELECT rowid AS id,rank AS score FROM events_fts WHERE events_fts MATCH ?1 ORDER BY +rank,+rowid LIMIT ?2) SELECT e.session_id,e.seq,e.event_type,e.role,e.ts_ms,s.agent,s.project,s.host,snippet(events_fts,0,'[',']','…',24) snippet,best.score rank FROM events_fts CROSS JOIN best ON best.id=+events_fts.rowid CROSS JOIN events e ON e.id=best.id CROSS JOIN sessions s USING(session_id) WHERE events_fts MATCH ?1 ORDER BY best.score,best.id"
+priv const EPISODES: str = "SELECT e.*,s.agent,s.project,s.host,snippet(episodes_fts,-1,'[',']','…',24) snippet,episodes_fts.rank rank FROM episodes_fts JOIN episodes e ON e.id=episodes_fts.rowid JOIN sessions s USING(session_id) WHERE episodes_fts MATCH ?1 AND (?2 IS NULL OR s.project=?2) AND (?3 IS NULL OR s.agent=?3) AND (?4 IS NULL OR s.host=?4) AND (?5 IS NULL OR s.last_event_at>=?5) AND (?6 IS NULL OR s.started_at<=?6) ORDER BY episodes_fts.rank,e.id LIMIT ?7"
+priv const SESSIONS: str = "SELECT s.*,snippet(sessions_fts,-1,'[',']','…',24) snippet,sessions_fts.rank rank FROM sessions_fts JOIN sessions s ON s.rowid=sessions_fts.rowid WHERE sessions_fts MATCH ?1 AND (?2 IS NULL OR s.project=?2) AND (?3 IS NULL OR s.agent=?3) AND (?4 IS NULL OR s.host=?4) AND (?5 IS NULL OR s.last_event_at>=?5) AND (?6 IS NULL OR s.started_at<=?6) ORDER BY sessions_fts.rank,s.session_id LIMIT ?7"
 
 priv fn search(d: bm.sqlite.Conn, a: std.json.Value) -> std.json.Value needs { bm.sqlite.Lib } fails { bm.Error } {
     let asked = bm.json.need_str(a, "query")?
@@ -665,14 +655,14 @@ priv fn search(d: bm.sqlite.Conn, a: std.json.Value) -> std.json.Value needs { b
         args = [args[0].clone(), args[6].clone()]
     }
     let hits: Vec<std.json.Value> = try { d.objects(sql, args)? } catch {
-        // Not valid search syntax, so look for its words instead.
-        _ => {
+        e => if e.fault is .Sqlite { code } && code == 1 {
+            // Not valid search syntax, so look for its words instead.
             let words = letters_and_digits(asked, 64)
             if words.is_empty() { [] } else {
                 args[0] = bm.sqlite.text("\"${std.text.join(words, "\" \"")}\"")
                 d.objects(sql, args)?
             }
-        },
+        } else { fail e },
     }
     if hits.is_empty() && question_terms(asked) is .Some(terms) {
         args[0] = bm.sqlite.text(terms)
@@ -733,12 +723,17 @@ priv fn question_terms(asked: str) -> Option<str> {
 // ---- a caller's own SQL
 
 const QUERY_BYTES: u64 = 65_536
-const QUERY_NS: u64 = 2_000_000_000
+/// Deterministic SQLite VM work budget for a caller's query, in progress-handler steps.
+const QUERY_STEPS: u64 = 2_000
 
-/// Runs one read-only statement on its own connection, within fixed limits on time, rows and bytes.
-priv fn query(path: str, sql: str, limit: u64) -> std.json.Value needs { Store } fails { bm.Error } {
+/// Runs one read-only statement on its own connection, within fixed limits on work, rows and bytes.
+priv fn query(path: str, now: i64, sql: str, limit: u64) -> std.json.Value needs { bm.sqlite.Lib } fails { bm.Error } {
     let d = bm.sqlite.Conn.open(path, .ReadOnly, 250)?
-    let guard = try { d.guard(std.sys.Clock.now() + QUERY_NS)? } catch { e => { d.close(); fail e } }
+    // Shadow the persistent view with this request's clock, before locking the connection.
+    try {
+        d.script("CREATE TEMP VIEW active_hot_cache AS SELECT * FROM main.active_hot_cache WHERE expires_at IS NULL OR expires_at > $now")?
+    } catch { e => { d.close(); fail e } }
+    let guard = try { d.guard(QUERY_STEPS)? } catch { e => { d.close(); fail e } }
     let done: Result<std.json.Value, bm.Error> = try bounded(d, guard, sql, std.num.min(limit, 1000))
     d.close()
     guard.close()
@@ -746,8 +741,9 @@ priv fn query(path: str, sql: str, limit: u64) -> std.json.Value needs { Store }
         .Ok(reply) => move reply,
         .Err(e) => {
             if e.fault is .Sqlite { code } && code == bm.sqlite.INTERRUPTED {
-                fail bm.refused("query interrupted at 2s. Filter events by ts_ms or session_id, query event_usage for tokens and cost, or inspect EXPLAIN QUERY PLAN and bm status dimensions_index")
+                fail bm.refused("query interrupted at its work limit. Filter events by ts_ms or session_id, query event_usage for tokens and cost, or inspect EXPLAIN QUERY PLAN and bm status dimensions_index")
             }
+            if e.fault is .Sqlite { code } && (code == 1 || code == 23) { fail bm.refused(e.msg) }
             fail e
         }
     }

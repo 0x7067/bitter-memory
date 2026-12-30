@@ -1,34 +1,46 @@
 /// The MCP server agents talk to: one JSON message per line on standard input and output.
 namespace bm.mcp
 
+priv const MAX_LINE_BYTES: u64 = 4_194_304
 priv const REVISIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 priv const GUIDE: str = "Use the injected L0 context or a targeted cache_get lookup for durable facts. Use sessions_resume for project handoffs. Search sessions or episodes for historical pointers, read verbatim events, and cite L2 sequence ranges when updating memory."
 
 /// Answers until standard input ends.
 pub fn run(c: bm.Client) needs { bm.Host } fails { bm.Error } {
     let input = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let oversized = false
     loop {
-        // Every complete line first, then more input.
-        let done: u64 = 0
-        loop {
-            let bytes: [u8] = input
-            let end = done
-            while end < bytes.len && bytes[end] != '\n' { end += 1 }
-            if end == bytes.len { break }
-            let line = std.text.from_utf8_lossy(bytes[done..end])
-            done = end + 1
-            answer(c, line)?
-        }
-        input.consume(done)
+        input.clear()
         let n = try { std.sys.Stdio.read_in(mut input)? } catch { e => fail bm.Error.io(e) }
         if n == 0 { break }
+        let bytes: [u8] = input
+        let start: u64 = 0
+        while start < bytes.len {
+            let end = start
+            while end < bytes.len && bytes[end] != '\n' { end += 1 }
+            // Discard an oversized frame through its newline, preserving subsequent requests.
+            assert line.len() <= MAX_LINE_BYTES
+            if end - start > MAX_LINE_BYTES - line.len() { oversized = true }
+            if !oversized { line.push_bytes(bytes[start..end]) }
+            if end == bytes.len { break }
+            answer(c, line, oversized)?
+            line.clear()
+            oversized = false
+            start = end + 1
+        }
     }
-    if !input.is_empty() { answer(c, std.text.from_utf8_lossy(input))? }
+    if oversized || !line.is_empty() { answer(c, line, oversized)? }
 }
 
-priv fn answer(c: bm.Client, line: str) needs { bm.Host } fails { bm.Error } {
-    let v: Option<std.json.Value> = try bm.json.parse(line)
-    let reply = if v is .Some(message) { handle(c, message) } else { Option.Some(refusal(bm.json.null(), -32700, "Parse error")) }
+priv fn answer(c: bm.Client, line: [u8], oversized: bool) needs { bm.Host } fails { bm.Error } {
+    assert line.len <= MAX_LINE_BYTES
+    let reply = if oversized {
+        Option.Some(refusal(bm.json.null(), -32600, "MCP request exceeds $MAX_LINE_BYTES bytes"))
+    } else {
+        let v: Option<std.json.Value> = try bm.json.parse_bytes(line)
+        if v is .Some(message) { handle(c, message) } else { Option.Some(refusal(bm.json.null(), -32700, "Parse error")) }
+    }
     if reply is .Some(r) {
         try { std.sys.Stdio.write_out("${bm.json.text(r)}\n")? } catch { e => fail bm.Error.io(e) }
     }

@@ -1,6 +1,9 @@
 /// Imports OpenCode's database, in its old and new layouts.
 namespace bm.opencode
 
+/// Largest single OpenCode row read; refuse before copying any cells or advancing the checkpoint.
+const MAX_ROW_BYTES: u64 = 4_194_304
+
 pub fn collect(c: bm.Client, path: str, marks: str, limit: u64, dry: bool) -> u64 needs { bm.backfill.Import } fails { bm.Error } {
     let d = bm.sqlite.Conn.open(path, .ReadOnly, 5000)?
     defer d.close()
@@ -43,9 +46,9 @@ priv const OLD: str = "SELECT t.ts,t.k,t.data,t.session_id,s.directory,s.title,t
 
 /// Rows are read in the order they changed, so an edited message comes round again.
 priv fn rows(c: bm.Client, d: bm.sqlite.Conn, key: str, sql: str, new: bool, marks: str, limit: u64, dry: bool) -> u64 needs { bm.backfill.Import } fails { bm.Error } {
-    let marks = bm.backfill.marks(marks, dry)?
-    defer marks.close()
-    let mark = marks.get(key)? ?? bm.backfill.Mark {}
+    let progress = bm.backfill.marks(marks, dry)?
+    defer progress.close()
+    let mark = progress.get(key) ?? bm.backfill.Mark {}
     let st = d.prepare(sql)?
     defer st.close()
     st.bind([bm.sqlite.int(mark.row_ts), bm.sqlite.text(mark.row_key), bm.sqlite.uint(std.num.min(limit, 9_223_372_036_854_775_807))])?
@@ -53,24 +56,24 @@ priv fn rows(c: bm.Client, d: bm.sqlite.Conn, key: str, sql: str, new: bool, mar
     let batch = bm.Batch {}
     let bytes: u64 = 0
     while st.next()? {
-        let row = st.row()
+        let row = st.row_bounded(MAX_ROW_BYTES)?
         mark.row_ts = row[0].as_int()
         mark.row_key = row[1].as_text()
-        bytes += row[2].as_text().len()
+        bytes += st.row_bytes()
         read_row(c, row, new, mut batch)?
         count += 1
-        if batch.events.len() >= 64 || bytes >= 1_048_576 {
+        if batch.events.len() >= bm.backfill.BATCH_LINES || bytes >= bm.backfill.BATCH_BYTES {
             let full = std.mem.replace(mut batch, bm.Batch {})
             if !dry {
                 c.spool(move full)?
-                marks.put(key, mark)?
+                progress.put(key, mark)?
             }
             bytes = 0
         }
     }
-    if !dry && !batch.events.is_empty() {
+    if !dry && !batch.is_empty() {
         c.spool(move batch)?
-        marks.put(key, mark)?
+        progress.put(key, mark)?
     }
     count
 }

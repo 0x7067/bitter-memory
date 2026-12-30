@@ -2,6 +2,10 @@
 /// startup facts, so it never waits on the server unless there is no snapshot yet.
 namespace bm.hooks
 
+/// One hook can produce two events, each with a copy of the whole JSON call.
+pub const MAX_METADATA_BYTES: u64 = 4_194_304
+priv const MAX_HOOK_EVENTS: u64 = 2
+
 pub const AGENTS: [str; 6] = ["claude", "codex", "antigravity", "grok", "cursor", "devin"]
 pub const EVENTS: [str; 4] = ["session-start", "user-prompt", "stop", "post-tool"]
 
@@ -54,7 +58,7 @@ pub fn run(c: bm.Client, agent: str, event: str, v: std.json.Value) -> Option<st
     if event == "session-start" {
         if !id.is_empty() { c.spool(bm.Batch { sessions: [move session] })? }
         if is_worker(v, transcript) {
-            let _ = try c.kick(.None)
+            kick(c, .None)
             return .None
         }
         let text = startup_facts(c, project)
@@ -73,6 +77,7 @@ pub fn run(c: bm.Client, agent: str, event: str, v: std.json.Value) -> Option<st
     let make = Maker { id: id.clone(), tool, now, key }
     // Every event keeps the whole call as its metadata.
     let whole = bm.json.text(v)
+    if whole.len() > MAX_METADATA_BYTES { fail bm.oversized("hook metadata exceeds $MAX_METADATA_BYTES bytes") }
     match event {
         "user-prompt" => events.push(make.event("user_message", "user", pick(v, ["prompt", "user_prompt", "message"]) ?? v)),
         "post-tool" => {
@@ -96,6 +101,7 @@ pub fn run(c: bm.Client, agent: str, event: str, v: std.json.Value) -> Option<st
         }
         _ => fail bm.refused("unknown hook event"),
     }
+    assert !events.is_empty() && events.len() <= MAX_HOOK_EVENTS
     c.spool(bm.Batch { sessions: [move session], events }, .Some(whole))?
     c.kick(.None)?
     .None
@@ -115,18 +121,23 @@ priv fn Maker.event(m: Maker, kind: str, role: str, data: std.json.Value) -> bm.
     }
 }
 
+/// A failed background launch must not prevent returning startup facts.
+priv fn kick(c: bm.Client, project: Option<str>) needs { bm.Host } {
+    try { c.kick(project)? } catch { e => bm.warn(e.msg) }
+}
+
 priv fn startup_facts(c: bm.Client, project: str) -> str needs { bm.Host } {
     if std.sys.Env.var("BM_SYNC_L0") == .Some("1") {
         // One deadline covers both: the facts first, then as much of the backlog as time allows.
         let until = std.sys.Clock.now() + c.config.timeout_ms() * 1_000_000
         let text = c.cached_l0(project)
-        let _ = try c.flush(false, .Some(until))
+        try { let _ = c.flush(false, .Some(until))? } catch { e => bm.warn("startup flush failed: ${e.msg}") }
         return text
     }
     if c.read_snapshot(project) is .Some(last) {
-        let _ = try c.kick(if last.fresh { .None } else { .Some(project.clone()) })
+        kick(c, if last.fresh { .None } else { .Some(project.clone()) })
         return last.text.clone()
     }
-    let _ = try c.kick(.None)
+    kick(c, .None)
     c.cached_l0(project)
 }

@@ -8,6 +8,20 @@ pub bundle Work = { bm.db.Store, bm.web.Ways, std.sys.Stdio }
 const SCOPE_LIMIT: u64 = 8
 const TTL_SECS: i64 = 90 * 24 * 60 * 60
 const WINDOW_EVENTS: u64 = 32
+const EXCERPT_CHARS: u64 = 12_000
+const TOOL_CHARS: u64 = 256
+const EVIDENCE_FACTS: u64 = 16
+const EVIDENCE_BYTES: u64 = 2048
+const TOPIC_BYTES: u64 = 1024
+const SUMMARY_BYTES: u64 = 32_768
+const MAX_MEMBERS: u64 = 128
+const NAME_BYTES: u64 = 2048
+const FACT_BYTES: u64 = 512
+const REPLY_BYTES: u64 = 1_048_576
+const REQUEST_BYTES: u64 = 8_388_608
+const MAX_SESSIONS: u64 = 1000
+const MAX_PINS: u64 = 4096
+const MAX_FLAGS: u64 = 4096
 const REPLY_MS: u64 = 90_000
 
 /// Claude and Codex system notes are transcript bookkeeping: attachments, token counts, request
@@ -42,23 +56,36 @@ priv fn members(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { bm.E
     let out: Vec<std.json.Value> = []
     if bm.json.at(v, key) is .Some(all) {
         bm.ensure(all.is_array(), "`$key` must be a list")?
+        bm.ensure(all.len() <= MAX_MEMBERS, "too many entries in `$key`")?
         for i in 0..all.len() { if all.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
     }
     out
 }
 
+priv fn clean_field(text: str, limit: u64) -> str fails { bm.Error } {
+    if text.len() > limit { fail bm.oversized("summary field too long") }
+    let clean = bm.redact.clean(text)
+    if clean.len() > limit { fail bm.oversized("redacted summary field too long") }
+    clean
+}
+
 priv fn names(v: std.json.Value, key: str) -> std.json.Value fails { bm.Error } {
     let all = members(v, key)?
-    for x in all { bm.ensure(x.as_str().is_some(), "`$key` must hold strings")? }
-    bm.json.list(move all)
+    let out: Vec<std.json.Value> = []
+    for x in all {
+        let .Some(t) = x.as_str() else { fail bm.refused("`$key` must hold strings") }
+        out.push(bm.json.s(clean_field(t, NAME_BYTES)?))
+    }
+    bm.json.list(move out)
 }
 
 fn Derived.decode(v: std.json.Value) -> Derived fails { bm.Error } {
     let .Some(e) = bm.json.at(v, "episode") else { fail bm.refused("missing field `episode`") }
     Derived {
-        topic: bm.json.need_str(e, "topic")?, summary: bm.json.need_str(e, "summary")?,
+        topic: clean_field(bm.json.need_str(e, "topic")?, TOPIC_BYTES)?,
+        summary: clean_field(bm.json.need_str(e, "summary")?, SUMMARY_BYTES)?,
         entities: names(e, "entities")?, files: names(e, "files")?, decisions: names(e, "decisions")?,
-        session_summary: bm.json.want_str(v, "session_summary", "")?,
+        session_summary: clean_field(bm.json.want_str(v, "session_summary", "")?, SUMMARY_BYTES)?,
         facts: members(v, "facts")?, contradictions: members(v, "contradictions")?,
     }
 }
@@ -76,9 +103,28 @@ struct Window {
     facts: Vec<std.json.Value>
 }
 
+/// A partial window includes trailing bookkeeping. A full one cannot assume it saw the end.
+fn window_range(through: i64, end: i64, events: Vec<std.json.Value>) -> (i64, i64) fails { bm.Error } {
+    bm.ensure(through >= 0 && through < end && !events.is_empty() && events.len() <= WINDOW_EVENTS, "invalid window")?
+    let last = through
+    for event in events {
+        let seq = bm.json.int_at(event, "seq") ?? 0
+        bm.ensure(seq > last && seq <= end, "invalid event sequence")?
+        last = seq
+    }
+    let first = bm.json.int_at(events[0], "seq") ?? 0
+    if events.len() < WINDOW_EVENTS { last = end }
+    assert through < first && first <= last && last <= end
+    (first, last)
+}
+
 /// The next stretch of `id` to summarize. A stretch that holds only bookkeeping is marked as done
 /// without spending a model call.
 fn window(path: str, id: str) -> Option<Window> needs { bm.db.Store } fails { bm.Error } {
+    window_at(path, id, bm.now_ms())?
+}
+
+fn window_at(path: str, id: str, ts: i64) -> Option<Window> needs { bm.db.Store } fails { bm.Error } {
     bm.db.with(path) { d =>
         let key = bm.sqlite.text(id)
         let .Some(row) = d.first("SELECT summary_through_seq,project,summary FROM sessions WHERE session_id=?", [key.clone()])? else { fail bm.refused("session not found") }
@@ -87,17 +133,17 @@ fn window(path: str, id: str) -> Option<Window> needs { bm.db.Store } fails { bm
         // Fix the end first, so events arriving meanwhile wait for the next window.
         let end = d.value("SELECT coalesce(max(seq),0) FROM events WHERE session_id=?", [key.clone()])?.as_int()
         if end <= through { return .None }
-        let events = d.objects("SELECT seq,id,ts_ms,event_type,tool_name,substr(content,1,12000) content,length(content)>12000 excerpt FROM events WHERE session_id=? AND seq>? AND seq<=? AND $USEFUL ORDER BY seq LIMIT $WINDOW_EVENTS", [key.clone(), bm.sqlite.int(through), bm.sqlite.int(end)])?
+        let events = d.objects("SELECT seq,id,ts_ms,event_type,substr(tool_name,1,$TOOL_CHARS) tool_name,substr(content,1,$EXCERPT_CHARS) content,length(content)>$EXCERPT_CHARS excerpt FROM events WHERE session_id=? AND seq>? AND seq<=? AND $USEFUL ORDER BY seq,id LIMIT $WINDOW_EVENTS", [key.clone(), bm.sqlite.int(through), bm.sqlite.int(end)])?
         if events.is_empty() {
             let _ = d.run("UPDATE sessions SET summary_through_seq=? WHERE session_id=? AND summary_through_seq=?", [bm.sqlite.int(end), move key, bm.sqlite.int(through)])?
             return .None
         }
-        let facts = d.objects("SELECT id,scope,key,value,evidence_at,source FROM hot_cache WHERE scope IN ('global',?1) AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?2) AND length(CAST(value AS BLOB))<=2048 ORDER BY (scope=?1 AND source='consolidator') DESC,(source='agent') DESC,evidence_at DESC,id DESC LIMIT 16", [bm.sqlite.text("project:$project"), bm.sqlite.int(bm.now_ms())])?
+        let facts = d.objects("SELECT id,scope,key,value,evidence_at,source FROM hot_cache WHERE scope IN ('global',?1) AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?2) AND length(CAST(value AS BLOB))<=$EVIDENCE_BYTES ORDER BY (scope=?1 AND source='consolidator') DESC,(source='agent') DESC,evidence_at DESC,id DESC LIMIT $EVIDENCE_FACTS", [bm.sqlite.text("project:$project"), bm.sqlite.int(ts)])?
+        assert facts.len() <= EVIDENCE_FACTS
+        let (first, last) = window_range(through, end, events)?
         .Some(Window {
-            session: id.clone(), through, project, summary: row[2].as_text(),
-            first: bm.json.int_at(events[0], "seq") ?? 0,
-            last: if events.len() < WINDOW_EVENTS { end } else { bm.json.int_at(events[events.len() - 1], "seq") ?? end },
-            events, facts,
+            session: id.clone(), through, project, summary: clean_field(row[2].as_text(), SUMMARY_BYTES)?,
+            first, last, events, facts,
         })
     }?
 }
@@ -105,17 +151,22 @@ fn window(path: str, id: str) -> Option<Window> needs { bm.db.Store } fails { bm
 /// Stores what the model made of `w`. Answers `false`, and stores nothing, when the session moved
 /// on in the meantime.
 fn apply(path: str, w: Window, r: Derived) -> bool needs { bm.db.Store } fails { bm.Error } {
+    apply_at(path, w, r, bm.now_ms())?
+}
+
+fn apply_at(path: str, w: Window, r: Derived, ts: i64) -> bool needs { bm.db.Store } fails { bm.Error } {
     // The window decides which events the episode covers, whatever range the model echoed. A blank
     // session summary keeps the previous one, so the session advances instead of retrying forever.
-    bm.ensure(!bm.text.is_blank(r.topic) && !bm.text.is_blank(r.summary), "episode must have a non-empty topic and summary")?
+    if bm.text.is_blank(r.topic) || bm.text.is_blank(r.summary) { fail bm.internal("episode must have a non-empty topic and summary") }
     let overview: str = if bm.text.is_blank(r.session_summary) { w.summary.clone() } else { r.session_summary.clone() }
     bm.db.with(path) { d =>
         d.write() {
-            let ts = bm.now_ms()
+            assert w.through < w.first && w.first <= w.last
             let changed = d.run("UPDATE sessions SET summary=?,summary_through_seq=?,updated_at=? WHERE session_id=? AND summary_through_seq=? AND project=?", [
                 bm.sqlite.text(overview), bm.sqlite.int(w.last), bm.sqlite.int(ts), bm.sqlite.text(w.session), bm.sqlite.int(w.through), bm.sqlite.text(w.project),
             ])?
             if changed == 0 { return false }
+            assert changed == 1
             let _ = d.run("INSERT INTO episodes(session_id,from_seq,to_seq,topic,summary,entities_json,files_json,decisions_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)", [
                 bm.sqlite.text(w.session), bm.sqlite.int(w.first), bm.sqlite.int(w.last), bm.sqlite.text(r.topic), bm.sqlite.text(r.summary),
                 bm.sqlite.text(bm.json.text(r.entities)), bm.sqlite.text(bm.json.text(r.files)), bm.sqlite.text(bm.json.text(r.decisions)), bm.sqlite.int(ts),
@@ -127,7 +178,7 @@ fn apply(path: str, w: Window, r: Derived) -> bool needs { bm.db.Store } fails {
     }?
 }
 
-priv fn promote(d: bm.sqlite.Conn, w: Window, r: Derived, scope: str, ts: i64) needs { bm.sqlite.Lib, std.sys.Clock } fails { bm.Error } {
+priv fn promote(d: bm.sqlite.Conn, w: Window, r: Derived, scope: str, ts: i64) needs { bm.sqlite.Lib } fails { bm.Error } {
     for i in 0..std.num.min(r.contradictions.len(), SCOPE_LIMIT) {
         if retirement(w, r.contradictions[i], ts) is .Some(x) {
             let _ = d.run("UPDATE hot_cache SET invalidated_at=?1,invalidated_by_event_id=?2,
@@ -162,7 +213,7 @@ priv fn promote(d: bm.sqlite.Conn, w: Window, r: Derived, scope: str, ts: i64) n
             bm.sqlite.text(scope), bm.sqlite.text(found.fact.key), bm.sqlite.int(ts), bm.sqlite.int(found.oldest), bm.sqlite.text(w.session), bm.sqlite.opt_int(from),
         ])?
         if protected.as_int() != 0 { continue }
-        let _ = bm.db.set_cache(d, found.fact, "consolidator")?
+        let _ = bm.db.set_cache_at(d, found.fact, "consolidator", ts)?
         inserted += 1
         if inserted == 2 { break }
     }
@@ -174,21 +225,22 @@ priv fn promote(d: bm.sqlite.Conn, w: Window, r: Derived, scope: str, ts: i64) n
                  ORDER BY evidence_at DESC, id DESC LIMIT -1 OFFSET ?3)", [bm.sqlite.int(ts), bm.sqlite.text(scope), bm.sqlite.uint(SCOPE_LIMIT)])?
 }
 
-priv struct Retirement { fact: i64, event: Option<i64>, reason: str }
+struct Retirement { fact: i64, event: Option<i64>, reason: str }
 
 /// The fact that `v`, a contradiction the model proposed, retires; `.None` unless its own evidence
 /// supports that.
-priv fn retirement(w: Window, v: std.json.Value, ts: i64) -> Option<Retirement> {
+fn retirement(w: Window, v: std.json.Value, ts: i64) -> Option<Retirement> {
     try {
         let kind = evidence_kind(v)?
         let .Some(fact) = bm.json.want_int(v, "cache_id")? else { return .None }
         let .Some(seq) = bm.json.want_int(v, "seq")? else { return .None }
-        let reason = bm.json.need_str(v, "reason")?
-        if bm.text.is_blank(reason) || reason.len() > 512 { return .None }
+        let reason = clean_field(bm.json.need_str(v, "reason")?, FACT_BYTES)?
+        if bm.text.is_blank(reason) { return .None }
         for e in w.events {
             if bm.json.int_at(e, "seq") != .Some(seq) { continue }
             for f in w.facts {
                 if bm.json.int_at(f, "id") != .Some(fact) { continue }
+                if bm.json.field(f, ["scope"]) != "project:${w.project}" || bm.json.field(f, ["source"]) != "consolidator" { return .None }
                 if (bm.json.int_at(e, "ts_ms") ?? 0) < (bm.json.int_at(f, "evidence_at") ?? 0) || !supports(e, kind, ts) { return .None }
                 return .Some(Retirement { fact, event: bm.json.int_at(e, "id"), reason })
             }
@@ -200,7 +252,7 @@ priv fn retirement(w: Window, v: std.json.Value, ts: i64) -> Option<Retirement> 
 /// Whether `event` can prove something of this kind at `ts`.
 fn supports(event: std.json.Value, kind: Evidence, ts: i64) -> bool {
     let .Some(at) = bm.json.int_at(event, "ts_ms") else { return false }
-    if at > ts || at <= ts - TTL_SECS * 1000 { return false }
+    if ts < 0 || at > ts || at <= ts - TTL_SECS * 1000 { return false }
     let what = bm.json.field(event, ["event_type"])
     match kind {
         .StandingRule => {
@@ -218,19 +270,20 @@ fn supports(event: std.json.Value, kind: Evidence, ts: i64) -> bool {
     }
 }
 
-struct Admitted { fact: bm.db.NewFact, oldest: i64 }
+struct Admitted { fact: bm.cache.NewFact, oldest: i64 }
 
 /// The fact the model proposed in `v`, if it is well formed, durable and backed by its citations.
 fn admit(w: Window, v: std.json.Value, scope: str, ts: i64) -> Option<Admitted> {
     try {
         let kind = evidence_kind(v)?
-        let fact = bm.db.NewFact.decode(v)?
-        if fact.scope != scope || scope.len() > 256 || fact.key.is_empty() || fact.key.len() > 96 { return .None }
+        let fact = bm.cache.NewFact.decode(v)?
+        if fact.scope != scope || !bm.cache.valid_scope(scope) || fact.key.is_empty() || fact.key.len() > 96 || bm.redact.scrub(fact.key).is_some() { return .None }
         for i in 0..fact.key.len() {
             let c = fact.key.byte(i)
             if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return .None }
         }
-        if bm.text.is_blank(fact.value) || fact.value.len() > 512 || bm.text.has_control(fact.value) { return .None }
+        fact.value = clean_field(fact.value, FACT_BYTES)?
+        if bm.text.is_blank(fact.value) || bm.text.has_control(fact.value) { return .None }
         if fact.refs.is_empty() || fact.refs.len() > 3 { return .None }
         if bm.text.contains_any(std.text.ascii_lower_str(fact.value), [
             "user requested", "user asked", "not establish", "not verified", "not confirmed", "no outcome", "no evidence",
@@ -239,7 +292,7 @@ fn admit(w: Window, v: std.json.Value, scope: str, ts: i64) -> Option<Admitted> 
         let newest: Option<i64> = .None
         let oldest = ts
         for r in fact.refs {
-            if r.session_id != w.session || r.session_id.len() > 256 || r.from_seq <= 0 || r.to_seq < r.from_seq || r.to_seq - r.from_seq > 7 { return .None }
+            if r.session_id != w.session || !bm.cache.valid_ref(r) || r.to_seq - r.from_seq > 7 { return .None }
             let cited: i64 = 0
             for e in w.events {
                 let seq = bm.json.int_at(e, "seq") ?? 0
@@ -263,25 +316,35 @@ priv const SYSTEM: str = "Build L1 navigation summaries from the supplied L2 evi
 
 priv fn message(role: str, content: str) -> std.json.Value { bm.json.obj([("role", bm.json.s(role)), ("content", bm.json.s(content))]) }
 
+/// Legacy records may contain secrets. Clean decoded fields before escaping them for the model.
+fn evidence(w: Window) -> str {
+    bm.redact.json(bm.json.obj([
+        ("session_id", bm.json.s(w.session)), ("project", bm.json.s(w.project)), ("previous_summary", bm.json.s(w.summary)),
+        ("active_facts", bm.json.list(w.facts.clone())), ("events", bm.json.list(w.events.clone())),
+    ]))
+}
+
+priv fn completion(body: str) -> Derived fails { bm.Error } {
+    let reply = bm.json.parse(body)?
+    let text: Option<str> = if reply.get_view("choices") is .Some(all) && all.at_view(0) is .Some(first) && bm.json.path(first, ["message", "content"]) is .Some(x) { x.as_str() } else { .None }
+    let .Some(answer) = text else { fail bm.refused("missing completion") }
+    Derived.decode(bm.json.parse(answer)?)?
+}
+
 /// Summarizes the next window of session `id`. Answers `false` when there was nothing to do.
 priv fn one(c: bm.Config, url: str, id: str) -> bool needs { Work } fails { bm.Error } {
     let .Some(w) = window(c.db_path, id)? else { return false }
-    let evidence = bm.json.obj([
-        ("session_id", bm.json.s(w.session)), ("project", bm.json.s(w.project)), ("previous_summary", bm.json.s(w.summary)),
-        ("active_facts", bm.json.list(w.facts.clone())), ("events", bm.json.list(w.events.clone())),
-    ])
     let body = bm.json.text(bm.json.obj([
         ("model", bm.json.s(c.llm_model)),
-        ("messages", bm.json.list([message("system", SYSTEM), message("user", bm.json.text(evidence))])),
+        ("messages", bm.json.list([message("system", SYSTEM), message("user", evidence(w))])),
         ("response_format", bm.json.obj([("type", bm.json.s("json_object"))])),
     ]))
-    let call = bm.web.Call { url: url.clone(), json: .Some(body), bearer: c.llm_api_key.clone(), timeout_ms: REPLY_MS, proxy: c.proxy.clone(), scratch: bm.files.folder(c.db_path) }
+    if body.len() > REQUEST_BYTES { fail bm.oversized("model request too large") }
+    let call = bm.web.Call { url: url.clone(), json: .Some(body), bearer: c.llm_api_key.clone(), timeout_ms: REPLY_MS, max_bytes: REPLY_BYTES, proxy: c.proxy.clone(), scratch: bm.files.folder(c.db_path) }
     let got = bm.web.send(call)?
-    bm.ensure(got.status < 400, "$url answered ${got.status} ${http.reason(got.status)}")?
-    let reply = bm.json.parse(got.body)?
-    let text: Option<str> = if reply.get_view("choices") is .Some(all) && all.at_view(0) is .Some(first) && bm.json.path(first, ["message", "content"]) is .Some(x) { x.as_str() } else { .None }
-    let .Some(answer) = text else { fail bm.refused("missing completion") }
-    apply(c.db_path, w, Derived.decode(bm.json.parse(answer)?)?)?
+    if got.status < 200 || got.status >= 300 { fail bm.internal("model answered ${got.status} ${http.reason(got.status)}") }
+    let result = try { completion(got.body)? } catch { e => fail bm.internal("bad model reply: ${bm.redact.clean(e.msg)}") }
+    apply(c.db_path, w, result)?
 }
 
 /// Summarizes up to `limit` sessions that have had no event since `idle_before`, or only `session`.
@@ -289,14 +352,15 @@ priv fn one(c: bm.Config, url: str, id: str) -> bool needs { Work } fails { bm.E
 pub fn run(c: bm.Config, session: Option<str>, limit: u64, idle_before: i64 = 9_223_372_036_854_775_807) -> std.json.Value needs { Work } fails { bm.Error } {
     if bm.text.is_blank(c.llm_url) { return bm.json.obj([("processed", bm.json.int(0)), ("configured", bm.json.bool(false))]) }
     // Sessions with nothing but bookkeeping are free, so look past them.
-    let look = std.num.min(limit, 1000) * 16
+    let look = std.num.min(limit, MAX_SESSIONS) * 16
     let ids = bm.db.with(c.db_path) { d =>
         d.rows("SELECT session_id FROM sessions s
             WHERE (?1 IS NULL OR session_id=?1) AND last_event_at<=?3 AND EXISTS (
                 SELECT 1 FROM events e WHERE e.session_id=s.session_id AND seq>s.summary_through_seq
             ) ORDER BY coalesce(json_extract(metadata_json,'$$.parent_session_id'),session_id)<>session_id,
-                last_event_at DESC,session_id LIMIT ?2", [bm.sqlite.opt_text(session), bm.sqlite.uint(std.num.min(look, 1000)), bm.sqlite.int(idle_before)])?
+                last_event_at DESC,session_id LIMIT ?2", [bm.sqlite.opt_text(session), bm.sqlite.uint(std.num.min(look, MAX_SESSIONS)), bm.sqlite.int(idle_before)])?
     }?
+    assert ids.len() <= MAX_SESSIONS
     let url = endpoint(c.llm_url)
     let processed: u64 = 0
     let failed: u64 = 0
@@ -313,33 +377,42 @@ pub fn run(c: bm.Config, session: Option<str>, limit: u64, idle_before: i64 = 9_
         }
         if done { processed += 1 }
     }
+    assert processed + failed <= limit && processed + failed <= ids.len()
     bm.json.obj([("processed", bm.json.uint(processed)), ("failed", bm.json.uint(failed)), ("configured", bm.json.bool(true))])
 }
 
 /// Words marking that a newer fact has replaced an older one.
 priv const DECAY: [str; 6] = ["outdated", "superseded", "stale", "deprecated", "no longer", "replaced"]
 
+fn audit_marker(key: str, value: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(value)
+    if !lower.contains(std.text.ascii_lower_str(key)) { return .None }
+    for m in DECAY { if lower.contains(m) { return .Some(m.clone()) } }
+    .None
+}
+
 /// Flags agent pins whose evidence predates an active fact that names the pin and marks it as
 /// replaced. The consolidator never retires pins, so this audit is for humans and agents to act
 /// on, not an automatic fix.
 pub fn audit(path: str) -> std.json.Value needs { bm.db.Store } fails { bm.Error } {
+    audit_at(path, bm.now_ms())?
+}
+
+fn audit_at(path: str, now: i64) -> std.json.Value needs { bm.db.Store } fails { bm.Error } {
     bm.db.with(path) { d =>
-        let now = bm.now_ms()
         let pins = d.objects("SELECT id,scope,key,evidence_at FROM hot_cache
-            WHERE source='agent' AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?1) ORDER BY id", [bm.sqlite.int(now)])?
+            WHERE source='agent' AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?1) ORDER BY id LIMIT ${MAX_PINS + 1}", [bm.sqlite.int(now)])?
+        if pins.len() > MAX_PINS { fail bm.oversized("too many pins to audit") }
         let flags: Vec<std.json.Value> = []
         for pin in pins {
             let key = bm.json.need_str(pin, "key")?
             let at = bm.json.int_at(pin, "evidence_at") ?? 0
             let cands = d.objects("SELECT id,scope,key,source,evidence_at,value FROM hot_cache
                 WHERE id<>?1 AND invalidated_at IS NULL AND (expires_at IS NULL OR expires_at>?2)
-                  AND evidence_at>?3 AND lower(value) LIKE '%'||lower(?4)||'%' ORDER BY evidence_at LIMIT 16",
+                  AND evidence_at>?3 AND instr(lower(value),lower(?4))>0 ORDER BY evidence_at,id LIMIT 16",
                 [bm.sqlite.opt_int(bm.json.int_at(pin, "id")), bm.sqlite.int(now), bm.sqlite.int(at), bm.sqlite.text(key)])?
             for cand in cands {
-                let value = std.text.ascii_lower_str(bm.json.need_str(cand, "value")?)
-                let marker: Option<str> = .None
-                for m in DECAY { if value.contains(m) { marker = .Some(m.clone()); break } }
-                match marker {
+                match audit_marker(key, bm.json.need_str(cand, "value")?) {
                     .Some(m) => flags.push(bm.json.obj([
                         ("pin", bm.json.s(key)),
                         ("pin_id", bm.json.opt_int(bm.json.int_at(pin, "id"))),
@@ -356,6 +429,7 @@ pub fn audit(path: str) -> std.json.Value needs { bm.db.Store } fails { bm.Error
                     ])),
                     .None => (),
                 }
+                if flags.len() > MAX_FLAGS { fail bm.oversized("too many audit flags") }
             }
         }
         bm.json.obj([("checked", bm.json.uint(pins.len())), ("flags", bm.json.list(flags))])

@@ -160,8 +160,8 @@ test "a server's connections stay open but keep nothing from their last use" {
         provide { bm.sqlite.Pooled(path.clone()) } {
             assert put(path, batch(event("a", 20)))? == 1
             assert bm.files.exists("$path-wal")
-            // Storing events turns full syncs on.
-            assert with(path) { d => d.value("PRAGMA synchronous", [])?.as_int() }? == 1
+            // Pooled writers stay on FULL between acknowledged writes.
+            assert with(path) { d => d.value("PRAGMA synchronous", [])?.as_int() }? == 2
             with(path) { d => d.script("BEGIN; UPDATE sessions SET title='lost'")? }?
             assert with(path) { d => d.value("SELECT title FROM sessions", [])?.as_text() }? == "memory migrations"
             let failed: Option<()> = try with(path) { d => d.script("BEGIN; UPDATE sessions SET title='lost'; nonsense")? }
@@ -400,6 +400,36 @@ test "secrets never reach the database, and older ones can be removed" {
             assert sql(path, left)? == "[[3]]"
             assert bm.json.text(bm.redact.existing(path, true)?) == "{${report.replace("true", "false")}"
             assert sql(path, left)? == "[[0]]"
+        }?
+    }
+}
+
+test "sparse session-only upserts converge across order and ties" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            for id in ["a", "b"] {
+                let old = "{\"session_id\":\"$id\",\"started_at\":10,\"project\":\"zzz\",\"title\":\"old\"}"
+                let mid = "{\"session_id\":\"$id\",\"started_at\":20,\"title\":\"mid\"}"
+                let new = "{\"session_id\":\"$id\",\"started_at\":30,\"project\":\"new\"}"
+                let tie = new.replace("\"new\"", "\"aaa\"")
+                let parts = if id == "a" { [old, mid, new, tie] } else { [tie, new, old, mid] }
+                for part in parts {
+                    assert put(path, "{\"sessions\":[$part],\"events\":[]}")? == 0
+                }
+            }
+            assert sql(path, "SELECT DISTINCT project,title,started_at,last_event_at,updated_at FROM sessions")? == "[[\"new\",\"mid\",10,10,30]]"
+        }?
+    }
+}
+
+test "blank dedupe keys reject the whole batch" {
+    provide { std.sys.Host, bm.sqlite.Plain } {
+        fresh() { path =>
+            for key in ["", "   "] {
+                let rejected: Option<i64> = try put(path, batch("${event("valid", 1)},${event(key, 2)}"))
+                assert rejected.is_none()
+            }
+            assert sql(path, "SELECT count(*) FROM events")? == "[[0]]"
         }?
     }
 }

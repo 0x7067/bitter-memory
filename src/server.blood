@@ -19,6 +19,7 @@ priv fn settle() needs { bm.sqlite.Pool } {
     let _ = std.mem.trim_heap()
 }
 
+@derive(Copy)
 struct Turn {}
 
 /// Requests with a body above this size take turns.
@@ -114,10 +115,9 @@ priv fn is_allowed(c: bm.Config, authorization: str) -> bool {
     std.crypto.ct_eq(bm.files.sha256(authorization[7..authorization.len()]), bm.files.sha256(c.token))
 }
 
-/// Why a request was turned away before any work was done.
-priv struct Turned { status: u16, why: str }
-
-priv fn turned(status: u16, why: str) -> Turned { Turned { status, why: why.clone() } }
+priv fn problem(status: u16, msg: str) -> bm.wire.Response {
+    bm.wire.json(status, bm.json.obj([("error", bm.json.s(msg))]))
+}
 
 priv const READS: [str; 6] = ["stats", "l0/context", "ui/sessions", "ui/session", "ui/usage", "ui/find"]
 priv const WRITES: [str; 3] = ["events/batch", "sessions/upsert", "consolidate"]
@@ -138,21 +138,20 @@ priv fn api(c: bm.Config, turn: std.sync.Shared<std.sync.Mutex<Turn>>, move req:
 priv fn reply(c: bm.Config, read: bool, route: str, move req: bm.wire.Request) -> bm.wire.Response needs { Api } {
     try {
         if route == "ui/session" {
-            let .Some(id) = param(req.query, "id")? else { fail turned(400, "missing field `id`") }
+            let .Some(id) = param(req.query, "id")? else { fail bm.refused("missing field `id`") }
             let parts = bm.ui.conversation(c.db_path, id, param(req.query, "known")?)?
             let first = parts.try_remove(0) ?? ""
             return bm.wire.Response { status: 200, content_type: "application/json", body: move first, more: move parts }
         }
         let out = if read { look(c, route, req.query)? } else {
             // Also what makes a browser ask first before another site's page can post here.
-            if !is_json(req.content_type) { fail turned(415, "expected content-type: application/json") }
-            let v = try { bm.json.parse_owned(move req.body)? } catch { e => fail turned(400, e.msg) }
+            if !is_json(req.content_type) { return problem(415, "expected content-type: application/json") }
+            let v = try { bm.json.parse_owned(move req.body)? } catch { e => return problem(400, e.msg) }
             act(c, route, move v)?
         }
         bm.wire.json(200, out)
     } catch {
-        bm.Error { msg, .. } => bm.wire.json(400, bm.json.obj([("error", bm.json.s(msg))])),
-        Turned { status, why } => bm.wire.Response { status, content_type: "text/plain; charset=utf-8", body: why.clone() },
+        e => problem(bm.status_of(e.fault), e.msg),
     }
 }
 
@@ -162,13 +161,13 @@ priv fn is_json(content_type: str) -> bool {
     kind == "application/json" || (kind.starts_with("application/") && kind.ends_with("+json"))
 }
 
-/// The last value of `key` in a query string.
-priv fn param(query: str, key: str) -> Option<str> fails { Turned } {
+/// The single value of `key` in a query string.
+priv fn param(query: str, key: str) -> Option<str> fails { bm.Error } {
     let out: Option<str> = .None
     for part in std.text.split(query, "&") {
         let eq = bm.text.find(part, "=") ?? part.len()
         if unescape(part[0..eq].clone()) != key { continue }
-        if out.is_some() { fail turned(400, "duplicate field `$key`") }
+        if out.is_some() { fail bm.refused("duplicate field `$key`") }
         out = .Some(if eq < part.len() { unescape(part[eq + 1..part.len()].clone()) } else { "" })
     }
     out
@@ -194,14 +193,14 @@ priv fn hex(c: u8) -> Option<u8> {
     if d >= 'a' && d <= 'f' { .Some(d - 'a' + 10) } else { .None }
 }
 
-priv fn number(query: str, key: str) -> Option<i64> fails { Turned } {
+priv fn number(query: str, key: str) -> Option<i64> fails { bm.Error } {
     let .Some(text) = param(query, key)? else { return .None }
     let n: Option<i64> = try std.num.parse_i64(text)
-    if n is .None { fail turned(400, "`$key` must be an integer") }
+    if n is .None { fail bm.refused("`$key` must be an integer") }
     n
 }
 
-priv fn look(c: bm.Config, name: str, query: str) -> std.json.Value needs { Api } fails { bm.Error, Turned } {
+priv fn look(c: bm.Config, name: str, query: str) -> std.json.Value needs { Api } fails { bm.Error } {
     let path = c.db_path.clone()
     match name {
         "stats" => bm.db.with(path) { d => bm.db.stats(d)? }?,
@@ -209,14 +208,14 @@ priv fn look(c: bm.Config, name: str, query: str) -> std.json.Value needs { Api 
             let asked: Option<u64> = .None
             if param(query, "max_chars")? is .Some(text) {
                 asked = try std.num.parse_u64(text)
-                if asked is .None { fail turned(400, "`max_chars` must be a whole number") }
+                if asked is .None { fail bm.refused("`max_chars` must be a whole number") }
             }
             let n = std.num.min(asked ?? c.l0_max_chars, c.l0_max_chars)
             let expiry = param(query, "with_expiry")? ?? "false"
-            if expiry != "true" && expiry != "false" { fail turned(400, "`with_expiry` must be true or false") }
+            if expiry != "true" && expiry != "false" { fail bm.refused("`with_expiry` must be true or false") }
             let got = bm.db.sample_l0(path, param(query, "project")? ?? "", n)?
             if expiry == "true" { bm.json.obj([("sampled_at_ms", bm.json.int(got.at)), ("entries", bm.encode_facts(got.facts))]) }
-            else { bm.json.obj([("context", bm.json.s(bm.render_facts(got.facts, bm.now_ms(), n)))]) }
+            else { bm.json.obj([("context", bm.json.s(bm.render_facts(got.facts, got.at, n)))]) }
         }
         "ui/sessions" => bm.ui.sessions(path, bm.ui.Sessions {
             agent: param(query, "agent")? ?? "", host: param(query, "host")? ?? "", project: param(query, "project")? ?? "",
@@ -224,25 +223,26 @@ priv fn look(c: bm.Config, name: str, query: str) -> std.json.Value needs { Api 
         })?,
         "ui/usage" => bm.ui.usage(path, number(query, "hours")?)?,
         _ => {
-            let .Some(q) = param(query, "q")? else { fail turned(400, "missing field `q`") }
+            let .Some(q) = param(query, "q")? else { fail bm.refused("missing field `q`") }
             bm.ui.find(path, q)?
         }
     }
 }
 
 /// `v` with the shape a route expects, or the status that says it has another.
-priv fn act(c: bm.Config, name: str, move v: std.json.Value) -> std.json.Value needs { Api } fails { bm.Error, Turned } {
+priv fn act(c: bm.Config, name: str, move v: std.json.Value) -> std.json.Value needs { Api } fails { bm.Error } {
     match name {
         "events/batch" => {
-            let b = try { bm.Batch.decode(move v)? } catch { e => fail turned(422, e.msg) }
+            let b = bm.Batch.decode(move v)?
             bm.db.ingest(c.db_path, b)?
         }
         "sessions/upsert" => {
-            let s = try { bm.Session.decode(v)? } catch { e => fail turned(422, e.msg) }
+            let s = bm.Session.decode(v)?
             bm.db.ingest(c.db_path, bm.Batch { sessions: [s] })?
         }
         "consolidate" => {
-            let (session, limit) = try { (bm.json.want_opt_str(v, "session")?, bm.json.want_uint(v, "limit")?) } catch { e => fail turned(422, e.msg) }
+            let session = bm.json.want_opt_str(v, "session")?
+            let limit = bm.json.want_uint(v, "limit")?
             bm.summarizer.run(c, session, limit ?? 8)?
         }
         _ => bm.db.tool(c.db_path, unescape(std.text.replace(name[6..name.len()].clone(), "+", "%2B")), v)?,

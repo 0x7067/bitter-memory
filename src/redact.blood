@@ -69,6 +69,36 @@ pub fn scrub(text: str) -> Option<str> {
 /// `text` without its secrets.
 pub fn clean(text: str) -> str { scrub(text) ?? text.clone() }
 
+/// Match decoded strings independently. An escaped newline can hide a word
+/// boundary, and a multiline private-key match must never consume JSON syntax.
+pub fn json(v: std.json.Value) -> str { bm.json.text(clean_value(v)) }
+
+pub fn clean_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Str { value } => bm.json.s(clean(value)),
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { out.push(clean_value(items[i])) }
+            bm.json.list(move out)
+        },
+        .Object { keys, values } => {
+            let out: Vec<(str, std.json.Value)> = Vec.with_capacity(keys.len())
+            for i in 0..keys.len() { out.push((clean(keys[i]), clean_value(values[i]))) }
+            bm.json.obj(move out)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// Keep original formatting on untouched rows. Malformed legacy columns
+/// still need a plain-text scrub, since their structure is unavailable.
+priv fn scrub_json(text: str) -> Option<str> {
+    let parsed: Option<std.json.Value> = try bm.json.parse(text)
+    let .Some(v) = parsed else { return scrub(text) }
+    let cleaned = json(v)
+    if cleaned == bm.json.text(v) { .None } else { .Some(move cleaned) }
+}
+
 priv fn tally(text: str, mut hits: std.OrderedMap<str, i64>) {
     for rule in 0..LABELS.len {
         let n = found(rule, text).len().to_i64()
@@ -76,23 +106,58 @@ priv fn tally(text: str, mut hits: std.OrderedMap<str, i64>) {
     }
 }
 
-/// Runs `text_columns` of every row of one page through `scrub` and writes back what changed.
-/// Each row starts with its key. Answers how many rows held a secret.
-priv fn page(d: bm.sqlite.Conn, rows: Vec<Vec<bm.sqlite.Val>>, update: str, apply: bool) -> i64 needs { bm.sqlite.Lib } fails { bm.Error } {
-    let changed: Vec<Vec<bm.sqlite.Val>> = []
+/// Rowid paging keeps derived tables bounded as well as the source tables.
+/// JSON columns come last so each value can be scrubbed independently.
+const PAGE_ROWS: u64 = 32
+
+priv struct Scan {
+    table: str
+    columns: str
+    json_start: u64
+    update: str
+    last: i64 = 0
+    changed: i64 = 0
+}
+
+priv fn Scan.page(mut scan: Scan, d: bm.sqlite.Conn, apply: bool,
+    mut hits: std.OrderedMap<str, i64>, mut scanned: i64,
+) -> bool needs { bm.sqlite.Lib } fails { bm.Error } {
+    let rows = d.rows("SELECT rowid,${scan.columns} FROM ${scan.table} WHERE rowid>? ORDER BY rowid LIMIT $PAGE_ROWS", [bm.sqlite.int(scan.last)])?
+    assert rows.len() <= PAGE_ROWS
     for row in rows {
+        assert row[0].as_int() > scan.last
+        scan.last = row[0].as_int()
+        if scan.table == "events" { scanned += 1 }
         let next: Vec<bm.sqlite.Val> = [row[0].clone()]
         let dirty = false
         for i in 1..row.len() {
-            if scrub(row[i].as_text()) is .Some(t) { dirty = true; next.push(bm.sqlite.text(t)) }
+            let text = row[i].as_text()
+            if scan.table == "events" { tally(text, mut hits) }
+            let replacement = if i >= scan.json_start { scrub_json(text) } else { scrub(text) }
+            if replacement is .Some(t) { dirty = true; next.push(bm.sqlite.text(t)) }
             else { next.push(row[i].clone()) }
         }
-        if dirty { changed.push(move next) }
+        if dirty {
+            scan.changed += 1
+            if apply { let _ = d.run(scan.update, next)? }
+        }
     }
-    if apply && !changed.is_empty() {
-        d.write() { for row in changed { let _ = d.run(update, row)? } }?
+    rows.len() == PAGE_ROWS
+}
+
+priv fn scan(
+    d: bm.sqlite.Conn, columns: str, table: str, json_start: u64, update: str, apply: bool,
+    mut hits: std.OrderedMap<str, i64>, mut scanned: i64,
+) -> i64 needs { bm.sqlite.Lib } fails { bm.Error } {
+    let state = Scan { columns: columns.clone(), table: table.clone(), json_start, update: update.clone() }
+    loop {
+        // Read and rewrite each page atomically so we cannot overwrite a concurrent summary.
+        let more = if apply {
+            d.write() { state.page(d, true, mut hits, mut scanned)? }?
+        } else { state.page(d, false, mut hits, mut scanned)? }
+        if !more { break }
     }
-    changed.len().to_i64()
+    state.changed
 }
 
 /// Rewrites what was stored before redaction existed. Without `apply` it only counts.
@@ -100,29 +165,15 @@ pub fn existing(path: str, apply: bool) -> std.json.Value needs { bm.db.Store } 
     bm.db.with(path) { d =>
         let hits: std.OrderedMap<str, i64> = std.OrderedMap.new()
         let scanned: i64 = 0
-        let events: i64 = 0
-        let last: i64 = 0
-        loop {
-            let rows = d.rows("SELECT id,content,metadata_json FROM events WHERE id>? ORDER BY id LIMIT 1000", [bm.sqlite.int(last)])?
-            if rows.is_empty() { break }
-            last = rows[rows.len() - 1][0].as_int()
-            scanned += rows.len().to_i64()
-            for row in rows { tally(row[1].as_text(), mut hits); tally(row[2].as_text(), mut hits) }
-            events += page(d, rows, "UPDATE events SET content=?2, metadata_json=?3 WHERE id=?1", apply)?
-        }
-        let sessions: i64 = 0
-        let after: str = ""
-        loop {
-            let rows = d.rows("SELECT session_id,title,metadata_json,summary FROM sessions WHERE session_id>? ORDER BY session_id LIMIT 1000", [bm.sqlite.text(after)])?
-            if rows.is_empty() { break }
-            after = rows[rows.len() - 1][0].as_text()
-            sessions += page(d, rows, "UPDATE sessions SET title=?2, metadata_json=?3, summary=?4 WHERE session_id=?1", apply)?
-        }
-        // A model wrote these, and it may have quoted a secret. Cache keys stay as they are so that
-        // lookups keep finding their facts.
-        let derived = page(d, d.rows("SELECT id,topic,summary,entities_json,files_json,decisions_json FROM episodes", [])?,
-            "UPDATE episodes SET topic=?2,summary=?3,entities_json=?4,files_json=?5,decisions_json=?6 WHERE id=?1", apply)?
-        derived += page(d, d.rows("SELECT id,value FROM hot_cache", [])?, "UPDATE hot_cache SET value=?2 WHERE id=?1", apply)?
+        let events = scan(d, "content,role,tool_name,metadata_json", "events", 4,
+            "UPDATE events SET content=?2,role=?3,tool_name=?4,metadata_json=?5 WHERE rowid=?1", apply, mut hits, mut scanned)?
+        let sessions = scan(d, "title,summary,host,agent,project,cwd,branch,metadata_json,tags_json", "sessions", 8,
+            "UPDATE sessions SET title=?2,summary=?3,host=?4,agent=?5,project=?6,cwd=?7,branch=?8,metadata_json=?9,tags_json=?10 WHERE rowid=?1", apply, mut hits, mut scanned)?
+        // Keys remain stable so lookups and citations keep finding their facts.
+        let derived = scan(d, "topic,summary,entities_json,files_json,decisions_json", "episodes", 3,
+            "UPDATE episodes SET topic=?2,summary=?3,entities_json=?4,files_json=?5,decisions_json=?6 WHERE rowid=?1", apply, mut hits, mut scanned)?
+        derived += scan(d, "value,invalidation_reason", "hot_cache", 3,
+            "UPDATE hot_cache SET value=?2,invalidation_reason=?3 WHERE rowid=?1", apply, mut hits, mut scanned)?
         let matches: Vec<(str, std.json.Value)> = []
         for (label, n) in hits.entries() { matches.push((label.clone(), bm.json.int(n))) }
         bm.json.obj([

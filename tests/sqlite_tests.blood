@@ -20,7 +20,7 @@ test "values, scripts, transactions and the read guard" {
         assert failed.is_none()
         assert c.value("SELECT count(*) FROM t", [])?.as_int() == 2
 
-        let g = c.guard(std.sys.Clock.now() + 200_000_000)?
+        let g = c.guard(2_000)?
         defer Guard.close(move g)
         let _ = c.value("SELECT EXISTS(SELECT 1 FROM f WHERE f MATCH 'x')", [])?
         g.lock()
