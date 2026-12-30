@@ -96,21 +96,16 @@ test "DST: backfill.tail crash cuts never advance cursor past sealed spool" (see
     }
 }
 
-test "DST: files.swap power-loss tearing is caught by the cut sweep (known bug in main)" (seed: u64, mut t: std.Tape) {
-    // `bm.files.swap` in src/files.blood promises "after a power failure `path` may hold what it
-    // held before, though never a part of either", but on Linux it skips the file and directory
-    // fsync before/after rename. The cut sweep catches torn prefixes, zero-filled tails and
-    // empty files after a completed swap, so this test records the real bug in main.
+test "DST: files.swap keeps the complete old or new file across power loss" (seed: u64, mut t: std.Tape) {
     if seed == 0u64 {
         provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, bm.dst.SwapSweepTarget } {
             std.sim.Env.seed(seed)
             std.sim.ClockCtrl.set_step(1 + t.pick(1000))
             let sweep = std.sim.sim_fs_cut_sweep()?
-            assert sweep.baseline()
+            assert sweep.baseline() && sweep.passed()
             assert sweep.checks() == std.sim.CUT_CRASH_SEEDS * (1u64 + 2u64 * sweep.edges())
-            assert sweep.passed() == !std.os.linux()
             let (bad_at, bad_before) = sweep.first_bad()
-            assert bad_at == 0u64 && bad_before == std.os.linux()
+            assert bad_at == 0u64 && !bad_before
         }
     } else {
         provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, bm.dst.SwapSweepTarget } {
@@ -120,10 +115,7 @@ test "DST: files.swap power-loss tearing is caught by the cut sweep (known bug i
             std.sim.CutSweepTarget.setup()?
             std.sim.CutSweepTarget.run()?
             std.sim.Disk.crash(seed)
-            let whole = std.sim.CutSweepTarget.verify()?
-            let got = std.sys.Fs.read("/spool/swap.jsonl")?
-            assert got.len() <= bm.dst.NEW_SPOOL.len()
-            if !whole { assert bm.dst.parse_sealed(got.view_of()) is .None }
+            assert std.sim.CutSweepTarget.verify()?
         }
     }
 }

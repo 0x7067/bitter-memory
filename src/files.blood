@@ -116,8 +116,8 @@ pub fn replace(path: str, bytes: [u8]) needs { Disk } fails { bm.Error } { publi
 /// Like `replace`, but fails if `path` exists.
 pub fn create(path: str, bytes: [u8]) needs { Disk } fails { bm.Error } { publish(path, bytes, .Create)? }
 
-/// Like `replace`, but does not wait for the disk. After a power failure `path` may hold what it
-/// held before, though never a part of either.
+/// Sync the contents before renaming, but skip the directory sync. Power loss may undo the
+/// rename, leaving the previous file (or no file on first creation), never partial contents.
 pub fn swap(path: str, bytes: [u8]) needs { Disk } fails { bm.Error } { publish(path, bytes, .Swap)? }
 
 /// Writes a new file that only the user can read and that need not outlive a crash.
@@ -149,14 +149,9 @@ priv fn publish_from(temp: str, path: str, bytes: [u8], how: Publish) needs { st
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
     let failed: Option<std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, bytes)?
-        // On macOS a barrier keeps the file ahead of its name, and the full flush of the directory
-        // covers everything already synced on that drive. Elsewhere, sync the file before publishing
-        // its name so power loss never leaves an empty or partial spool file.
-        if !(how is .Swap) {
-            std.sys.Fs.sync(fd, if std.os.macos() { .Ordered } else { .Stable })?
-        } else if !std.os.linux() {
-            std.sys.Fs.sync(fd, .Ordered)?
-        }
+        // On macOS a barrier orders data before the rename. For durable publications
+        // the directory flush below also flushes the file on that drive.
+        std.sys.Fs.sync(fd, if std.os.macos() { .Ordered } else { .Stable })?
         if how is .Create {
             std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(path))?
             std.sys.Fs.remove(temp)?
